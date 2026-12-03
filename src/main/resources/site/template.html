@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{NAME}} — {{TAGLINE}}</title>
+  <meta name="description" content="{{DESCRIPTION}}">
+  <link rel="stylesheet" href="./styles.css">
+  <script defer src="./app.js"></script>
+</head>
+<body class="{{THEME}} template-{{TEMPLATE}}">
+  <div class="grain" aria-hidden="true"></div>
+  <header class="topbar">
+    <a class="wordmark" href="./">{{NAME}}</a>
+    <nav aria-label="主导航">
+      <a href="#work">{{LABEL}}</a>
+      <a href="#about">关于</a>
+      <a href="#contact">联系</a>
+    </nav>
+    <span class="edition">EST. 2026</span>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="hero-copy">
+        <p class="kicker"><span class="dot"></span>{{EYEBROW}}</p>
+        <h1>{{TAGLINE}}</h1>
+        <div class="hero-foot">
+          <p class="lede">{{DESCRIPTION}}</p>
+          <a class="round-link" href="#work" aria-label="继续浏览">↓</a>
+        </div>
+      </div>
+      <div class="hero-art" aria-hidden="true">
+        <div class="orb"></div>
+        <div class="ring"></div>
+        <div class="art-symbol">{{SYMBOL}}</div>
+        <div class="art-type">{{ART_TYPE}}</div>
+      </div>
+    </section>
+
+    <section class="marquee" aria-hidden="true">
+      <span>{{NAME}}</span><span>·</span><span>独立网站</span><span>由 Agent 织成</span>
+    </section>
+
+    <section id="work" class="work">
+      <div class="section-head">
+        <p class="kicker"><span class="dot"></span>SELECTED / 2026</p>
+        <h2>一些正在发生的事。</h2>
+      </div>
+      <div class="cards">{{CARDS}}</div>
+    </section>
+
+    <section id="about" class="split">
+      <div class="split-art" aria-hidden="true"><span>{{SYMBOL}}</span></div>
+      <div class="split-copy">
+        <p class="kicker"><span class="dot"></span>ABOUT</p>
+        <h2>{{SPLIT_TITLE}}</h2>
+        <p>{{SPLIT_BODY}}</p>
+        <p class="signature">— {{OWNER}}</p>
+      </div>
+    </section>
+
+    <section id="contact" class="contact">
+      <p class="kicker"><span class="dot"></span>COME BY</p>
+      <h2>{{CTA_TITLE}}</h2>
+      <p>{{CTA_NOTE}}</p>
+      <a class="line-link" href="mailto:hello@example.com">hello@example.com <span>↗</span></a>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>{{NAME}}</span>
+    <span>{{TAGLINE}}</span>
+    <span>© 2026</span>
+  </footer>
+</body>
+</html>

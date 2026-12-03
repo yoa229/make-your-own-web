@@ -1,0 +1,10 @@
+﻿import { chromium } from "playwright-core";
+const browser = await chromium.launch({ executablePath: "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe", headless: true });
+const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+page.on("response", async r => { if (r.status() >= 400) console.log("HTTP", r.status(), r.url(), (await r.text()).slice(0,200)); });
+page.on("console", m => { if (m.type()==="error") console.log("console", m.text()); });
+await page.goto("http://127.0.0.1:5173/login", { waitUntil: "networkidle" });
+await page.getByRole("button", { name: /用演示账号进入/ }).click();
+await page.waitForTimeout(2500);
+console.log("url", page.url());
+await browser.close();

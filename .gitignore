@@ -1,0 +1,13 @@
+target/
+data/
+frontend/node_modules/
+frontend/.npm-cache/
+frontend/dist/
+.screenshots/
+*.log
+.env
+.env.*
+.DS_Store
+.idea/
+.vscode/
+*.iml

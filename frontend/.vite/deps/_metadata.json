@@ -1,0 +1,29 @@
+{
+  "hash": "2f0b1486",
+  "browserHash": "8ea9a71d",
+  "optimized": {
+    "lucide-vue-next": {
+      "src": "../../node_modules/lucide-vue-next/dist/esm/lucide-vue-next.js",
+      "file": "lucide-vue-next.js",
+      "fileHash": "5a935b08",
+      "needsInterop": false
+    },
+    "vue": {
+      "src": "../../node_modules/vue/dist/vue.runtime.esm-bundler.js",
+      "file": "vue.js",
+      "fileHash": "76e0811b",
+      "needsInterop": false
+    },
+    "vue-router": {
+      "src": "../../node_modules/vue-router/dist/vue-router.mjs",
+      "file": "vue-router.js",
+      "fileHash": "c847a60b",
+      "needsInterop": false
+    }
+  },
+  "chunks": {
+    "chunk-CSLSJNRT": {
+      "file": "chunk-CSLSJNRT.js"
+    }
+  }
+}
