@@ -90,7 +90,16 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1
 
 它会先 `frontend/npm run build`，再把产物打进 `target/loom-0.1.0.jar`。
 
-### 切换到 MySQL（后续）
+### Docker Compose（WSL2 后续，未在本机验证）
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1
+docker compose -f deploy\compose.yaml up -d --build
+```
+
+详见 [deploy/README.md](deploy/README.md)。
+
+### 切换到 MySQL（本地进程版）
 
 ```powershell
 $env:SPRING_PROFILES_ACTIVE="mysql"

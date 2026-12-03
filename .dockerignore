@@ -1,0 +1,11 @@
+.git
+.gitignore
+data
+target/*
+!target/loom-0.1.0.jar
+frontend/node_modules
+frontend/.npm-cache
+frontend/.vite
+.screenshots
+docs
+*.log
