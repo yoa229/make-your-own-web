@@ -11,3 +11,4 @@ frontend/dist/
 .idea/
 .vscode/
 *.iml
+frontend/.vite/
