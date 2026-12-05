@@ -393,6 +393,48 @@ class CliAgentAdapterTest {
                 .contains("public/");
     }
 
+    @Test
+    @DisplayName("★ 提示词带【环境约束】：禁止 git、禁止装依赖、禁止工程文件（对所有 cli 引擎都生效）")
+    void promptCarriesEnvironmentConstraints() {
+        // 两种 cli 引擎各拼一次提示词：约束与"跑哪个 harness"无关，属于 cli 这条通道本身
+        List<String> commands = List.of(
+                "dsh --profile headless {prompt}",
+                "claude -p --output-format stream-json --verbose "
+                        + "--tools \"Read,Write,Edit,Glob,Grep\" --permission-mode acceptEdits "
+                        + "--strict-mcp-config --settings {settings}");
+
+        for (String command : commands) {
+            String prompt = adapter.buildPrompt(new RunContext(
+                    "u_1", "site_1", "我的站点", "个人作品", publicDir,
+                    cliEngine(command), model(), "", List.of(), "做一个首页", () -> false));
+
+            assertThat(prompt).as("引擎命令：%s", command)
+                    // 标题
+                    .contains("【环境约束】")
+                    // 一：可写范围就是当前目录
+                    .contains("当前工作目录就是站点的公开目录")
+                    .contains("你能改的只有它里面的文件")
+                    // 二：不要做任何 git 操作（平台负责版本控制）
+                    .contains("不要执行任何 git 操作")
+                    .contains("add / commit / checkout / reset")
+                    .contains("版本控制由平台负责")
+                    .contains(".git")
+                    // 三：不要装依赖（纯静态站点，没有构建步骤）
+                    .contains("不要安装依赖")
+                    .contains("npm / pnpm / yarn / pip install")
+                    .contains("没有构建步骤")
+                    .contains("HTML / CSS / JS / 图片 / 字体")
+                    // 四：不要创建工程文件
+                    .contains("node_modules")
+                    .contains(".npm-cache")
+                    .contains("package.json")
+                    .contains(".gitignore")
+                    .contains("它们不属于站点内容")
+                    // 用户这一句仍然在最前面之外的地方原样保留
+                    .contains("做一个首页");
+        }
+    }
+
     // ------------------------------------------------------------ 辅助
 
     private RunContext context(Path script, String content) {

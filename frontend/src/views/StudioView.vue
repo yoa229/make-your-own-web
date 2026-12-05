@@ -111,6 +111,16 @@ const currentAgent = computed(() =>
   app.agents.value.find((a) => a.id === session.value?.agentId) ?? null
 );
 const agentUnavailable = computed(() => !!currentAgent.value && !app.isEngineAvailable(currentAgent.value));
+/**
+ * 这一轮引擎的限制程度，由后端下发（`sandboxNote`）；空 = 不涉及（`api-direct`）。
+ *
+ * <p>铸造台是"用户按下发送"的地方，所以这里只显示<b>事实</b>：
+ * `claude-code` 是「只给文件工具、不能执行命令」，`dsh` 是「只能改站点目录，但可以执行命令」。
+ * 不再写"能访问整台机器的文件"——那句话曾经把 `dsh` 误报成危险引擎。
+ */
+const sandboxNote = computed(() =>
+  currentAgent.value?.kind === "cli" ? (currentAgent.value?.sandboxNote ?? "") : ""
+);
 const modelName = computed(() => app.modelName(session.value?.modelId));
 /**
  * 这一轮用的模型（从目录里取，拿不到就是 null）。
@@ -711,6 +721,8 @@ function toolIcon(kind: string) {
             <div class="composer-meta">
               <span class="mini-pill"><span class="agent-dot" :style="{ background: currentAgent?.accent }" /> {{ agentName }}</span>
               <span class="mini-pill muted">{{ app.engineKindLabel(currentAgent?.kind) }}</span>
+              <!-- 引擎限制程度：文案来自后端（sandboxNote），前端不自己编 -->
+              <span v-if="sandboxNote" class="mini-pill muted" :title="sandboxNote">{{ sandboxNote }}</span>
               <span class="mini-pill muted">{{ modelName }}</span>
               <span class="mini-pill muted">Ctrl + Enter 发送</span>
             </div>

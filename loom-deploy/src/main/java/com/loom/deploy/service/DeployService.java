@@ -84,6 +84,18 @@ public class DeployService {
      * 把 {@code workspaces/{siteId}/public} 部署到 {@code deploy/s/{slug}}。
      *
      * <p>幂等：可以重复调用，结果是"目标目录等于最新源目录"，不会产生重复产物。
+     *
+     * <h3>三步：过滤复制 → 校验 staging → 原子置换</h3>
+     * <ol>
+     *   <li><b>过滤复制</b>：{@code public/} 里属于"AI 装包 / 写配置留下的垃圾"的东西
+     *       （{@code .git/} {@code .npm-cache/} {@code node_modules/} {@code package.json} …）
+     *       不进 staging，清单见 {@link PublishExclusions}；</li>
+     *   <li><b>校验 staging</b>（{@link ArtifactVerifier}）：校验的是"真正要发出去的那份"，
+     *       所以排除必须发生在这里<b>之前</b> —— 否则几万个缓存文件会把发布拦在
+     *       {@code max-site-files} 上；</li>
+     *   <li><b>原子置换</b>：staging 与目标同卷，{@code rename} 是原子的，
+     *       外部读者只会看到完整的旧版本或完整的新版本。</li>
+     * </ol>
      */
     public Deployment deploy(String siteId, String slug, int version) {
         Path source = workspace.publicDir(siteId);
@@ -102,13 +114,30 @@ public class DeployService {
 
         Path staging = stagingDir(slug);
         try {
+            // ★ 顺序要紧：先<b>带过滤地复制</b>到 staging，再校验 staging。
+            //
+            // 以前是"先校验源目录、再整目录复制"，于是 harness 在 public/ 里跑过一次
+            // npm install 之后（.npm-cache 几万个文件），校验会先撞上 max-site-files 报
+            // 「文件数超限」，而用户改的那行文案其实早就写好了。排除清单见 PublishExclusions。
+            if (!Files.isDirectory(source)) {
+                throw new BizException(ErrorCode.ARTIFACT_INVALID,
+                        "站点还没有任何产物，先和 Agent 对话生成一版");
+            }
+            FileOps.deleteTree(staging);
+            int copied = FileOps.copyTree(source, staging, PublishExclusions::isContent);
+            if (copied == 0) {
+                // 全是工程垃圾（.gitignore / node_modules / .npm-cache …）：这不是"发布失败在别处"，
+                // 就是"一个能发布的文件都没有"，得说清楚，否则用户只会觉得平台坏了
+                throw new BizException(ErrorCode.ARTIFACT_INVALID,
+                        "没有可发布的页面内容：public/ 里只有工程文件（" + PublishExclusions.describe()
+                                + " 这类），先和 Agent 对话让它把页面写出来");
+            }
+
             // 上限是可调业务参数（app_settings），每次发布读一次；改完下一发布就生效
-            ArtifactVerifier.Summary summary = verifier.verify(source,
+            ArtifactVerifier.Summary summary = verifier.verify(staging,
                     settings.intValue(AppSetting.MAX_SITE_FILES),
                     settings.intValue(AppSetting.MAX_SITE_SIZE_MB));
 
-            FileOps.deleteTree(staging);
-            FileOps.copyTree(source, staging);
             // target 的父目录就是 deployRoot()，WorkspaceStore 已经保证它存在
             FileOps.swapDirectory(staging, target);
 

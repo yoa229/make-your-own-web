@@ -43,17 +43,25 @@ function usable(agent: Agent): boolean {
 }
 
 /**
- * 这个引擎是不是<b>不受平台沙箱限制</b>的 harness。
+ * 这个引擎的限制程度，由后端给的两句话说明（`sandboxed` + `sandboxNote`）。
  *
- * <p>判据只有后端下发的 `sandboxed`：`kind='cli'` 的引擎如果命令里没有工具白名单 /
- * 权限模式 / 平台受限设置，它就是一个普通的子进程 —— 能读写<b>整台机器</b>的文件，
- * 不只是当前站点目录。`kind='llm'` 不在这里（平台自己发 HTTP 请求，没有进程可越界）。
+ * <p>三种情况（判据见后端 `EngineSandbox`）：
+ * - `sandboxNote` 为空 → **不涉及**（`kind='llm'`：平台自己发 HTTP 请求，没有子进程）；
+ * - `sandboxed=true` → 平台能保证它写不出站点目录。两种引擎的差别写在文案里：
+ *   `claude-code` 只给文件工具、不能执行命令；`dsh` 能执行命令、但只能改站点目录；
+ * - `sandboxed=false` 且有文案 → 认不出来的 harness，平台没有下发任何限制参数。
  *
- * <p>为什么单独拿出来：这是平台里唯一一处"配置本身带着安全风险"的提示，
- * 用户必须在使用前看到，而不是靠"没看到角标"去推断。
+ * <p>为什么文案全部来自后端：这里曾经写死过「可访问整台机器的文件」，
+ * 而 `dsh` 其实有自己的文件写入沙箱（写站外会拿到
+ * `[sandbox: file access denied under workspace-write mode]`）—— 一句误报把用户吓跑了。
  */
-function unrestricted(agent: Agent): boolean {
-  return agent.kind === "cli" && !agent.sandboxed;
+function sandboxNote(agent: Agent): string {
+  return agent.kind === "cli" ? (agent.sandboxNote ?? "") : "";
+}
+
+/** 角标上的短标签：受限 / 未设限；说明放在 `title` 与卡片里的那行小字 */
+function sandboxLabel(agent: Agent): string {
+  return agent.sandboxed ? "受限模式" : "未设限";
 }
 
 /** 卡片右上角的状态：未安装 > 停用 > 在线 */
@@ -100,31 +108,33 @@ function stateClass(agent: Agent): string {
         <!-- 引擎类型：真 harness（起外部进程）还是平台直连模型 API -->
         <span class="mini-tag" :class="{ muted: agent.kind !== 'cli' }">{{ app.engineKindLabel(agent.kind) }}</span>
         <!--
-          受限模式：命令里下发了工具白名单 / 权限模式 / 平台受限设置（sandboxed）。
-          只给文件工具、站外写入由 harness 直接拒绝；平台跑完还会核查站点目录之外有没有被改动。
-          后端没给这个字段时不显示 —— 不编造"已经关住了"。
+          限制程度：文案由后端下发（`sandboxNote`），前端不自己编。
+          角标只给一眼可见的"受限 / 未设限"，完整说明放在下面那行小字里 ——
+          「能执行命令」和「不能执行命令」的差别，用户得看得见。
         -->
-        <span
-          v-if="agent.sandboxed"
-          class="mini-tag sandboxed-tag"
-          title="受限模式：只给文件工具（无 Bash / 无网络），站外写入直接拒绝；平台跑完还会核查站点目录之外是否被改动"
-        >受限模式</span>
-        <span
-          v-else-if="unrestricted(agent)"
-          class="mini-tag muted"
-          title="没有下发工具白名单 / 权限模式 / 平台受限设置：这个 harness 是一个普通子进程"
-        >不受沙箱限制</span>
+        <template v-if="sandboxNote(agent)">
+          <span
+            class="mini-tag"
+            :class="agent.sandboxed ? 'sandboxed-tag' : 'muted'"
+            :title="sandboxNote(agent)"
+          >{{ sandboxLabel(agent) }}</span>
+          <!-- div 而不是 p：`.agent-card > p` 是描述文字的样式（muted / min-height） -->
+          <div class="muted small" style="margin: 2px 0 0">{{ sandboxNote(agent) }}</div>
+        </template>
         <p>{{ agent.description }}</p>
         <!--
-          不受限的 harness 必须显式警告：它会以服务进程的身份跑在这台机器上，
-          能读到站点目录之外的一切（源码、配置、数据库口令、其他用户的数据）。
-          这里不禁用它 —— 该不该用是管理员/用户的决定，平台的责任是把风险说清楚。
-          用 div 而不是 p：`.agent-card > p` 是描述文字的弱化样式（muted / min-height），
-          而这条提示要显眼 —— 它是唯一一处"配置自带安全风险"的提示。
+          未设限的 harness 仍然要显眼地提示一次：它会以服务进程的身份跑在这台机器上，
+          能执行任意命令。文案同样来自后端 —— 平台只说它知道的事（"没下发限制参数"），
+          不替引擎保证"能碰哪些文件"。
+          用 div 而不是 p：`.agent-card > p` 是描述文字的弱化样式，这条要显眼。
         -->
-        <div v-if="unrestricted(agent)" class="form-error" style="display: flex; gap: 7px; align-items: flex-start">
+        <div
+          v-if="agent.kind === 'cli' && !agent.sandboxed && sandboxNote(agent)"
+          class="form-error"
+          style="display: flex; gap: 7px; align-items: flex-start"
+        >
           <AlertTriangle :size="13" style="flex: 0 0 auto; margin-top: 2px" />
-          <span>该引擎不受平台沙箱限制，运行时可访问整台机器的文件。仅建议在容器内使用。</span>
+          <span>{{ sandboxNote(agent) }}。仅建议在容器内使用。</span>
         </div>
         <div class="strength-row">
           <span v-for="p in agent.protocols" :key="p" class="protocol-pill" :class="protocolClass(p)">{{ app.protocolName(p) }}</span>
@@ -178,8 +188,10 @@ function stateClass(agent: Agent): string {
     <aside class="agents-note">
       <Sparkles :size="18" />
       <p>
-        Agent 跑在自己的工作区里，正常情况下只写当前站点，看不到宿主文件、其他用户、Docker 或数据库。
-        标了「不受沙箱限制」的引擎是例外：它就是个能碰整台机器的进程，只建议放在容器里跑。
+        Agent 跑在自己的工作区里，正常情况下只能写当前站点，看不到其他用户、Docker 或数据库。
+        区别在「限制程度」：<b>只给文件工具</b>的引擎连命令都执行不了；<b>有文件写入沙箱</b>的引擎
+        能执行命令，但只能改站点目录。个别引擎平台没有下发任何限制参数，卡片上会写清楚 ——
+        那种建议只放在容器里跑。
       </p>
     </aside>
 

@@ -365,10 +365,14 @@ public class CliAgentAdapter implements AgentAdapter {
     // ------------------------------------------------------------ 提示词
 
     /**
-     * 站名 / 分类 / 现有文件清单 + 用户这句话。
+     * 站名 / 分类 / 现有文件清单 + 环境约束 + 用户这句话。
      *
      * <p><b>不做</b>文件块格式约束：harness 有它自己的工具（读文件、写文件），
      * 平台不再要求它吐 {@code <<<FILE index.html>>>}。这正是两种引擎的分水岭。
+     *
+     * <p>{@code 【环境约束】} 那一段对<b>所有</b> {@code kind='cli'} 引擎生效
+     * （这个适配器只处理 cli；{@code api-direct} 走 {@link LlmAgentAdapter}，不执行命令，
+     * 因此不需要这些约束）。内容见方法里逐条的注释 —— 每一条都对应一次线上事故。
      */
     String buildPrompt(RunContext context) {
         StringBuilder prompt = new StringBuilder();
@@ -416,6 +420,23 @@ public class CliAgentAdapter implements AgentAdapter {
         prompt.append("2. 入口是 index.html，样式 styles.css，脚本 app.js，全部相对路径引用；\n");
         prompt.append("3. 页面要响应式，360px 宽度下也成立；\n");
         prompt.append("4. 只改这个目录里的文件。\n\n");
+
+        // ★ 环境约束：这一段的每一句都来自线上事故，不是"说明书里的客气话"。
+        //   - git 操作：dsh 在 public/ 里 git add/commit，甚至去写 public/ 之外的 .git/index.lock，
+        //     结果拿到 Permission denied（[sandbox: file access denied under workspace-write mode]）
+        //     再报一堆失败；提交这件事平台自己会做（SiteVersionService.commitAll）；
+        //   - 装依赖：它在 2 核服务器上跑 npm install，几分钟没有任何产出，还把 .npm-cache/
+        //     留在站点目录里污染发布产物、把发布校验顶到 max-site-files 上限；
+        //   - 工程文件：package.json / .gitignore / node_modules 一旦出现，站点就不再是
+        //     "一堆静态文件"，部署与预览都要为它们做特殊处理。
+        prompt.append("【环境约束】\n");
+        prompt.append("- 当前工作目录就是站点的公开目录，你能改的只有它里面的文件。\n");
+        prompt.append("- 不要执行任何 git 操作（add / commit / checkout / reset）：版本控制由平台负责，\n");
+        prompt.append("  你的改动平台会自动提交；`.git` 目录不在你的可写范围内，尝试提交只会浪费时间。\n");
+        prompt.append("- 不要安装依赖：不要跑 npm / pnpm / yarn / pip install。这里是纯静态站点，\n");
+        prompt.append("  产物只能是 HTML / CSS / JS / 图片 / 字体等静态资源，没有构建步骤。\n");
+        prompt.append("- 不要创建 node_modules、.npm-cache、package.json、.gitignore 这类工程文件，\n");
+        prompt.append("  它们不属于站点内容。\n\n");
 
         prompt.append("这次的要求：\n").append(context.userContent()).append('\n');
         return prompt.toString();

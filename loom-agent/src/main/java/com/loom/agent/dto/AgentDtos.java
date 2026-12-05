@@ -1,6 +1,7 @@
 package com.loom.agent.dto;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
+import com.loom.agent.adapter.EngineSandbox;
 import com.loom.agent.adapter.HarnessCommand;
 import com.loom.agent.model.AgentDef;
 import com.loom.agent.model.ChatMessage;
@@ -27,26 +28,41 @@ public final class AgentDtos {
      * @param available 这台机器上能不能用：{@code kind='cli'} 时表示命令能否解析到
      *                  （界面据此置灰并提示"未安装"）；{@code kind='llm'} 恒为 true
      *                  （"有没有配 Key"是<b>某个用户</b>的事，另由 {@code hasApiKey} 表达）
-     * @param sandboxed 命令里有没有下发限制参数（工具白名单 / 权限模式 / 平台受限设置）。
-     *                  界面据此显示"受限模式"角标；<b>它只是说明"管理员配了笼子"</b>，
-     *                  真正的越界由 {@code OutsideChangeGuard} 事后核查
+     * @param sandboxed 平台能不能保证"它写不出站点目录" —— <b>不再是</b>"命令里有没有限制参数"。
+     *                  三态见 {@code AgentDtos#sandboxedOf} 与 {@link EngineSandbox}：
+     *                  <ul>
+     *                    <li>{@code claude-code}：{@code true} —— 工具白名单 + 站外写入直接拒绝；
+     *                        <b>连命令都执行不了</b>（最严）；</li>
+     *                    <li>{@code dsh}：{@code true} —— 有自己的工作区文件沙箱，
+     *                        写站外会拿到 {@code [sandbox: file access denied under workspace-write mode]}，
+     *                        但<b>能执行任意命令</b>；</li>
+     *                    <li>{@code api-direct}（{@code kind='llm'}）：{@code false} + {@code sandboxNote=null}
+     *                        —— 平台自己发 HTTP 请求，没有子进程，界面不显示；</li>
+     *                    <li>认不出来的 {@code cli}：{@code false} + 未限制的说明文案。</li>
+     *                  </ul>
+     *                  真正的越界仍由 {@code OutsideChangeGuard} 事后核查（两件事互相独立）。
+     * @param sandboxNote 给用户看的一句话（{@code 受限 · …} / {@code 未限制 · …}）；
+     *                  {@code null} 表示<b>不涉及</b>（{@code kind='llm'}），界面整块不显示。
+     *                  <b>前端不要自己编这类文案</b>：说错"能访问整台机器的文件"会把用户吓跑。
      */
     public record AgentView(
             String id, String name, String vendor, String version, String description,
             String accent, List<String> protocols, List<String> models,
             List<String> capabilities, boolean enabled, String kind, boolean available,
-            boolean sandboxed
+            boolean sandboxed, String sandboxNote
     ) {
         /**
          * @param models 该引擎能驱动的模型 id（由协议交集推导，不是配置项）
          */
         public static AgentView of(AgentDef def, List<String> compatibleModels) {
+            EngineSandbox.Info sandbox = EngineSandbox.of(def);
             return new AgentView(def.getId(), def.getName(), def.getVendor(), def.getVersion(),
                     def.getDescription(), def.getAccent(),
                     def.getProtocols() == null ? List.of() : def.getProtocols(),
                     compatibleModels == null ? List.of() : compatibleModels,
                     def.getCapabilities() == null ? List.of() : def.getCapabilities(),
-                    def.isEnabled(), kindOf(def), availableOf(def), sandboxedOf(def));
+                    def.isEnabled(), kindOf(def), availableOf(def),
+                    sandbox.sandboxed(), sandbox.note());
         }
 
         public static AgentView of(AgentDef def) {
@@ -67,9 +83,20 @@ public final class AgentDtos {
             return !AgentDef.KIND_CLI.equals(kindOf(def)) || HarnessCommand.available(def.getCommand());
         }
 
-        /** 命令里有没有下发限制参数（工具白名单 / 权限模式 / 平台受限设置） */
+        /**
+         * 平台能不能保证"它写不出站点目录"。
+         *
+         * <p>判据已从"命令里有没有限制参数"改成 {@link EngineSandbox#of}：
+         * {@code dsh} 没有工具白名单，但它自己的文件沙箱边界就是工作目录 ——
+         * 以前这里返回 {@code false}，界面就报了"可访问整台机器的文件"，是误报。
+         */
         static boolean sandboxedOf(AgentDef def) {
-            return AgentDef.KIND_CLI.equals(kindOf(def)) && HarnessCommand.restricted(def.getCommand());
+            return EngineSandbox.of(def).sandboxed();
+        }
+
+        /** 沙箱说明文案；{@code null} = 不涉及（界面不显示） */
+        static String sandboxNoteOf(AgentDef def) {
+            return EngineSandbox.of(def).note();
         }
     }
 
@@ -95,14 +122,15 @@ public final class AgentDtos {
     public record PublicAgentView(
             String id, String name, String vendor, String version, String description,
             String accent, List<String> protocols, List<String> capabilities, String kind,
-            boolean sandboxed
+            boolean sandboxed, String sandboxNote
     ) {
         public static PublicAgentView of(AgentDef def) {
+            EngineSandbox.Info sandbox = EngineSandbox.of(def);
             return new PublicAgentView(def.getId(), def.getName(), def.getVendor(),
                     def.getVersion(), def.getDescription(), def.getAccent(),
                     def.getProtocols() == null ? List.of() : List.copyOf(def.getProtocols()),
                     def.getCapabilities() == null ? List.of() : List.copyOf(def.getCapabilities()),
-                    AgentView.kindOf(def), AgentView.sandboxedOf(def));
+                    AgentView.kindOf(def), sandbox.sandboxed(), sandbox.note());
         }
     }
 

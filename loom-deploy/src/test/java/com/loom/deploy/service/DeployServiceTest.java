@@ -1,7 +1,9 @@
 package com.loom.deploy.service;
 
 import com.loom.common.api.BizException;
+import com.loom.common.api.ErrorCode;
 import com.loom.common.config.LoomProperties;
+import com.loom.common.settings.AppSetting;
 import com.loom.common.settings.SettingsService;
 import com.loom.common.workspace.WorkspaceStore;
 import com.loom.deploy.DeployTestApplication;
@@ -167,6 +169,88 @@ class DeployServiceTest {
                 .isInstanceOf(BizException.class);
         assertThatThrownBy(() -> deploy.undeploy(SITE, "../evil"))
                 .isInstanceOf(BizException.class);
+    }
+
+    // ------------------------------------------------------------ 发布排除（AI 装包 / 写配置留下的垃圾）
+
+    @Test
+    @DisplayName("★ .npm-cache / node_modules 里的文件不进发布产物，但正常资源 img/logo.png 在")
+    void junkFilesAreNotPublished() throws IOException {
+        writeSite("<html>v1</html>");
+        Path publicDir = workspace.publicDir(SITE);
+
+        // harness 顺手留下的工程文件与依赖缓存
+        Files.writeString(publicDir.resolve(".gitignore"), "node_modules/\n*.log\n");
+        Files.writeString(publicDir.resolve("package.json"), "{\"name\":\"site\"}");
+        Files.writeString(publicDir.resolve("package-lock.json"), "{}");
+        Path npmCache = Files.createDirectories(publicDir.resolve(".npm-cache"));
+        Files.writeString(npmCache.resolve("index-v5"), "cacache");
+        Path modules = Files.createDirectories(publicDir.resolve("node_modules").resolve("react"));
+        Files.writeString(modules.resolve("index.js"), "module.exports={}");
+        Files.writeString(publicDir.resolve("npm-debug.log"), "boom");
+        // 正常资源：一张图片和字体目录
+        Path images = Files.createDirectories(publicDir.resolve("img"));
+        Files.write(images.resolve("logo.png"), new byte[]{(byte) 0x89, 'P', 'N', 'G'});
+        Path fonts = Files.createDirectories(publicDir.resolve("fonts"));
+        Files.write(fonts.resolve("zh.woff2"), new byte[]{1, 2, 3, 4});
+
+        Deployment record = deploy.deploy(SITE, SLUG, 1);
+
+        Path deployed = workspace.deploySiteDir(SLUG);
+        // 站点内容在（含深层资源目录）
+        assertThat(deployed.resolve("index.html")).exists();
+        assertThat(deployed.resolve("styles.css")).exists();
+        assertThat(deployed.resolve("img").resolve("logo.png")).exists();
+        assertThat(deployed.resolve("fonts").resolve("zh.woff2")).exists();
+        // 工程垃圾一个都不在
+        assertThat(deployed.resolve(".gitignore")).doesNotExist();
+        assertThat(deployed.resolve("package.json")).doesNotExist();
+        assertThat(deployed.resolve("package-lock.json")).doesNotExist();
+        assertThat(deployed.resolve(".npm-cache")).doesNotExist();
+        assertThat(deployed.resolve("node_modules")).doesNotExist();
+        assertThat(deployed.resolve("npm-debug.log")).doesNotExist();
+
+        // 记录里的文件数 = 真正发出去的那些（index.html + styles.css + logo.png + zh.woff2）
+        assertThat(record.getStatus()).isEqualTo(DeployStatus.LIVE);
+        assertThat(record.getFiles()).isEqualTo(4);
+    }
+
+    @Test
+    @DisplayName("★ 排除在校验之前：public/.npm-cache 塞 2000 个文件，发布仍然成功（不会撞 max-site-files=1000）")
+    void exclusionHappensBeforeVerification() throws IOException {
+        writeSite("<html>v1</html>");
+        Path npmCache = Files.createDirectories(workspace.publicDir(SITE).resolve(".npm-cache"));
+        // 真实的 .npm-cache 动辄几万个文件：这里 2000 个已经超过默认上限 1000
+        for (int i = 0; i < 2000; i++) {
+            Files.writeString(npmCache.resolve("content-" + i), "x");
+        }
+        assertThat(settings.intValue(AppSetting.MAX_SITE_FILES)).isEqualTo(1000);
+
+        Deployment record = deploy.deploy(SITE, SLUG, 1);
+
+        assertThat(record.getStatus()).isEqualTo(DeployStatus.LIVE);
+        assertThat(record.getFiles()).isEqualTo(2); // index.html + styles.css，缓存一个都不算
+        assertThat(workspace.deploySiteDir(SLUG).resolve(".npm-cache")).doesNotExist();
+        assertThat(workspace.deploySiteDir(SLUG).resolve("index.html")).exists();
+    }
+
+    @Test
+    @DisplayName("★ 排完之后一个可发布文件都没有 → 发布失败，消息说清「没有可发布的页面内容」")
+    void nothingPublishableFails() throws IOException {
+        Path publicDir = workspace.publicDir(SITE);
+        Files.createDirectories(publicDir);
+        Files.writeString(publicDir.resolve(".gitignore"), "node_modules/\n");
+
+        assertThatThrownBy(() -> deploy.deploy(SITE, SLUG, 1))
+                .isInstanceOf(BizException.class)
+                .hasMessageContaining("没有可发布的页面内容")
+                .extracting(e -> ((BizException) e).errorCode())
+                .isEqualTo(ErrorCode.ARTIFACT_INVALID);
+
+        assertThat(workspace.deploySiteDir(SLUG)).doesNotExist();
+        assertThat(deploy.history(SITE))
+                .extracting(Deployment::getStatus)
+                .contains(DeployStatus.FAILED);
     }
 
     @Test

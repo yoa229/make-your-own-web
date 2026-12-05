@@ -72,15 +72,30 @@ export interface Agent {
    */
   available: boolean;
   /**
-   * 命令里有没有下发限制参数（工具白名单 / 权限模式 / 平台受限设置）。
+   * 平台能不能保证「它写不出站点目录」—— 不再是「命令里有没有限制参数」。
    *
-   * <p>为 true 时界面显示「受限模式」角标：这个引擎的 harness <b>被关住了</b>
-   * ——只给文件工具、站外写入直接拒绝。后端还会在跑完之后核查站点目录之外有没有被改动
-   * （设置项 `harness.outside-check`），两件事互相独立。
+   * <p>三种取值对应三种引擎（详见后端 `EngineSandbox`）：
+   * - `claude-code`：`true` —— 工具白名单 + 站外写入直接拒绝，**连命令都执行不了**（最严）；
+   * - `dsh`：`true` —— 有自己的文件写入沙箱（写站外会拿到
+   *   `[sandbox: file access denied under workspace-write mode]`），但**能执行任意命令**；
+   * - `api-direct`（`kind='llm'`）：`false` 且没有说明文案 —— 平台自己发 HTTP 请求，
+   *   没有子进程，界面整块不显示。
    *
-   * <p>可选：老响应里没有这个字段时按 false 处理，界面就不贴角标（不编造"已关住"）。
+   * <p>所以**不要**再从 `sandboxed === false` 推出「可以访问整台机器的文件」：
+   * 那句话曾经把 `dsh` 误报成危险的引擎。文案一律取 `sandboxNote`。
+   *
+   * <p>可选：老响应里没有这个字段时按 false 处理，界面不贴角标（不编造"已关住"）。
    */
   sandboxed?: boolean;
+  /**
+   * 限制程度的一句话说明，由后端下发（`受限 · …` / `未限制 · …`）；
+   * `null` / 缺省 = **不涉及**（`kind='llm'`），界面不显示。
+   *
+   * <p>前端**不要自己编**这类文案：说错一句话，用户就不敢用本来能用的引擎。
+   * 后端还会在跑完之后核查站点目录之外有没有被改动（设置项 `harness.outside-check`），
+   * 两件事互相独立。
+   */
+  sandboxNote?: string | null;
 }
 
 /**
@@ -113,8 +128,10 @@ export interface PublicAgent {
    * 引擎类型。公开接口只给 `kind`，**永远不给 `command`** —— 那是服务器上的路径与命令。
    */
   kind?: EngineKind;
-  /** 命令里有没有下发限制参数（工具白名单 / 权限模式 / 平台受限设置）→ 界面显示「受限模式」 */
+  /** 平台能不能保证「它写不出站点目录」；语义见 {@link Agent.sandboxed} */
   sandboxed?: boolean;
+  /** 限制程度的一句话说明（`受限 · …` / `未限制 · …`）；`null` = 不涉及，界面不显示 */
+  sandboxNote?: string | null;
 }
 
 /**

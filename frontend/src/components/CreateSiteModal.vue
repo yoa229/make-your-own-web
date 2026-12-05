@@ -46,17 +46,20 @@ const usableEngines = computed(() => engines.value.filter((a) => app.isEngineAva
 const selectedAgent = computed(() => engines.value.find((a) => a.id === form.agentId));
 
 /**
- * 选中的引擎是不是<b>不受平台沙箱限制</b>的 harness。
+ * 选中引擎的限制程度说明，**由后端下发**（`sandboxNote`）。
  *
- * <p>判据只有后端下发的 `sandboxed`：`kind='cli'` 且命令里没有工具白名单 /
- * 权限模式 / 平台受限设置时，它是一个普通子进程 —— 能碰整台机器的文件。
- * `kind='llm'` 不在此列（平台自己发 HTTP 请求，没有进程可越界）。
+ * <p>三种取值（判据见后端 `EngineSandbox`）：
+ * - 空 → 不涉及（`api-direct`：平台自己发 HTTP 请求，没有子进程），不显示；
+ * - `受限 · 只给文件工具、不能执行命令` → `claude-code`（最严）；
+ * - `受限 · 只能改站点目录，但可以执行命令` → `dsh`（有自己的文件写入沙箱）；
+ * - `未限制 · …` → 认不出来的 harness，平台没下发限制参数，用警告色。
  *
  * <p>放在这一步而不是只放在 Agent 工坊：真正"按下开始造站"发生在这里，
- * 风险提示必须和这次选择出现在同一屏。
+ * 风险提示必须和这次选择出现在同一屏。文案<b>不再</b>写"可访问整台机器的文件" ——
+ * 那句话对 `dsh` 是误报（它有文件写入沙箱，写站外会被拒）。
  */
-const selectedEngineUnrestricted = computed(
-  () => selectedAgent.value?.kind === "cli" && !selectedAgent.value?.sandboxed
+const selectedSandboxNote = computed(() =>
+  selectedAgent.value?.kind === "cli" ? (selectedAgent.value?.sandboxNote ?? "") : ""
 );
 
 /**
@@ -244,10 +247,15 @@ function goStudio() {
                 目录里的引擎都没装在这台服务器上（harness 缺失），请联系管理员。
               </p>
               <!--
-                不受沙箱限制的 harness：选择它的这一刻就把风险说清楚（不禁用，用户自己决定）
+                限制程度：文案由后端下发（`sandboxNote`）。受限的用提示色（说明它被关住了），
+                未设限的用警告色（平台确实没有下发任何限制参数）。
               -->
-              <p v-if="selectedEngineUnrestricted" class="form-error">
-                「{{ selectedAgent?.name }}」不受平台沙箱限制，运行时可访问整台机器的文件。仅建议在容器内使用。
+              <p
+                v-if="selectedSandboxNote"
+                :class="selectedAgent?.sandboxed ? 'hint' : 'form-error'"
+              >
+                「{{ selectedAgent?.name }}」{{ selectedSandboxNote }}
+                <template v-if="!selectedAgent?.sandboxed">，仅建议在容器内使用。</template>
               </p>
               <div class="field">
                 <span>模型 · {{ selectedAgent?.name ?? "—" }}</span>
