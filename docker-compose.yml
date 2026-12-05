@@ -8,6 +8,12 @@
 #      cp .env.example .env        # 然后改掉里面的密码
 #      docker compose up -d --build
 #
+#  国内网络相关的三处（详见 deploy/DEPLOY.md §2.1 与 §5.1）：
+#    · 基础镜像     → 不在仓库里，是服务器上 /etc/docker/daemon.json 的 registry-mirrors
+#    · Maven 依赖   → 下面 services.loom.build.args.MAVEN_MIRROR（默认阿里云公共仓库）
+#    · npm 依赖     → 下面 services.nginx.build.args.NPM_REGISTRY（默认 npmmirror）
+#  两个 build args 的默认值与"怎么回官方源"写在 .env.example 末尾。
+#
 #  三个服务：
 #      mysql   数据库（不映射端口，只在 compose 内网可达）
 #      loom    后端 Spring Boot（不映射端口；**只能 1 个副本**，见下）
@@ -88,6 +94,15 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        # 构建期用的 Maven 仓库镜像（只影响 `mvn package` 那一层，不影响运行中的容器）。
+        #
+        # 注意这里用的是 `${VAR-默认值}`，**不是** `${VAR:-默认值}`：
+        #   - .env 里没写这个键        → 用默认值（阿里云公共仓库）
+        #   - .env 里写了 MAVEN_MIRROR=（空） → **原样传空**给 docker build，
+        #     Dockerfile 里检测到空值就回落到官方 Maven Central
+        # 用 `:-` 的话空值会被默认值顶掉，"留空 = 官方源"这条路就断了。
+        MAVEN_MIRROR: "${MAVEN_MIRROR-https://maven.aliyun.com/repository/public}"
     image: loom-backend:latest
     container_name: loom-backend
     restart: unless-stopped
@@ -142,6 +157,11 @@ services:
     build:
       context: .
       dockerfile: deploy/nginx/Dockerfile
+      args:
+        # 构建期用的 npm registry（只影响 `npm ci` 那一层）。
+        # `${VAR-默认}` 的取空值和官方源规则同上面的 MAVEN_MIRROR：
+        # 不写这个键 = npmmirror；写成 NPM_REGISTRY= = 官方 registry.npmjs.org。
+        NPM_REGISTRY: "${NPM_REGISTRY-https://registry.npmmirror.com}"
     image: loom-web:latest
     container_name: loom-nginx
     restart: unless-stopped

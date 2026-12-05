@@ -18,7 +18,13 @@
 #  **不在容器里用**。那个 settings.xml 把 <localRepository> 写死成
 #  D:/develop/agent/make-your-own-web/.m2repo —— 容器里没有这个路径，也不该把
 #  宿主机的离线仓库塞进镜像（平台不同、体积大、还会让构建结果依赖构建机的缓存）。
-#  所以这里走默认中央仓库；构建缓存由下面的 BuildKit cache mount 兜住。
+#  容器里用的是下面 ① **现生成**的一份最小 settings.xml（只写 <mirror>，不碰
+#  localRepository），默认指向阿里云公共仓库（国内服务器上比中央仓库快一个数量级）；
+#  下载下来的 jar 交给 BuildKit cache mount 兜住。
+#
+#  想换成官方源 / 公司 Nexus：
+#      docker build --build-arg MAVEN_MIRROR= -t loom-backend:latest .        ← 空值 = 官方
+#      docker compose build loom          ← 走 .env 里的 MAVEN_MIRROR（见 .env.example）
 # =============================================================================
 
 
@@ -27,7 +33,51 @@ FROM maven:3.9-eclipse-temurin-21 AS builder
 
 WORKDIR /build
 
-# ① 依赖图层：只拷 pom（7 个模块的 pom 一个都不能少，Maven 要靠它们算依赖树）。
+# ① Maven 仓库镜像（默认阿里云；传 --build-arg MAVEN_MIRROR= 空值即回官方中央仓库）
+#
+#  ★ settings.xml 为什么不放进 /root/.m2（这是最容易踩的坑）：
+#    下面两条 mvn 都带 `--mount=type=cache,target=/root/.m2`，那个目录在构建时会被
+#    BuildKit 的缓存卷**整个盖住** —— 用 COPY 把 settings.xml 放到 /root/.m2/ 会被缓存卷
+#    遮掉（构建时看不见，还可能读到上一次构建残留的旧文件）；反过来，把 settings 写进
+#    缓存卷（在带 mount 的 RUN 里生成）又会让它跨次构建赖着不走，改了 MAVEN_MIRROR
+#    却"没生效"就是这么来的。
+#    所以这里把它生成在 /build/.m2-settings.xml —— 普通镜像层，ARG 一变这一层就自动失效
+#    重建；缓存卷里只留 repository/ 里的 jar。职责分开：**配置跟 ARG 走，jar 跟缓存走**。
+#    下面两条 mvn 都用 `-s /build/.m2-settings.xml` 显式指过来；-s 的优先级高于用户级
+#    settings，所以即便缓存卷里躺着一份旧的 /root/.m2/settings.xml 也影响不到这次构建。
+#
+#  ★ <id> 固定写成 loom-mirror：Maven 会把"这个 jar 是从哪个 repository id 下的"记进本地
+#    仓库的 _remote.repositories，id 稳定、只换 <url> 就不会触发重新下载。
+#
+#  ★ 空值 = 官方源：MAVEN_MIRROR 为空时干脆不写 <mirrors> 段，Maven 自然回落到官方中央仓库。
+ARG MAVEN_MIRROR=https://maven.aliyun.com/repository/public
+
+RUN set -eu; \
+    { \
+      echo '<?xml version="1.0" encoding="UTF-8"?>'; \
+      echo '<settings xmlns="http://maven.apache.org/SETTINGS/1.0.0"'; \
+      echo '          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"'; \
+      echo '          xsi:schemaLocation="http://maven.apache.org/SETTINGS/1.0.0 https://maven.apache.org/xsd/settings-1.0.0.xsd">'; \
+      if [ -n "${MAVEN_MIRROR:-}" ]; then \
+        echo '  <mirrors>'; \
+        echo '    <mirror>'; \
+        echo '      <id>loom-mirror</id>'; \
+        echo '      <name>loom build mirror</name>'; \
+        echo "      <url>${MAVEN_MIRROR}</url>"; \
+        echo '      <mirrorOf>*</mirrorOf>'; \
+        echo '    </mirror>'; \
+        echo '  </mirrors>'; \
+      fi; \
+      echo '</settings>'; \
+    } > /build/.m2-settings.xml; \
+    if [ -n "${MAVEN_MIRROR:-}" ]; then \
+      echo "[build] Maven 镜像源 = ${MAVEN_MIRROR}"; \
+    else \
+      echo '[build] MAVEN_MIRROR 为空 → 使用 Maven 官方中央仓库'; \
+    fi; \
+    cat /build/.m2-settings.xml
+
+# ② 依赖图层：只拷 pom（7 个模块的 pom 一个都不能少，Maven 要靠它们算依赖树）。
 #    源码改动不会击穿这一层，二次构建能省掉几分钟的下载时间。
 COPY pom.xml            ./
 COPY loom-common/pom.xml loom-common/
@@ -38,18 +88,21 @@ COPY loom-site/pom.xml   loom-site/
 COPY loom-admin/pom.xml  loom-admin/
 COPY loom-boot/pom.xml   loom-boot/
 
-# ② 依赖预拉取
+# ③ 依赖预拉取
 #     -DexcludeGroupIds=com.loom：兄弟模块此时还没有编译产物，跳过它们（否则必然报
 #       "Could not resolve dependencies ... com.loom:loom-common:2.0.0-SNAPSHOT"）。
 #     `|| true`：这一层**只是预热**，插件解析失败也不该让整个构建挂掉 ——
 #     下面真正的 package 会把缺的东西补下来（只是慢一点，不会错）。
 #     --mount=type=cache：把 m2 仓库留在构建机缓存里，跨次构建复用（不进镜像）。
-#     如果国内拉中央仓库太慢，可以在下面两条 mvn 命令里加
-#     -s /build/.m2-settings.xml 并自己 COPY 一份阿里云镜像的 settings.xml。
+#     -s：用 ① 生成的那份 settings.xml，镜像源就是在这一步开始生效的。
+#     顺手把缓存卷里可能残留的 /root/.m2/settings.xml 删掉：-s 已经压过它，但留着只会
+#     让人排查"镜像源怎么没生效"时看错文件。
 RUN --mount=type=cache,target=/root/.m2 \
-    mvn -B -ntp -DskipTests -DexcludeGroupIds=com.loom dependency:go-offline || true
+    rm -f /root/.m2/settings.xml && \
+    mvn -B -ntp -s /build/.m2-settings.xml \
+        -DskipTests -DexcludeGroupIds=com.loom dependency:go-offline || true
 
-# ③ 源码（含 src/test：-DskipTests 只是不跑测试，仍然要编译测试源码）
+# ④ 源码（含 src/test：-DskipTests 只是不跑测试，仍然要编译测试源码）
 COPY loom-common/src loom-common/src
 COPY loom-user/src   loom-user/src
 COPY loom-agent/src  loom-agent/src
@@ -58,10 +111,11 @@ COPY loom-site/src   loom-site/src
 COPY loom-admin/src  loom-admin/src
 COPY loom-boot/src   loom-boot/src
 
-# ④ 编译打包。产物名由 loom-boot/pom.xml 的 <finalName>loom</finalName> 决定：
+# ⑤ 编译打包。产物名由 loom-boot/pom.xml 的 <finalName>loom</finalName> 决定：
 #    loom-boot/target/loom.jar（spring-boot-maven-plugin 已 repackage 成可执行 jar）
+#    -s 同上：镜像源在编译期同样生效（缺的依赖会在这一步补齐）。
 RUN --mount=type=cache,target=/root/.m2 \
-    mvn -B -ntp -DskipTests package
+    mvn -B -ntp -s /build/.m2-settings.xml -DskipTests package
 
 
 # ---------------------------------------------------------------- 运行阶段

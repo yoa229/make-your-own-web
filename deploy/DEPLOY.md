@@ -29,7 +29,7 @@
 | 已有软件 | `git 2.43.0`（用来拉代码；没有也能用 `scp`/`tar` 传） |
 | 没有的软件 | Java、Node、Maven、Docker —— 前三样**不需要装**（编译在镜像构建阶段完成），Docker 见 §2 |
 | 磁盘 | 建议 ≥ 20 GB 空闲（镜像约 1.5 GB + MySQL 数据 + 站点产物） |
-| 网络 | 需要能出网：`get.docker.com`（装 Docker）、Docker Hub（拉基础镜像）、Maven 中央仓库 / npm registry（构建期拉依赖） |
+| 网络 | 需要能出网：`get.docker.com`（装 Docker）、Docker Hub（拉基础镜像 —— 国内**必须**配加速器，见 §2.1）、Maven 仓库 / npm registry（构建期拉依赖 —— 本套件已默认走阿里云 / npmmirror，见 §5.1） |
 | 端口 | 只需要对外的 **80/tcp**。`8080`（后端）与 `3306`（MySQL）**不映射到宿主机** |
 
 > **为什么 8080 / 3306 不对外**：浏览器只和 Nginx 说话（同一个源），后端 session/cookie、
@@ -73,16 +73,73 @@ sudo docker run --rm hello-world  # 打印 "Hello from Docker!"
 > 如果 `get.docker.com` 打不开，用官方 apt 源手动装：
 > <https://docs.docker.com/engine/install/ubuntu/>（照做同样能装上 `docker compose` 插件）。
 
-**拉镜像慢 / 拉不下来**（国内常见）：给 Docker 配镜像加速，用**你自己的云厂商**提供的加速地址
-（华为云 SWR、阿里云 ACR 控制台里都有，别抄网上早已失效的公共地址）：
+### 2.1 配置镜像加速（国内必做）
+
+`docker compose build` 的第一步要从 **Docker Hub** 拉 5 个基础镜像：
+
+```
+maven:3.9-eclipse-temurin-21     eclipse-temurin:21-jre     node:22-alpine
+nginx:1.27-alpine                mysql:8.0
+```
+
+Docker Hub 在国内基本拉不动（卡在 `Retrying` / `i/o timeout`）。**这一节不配，后面一定卡死在这里**，
+而且它**不在仓库的任何文件里** —— 是服务器上 Docker 守护进程的配置。配一次，永久生效。
+
+写 `/etc/docker/daemon.json`（一次可以写多个地址，Docker 会**依次尝试**，第一个不通就试下一个）：
 
 ```bash
 sudo mkdir -p /etc/docker
+sudo cp /etc/docker/daemon.json /etc/docker/daemon.json.bak 2>/dev/null || true   # 已存在就先备份
 sudo tee /etc/docker/daemon.json >/dev/null <<'EOF'
-{ "registry-mirrors": ["https://<你的加速地址>"] }
+{
+  "registry-mirrors": [
+    "https://mirror.ccs.tencentyun.com",
+    "https://<你自己的阿里云加速器地址>",
+    "https://docker.m.daocloud.io"
+  ]
+}
 EOF
 sudo systemctl restart docker
+sudo systemctl status docker --no-pager | head -5
 ```
+
+上面三个地址分别是什么、怎么取舍：
+
+| 候选 | 说明 |
+| --- | --- |
+| `https://mirror.ccs.tencentyun.com` | **腾讯云内网加速器**。这台机器（8.138.163.168）就在腾讯云上，同地域可用，走内网、不计流量，通常最快。**不适用**于阿里云/华为云/家宽机器（不解析、不通） |
+| `https://<你的ID>.mirror.aliyuncs.com` | **阿里云个人加速器**。最稳，但地址是**按账号**生成的：登录阿里云 → 容器镜像服务 ACR → 镜像工具 → 镜像加速器，复制那里给你的地址（形如 `https://abcd1234.mirror.aliyuncs.com`）。**需要实名认证**，没有现成的公共地址可抄 |
+| `https://docker.m.daocloud.io`（DaoCloud）<br>`https://docker.xuanyuan.me`（轩辕镜像）<br>`https://docker.1ms.run`（毫秒镜像） | **社区公共代理**。零门槛、立刻能用，但都是民间服务，**随时可能关停**，只当兜底。用之前最好先在浏览器里开一下确认还活着 |
+
+> ⚠️ **别照抄网上的地址就完事，也别只配一个。** 加速器失效是常态（国内公共镜像站这两年成批关停）：
+> - 表格第一行那个 `<你自己的阿里云加速器地址>` 是**占位符**，必须换成你在控制台拿到的、
+>   属于自己账号的地址（**需要实名 / 控制台获取，不能凭空写**）；
+> - 配了 3 个地址的好处就是"第一个死了还有第二个"；
+> - 一个可用的都没配上时，Docker 会一直重试那个坏地址，比不配还慢。
+
+**验证**（三条命令就是验收标准，`docker pull` 全绿再继续往下走）：
+
+```bash
+# ① 守护进程真的读到了配置（能列出你写的地址就对了）
+docker info | grep -A5 'Registry Mirrors'
+
+# ② 拉一个小/中等镜像试水（10 秒内开始下载才算通）
+time docker pull mysql:8.0
+
+# ③ 把构建要用的 5 个基础镜像一次性拉齐（先付清，后面 build 就不用重复拉）
+docker pull maven:3.9-eclipse-temurin-21
+docker pull eclipse-temurin:21-jre
+docker pull node:22-alpine
+docker pull nginx:1.27-alpine
+```
+
+- ① 输出里没有你写的地址 → `daemon.json` 写坏了：**JSON 不许有尾随逗号、不许写注释**，
+  或者占位符 `<...>` 忘了替换（dockerd 解析不了这种 URL，会跳过它）。
+  `sudo systemctl status docker` 会说明原因；改好再 `sudo systemctl restart docker`。
+- ②③ 里某条一直重试 / 超时 → 换 **列表里的下一个** 地址，`systemctl restart docker` 再试；
+  全都不行就照表格第 2 行去控制台拿自己的阿里云地址。
+- 这些都记住：`docker compose build` 只会**复用**本地已有的基础镜像，不会重复拉，
+  所以这一步花的时间是一次性的。
 
 装完 Docker 之后**重新登录一次 SSH**（让 `docker` 组的权限生效），再继续。
 
@@ -157,6 +214,8 @@ LOOM_DEMO_SEED=true
 LOOM_DEMO_EMAIL=lin@loom.local
 LOOM_DEMO_PASSWORD=Qz3v...（刚才生成的 18 位，10 位以上！）
 TZ=Asia/Shanghai
+MAVEN_MIRROR=https://maven.aliyun.com/repository/public
+NPM_REGISTRY=https://registry.npmmirror.com
 ```
 
 要点：
@@ -170,6 +229,9 @@ TZ=Asia/Shanghai
   想更保险就填一个固定的 44 字符 Base64（`openssl rand -base64 32`），并把它和数据库备份**分开保管**。
 - `LOOM_DEMO_SEED=true` 只在**第一次启动、用户表为空**时创建这个管理员。
   登录成功后建议改成 `false`（见 §6.3）。
+- 最后两行 `MAVEN_MIRROR` / `NPM_REGISTRY` 是**构建期**的镜像源（只影响编译，不影响运行时容器）：
+  **国内保持默认不用动**；哪天要在能直连官方源的机器上构建，把它们**留空**就回官方源。
+  细节和验证命令见 §5.1。
 
 检查一下有没有漏改：
 
@@ -181,24 +243,142 @@ awk -F= '/^(MYSQL_ROOT_PASSWORD|LOOM_DEMO_PASSWORD)=/ { print $1, (length($2) > 
 
 ## 5. 启动
 
+### 5.1 构建前先过一遍：国内网络的三个坑
+
+`docker compose up -d --build` 要从**三个不同的地方**下载东西，任何一个慢/不通，构建都会卡住或超时失败：
+
+| 环节 | 从哪拉 | 本套件的国内默认 | 出问题时改哪里 |
+| --- | --- | --- | --- |
+| ① 基础镜像（5 个） | Docker Hub | **没有默认，必须先配** | 服务器上的 `/etc/docker/daemon.json` → 见 §2.1。**不用改仓库里的任何文件** |
+| ② Maven 依赖（几百个 jar） | Maven Central | 阿里云公共仓库（`Dockerfile` 的 `ARG MAVEN_MIRROR`） | `.env` 里的 `MAVEN_MIRROR` |
+| ③ npm 依赖（`node_modules`） | registry.npmjs.org | npmmirror（`deploy/nginx/Dockerfile` 的 `ARG NPM_REGISTRY`） | `.env` 里的 `NPM_REGISTRY` |
+
+#### 坑 1：基础镜像拉不动
+
+**现象**：`docker compose build` 第一步就停住，日志里反复出现
+`failed to do request: ... dial tcp ... i/o timeout`，或者 `docker pull mysql:8.0` 十分钟没动静。
+
+**处理**：见 **§2.1** —— 服务器上配 `daemon.json` 的 `registry-mirrors`。
+这里要说明一点：两个 Dockerfile 里的 `FROM maven:3.9-eclipse-temurin-21` 这类写法是**故意保持标准名字**的，
+加速器改写的是实际拉取的地址，所以**镜像名不要改**（写成 `xxx.mirror.aliyuncs.com/library/mysql:8.0`
+之类的反而会把"换源"这件事焊死在代码里，换一台机器就崩）。
+
+**验证**（不跑构建，先确认镜像本身拉得到）：
+
+```bash
+docker pull mysql:8.0                                   # 通就行
+docker run --rm maven:3.9-eclipse-temurin-21 mvn -v     # 期望：Apache Maven 3.9.x + Java 21
+docker run --rm node:22-alpine node -v                  # 期望：v22.x
+```
+
+#### 坑 2：Maven 依赖慢（`Downloading from central` 卡住）
+
+`Dockerfile` 里生成了 `/build/.m2-settings.xml`，`<mirrorOf>*</mirrorOf>` 把**所有**仓库
+（含插件仓库）都指向 `https://maven.aliyun.com/repository/public`。它在**镜像层**里、
+不在 `/root/.m2` 缓存卷里，所以改 `MAVEN_MIRROR` 一定会生效（细节见 `Dockerfile` 里的注释）。
+
+换源（公司 Nexus / 官方 / 别的镜像）：改 `.env` 里的 `MAVEN_MIRROR`，**留空 = 官方 Central**。
+
+**验证**（看日志，不用等构建跑完）：
+
+```bash
+# 构建日志里应该出现这一行：Maven 镜像源 = https://maven.aliyun.com/repository/public
+docker compose build --progress=plain loom 2>&1 | grep -E 'Maven 镜像源|MAVEN_MIRROR 为空'
+
+# 真正下载的时候，日志里的仓库名会是镜像的 id（loom-mirror），地址是 aliyun
+docker compose build --progress=plain loom 2>&1 | grep -m3 'Downloading from'
+# 期望：Downloading from loom-mirror: https://maven.aliyun.com/repository/public/...
+# 如果看到的是 https://repo.maven.apache.org/maven2 → 镜像源没生效，检查 .env 是不是被写成了空值
+```
+
+#### 坑 3：npm 慢
+
+`deploy/nginx/Dockerfile` 的 `webbuild` 阶段在装依赖前执行 `npm config set registry`，
+默认 `https://registry.npmmirror.com`。改 `.env` 里的 `NPM_REGISTRY`，**留空 = 官方 npmjs**。
+
+**验证**：
+
+```bash
+# 构建日志里应该出现：生效的 registry: https://registry.npmmirror.com/
+docker compose build --progress=plain nginx 2>&1 | grep -E 'npm registry|生效的 registry'
+
+# 或者单独把 webbuild 阶段建出来，进容器问一句（不跑 nginx 那一层）
+docker build -f deploy/nginx/Dockerfile --target webbuild -t loom-web-webbuild .
+docker run --rm loom-web-webbuild npm config get registry
+# 期望：https://registry.npmmirror.com/
+```
+
+> 这三条都不通时先别着急改代码 —— 分别对应"服务器 Docker 配置"、"`.env` 里的一个变量"、
+> "`.env` 里的另一个变量"，都不需要动仓库里的任何源文件。
+
+### 5.2 在哪构建？—— 在服务器上，你本地什么都不用装
+
+**本地不需要装 Docker，也不需要任何镜像。** 镜像是 `docker compose up -d --build` 时
+**在服务器上**、从源码构建出来的，整个链路是：
+
+1. 基础镜像（maven / jre / node / nginx / mysql）从 Docker Hub 拉 —— 走 §2.1 配的加速器；
+2. 构建期依赖从 §5.1 的镜像源拉 —— Maven 走阿里云、npm 走 npmmirror；
+3. 编译（`mvn package`、`vue-tsc + vite build`）全部发生在容器里，服务器上不需要 Java/Node/Maven；
+4. 构建出来的 `loom-backend:latest` / `loom-web:latest` **只留在服务器本地的镜像库里** ——
+   不推、也不需要任何镜像仓库（`docker-compose.yml` 里 `image:` 写了名字只是为了给镜像起个固定名字，
+   全文没有任何 `docker push`）。
+
+所以你要做的只有两件事：把**源码**传上去（§3），然后在服务器上敲 `docker compose up -d --build`。
+
+**那如果服务器太慢呢？** 2 核 CPU 跑全量 Maven 编译确实不轻松（估算见 §5.4）。两条备选路线，
+各有前提和代价，完整命令见 **§10.4**：
+
+- **方案 A：本地（或任意一台装了 Docker 的机器）构建，`docker save` 打包传上去。**
+  前提：本机能装 Docker Desktop、架构和服务器一致（x86_64，Windows/Mac 的 ARM 机器要额外注意）、
+  `scp` 能搬得动约 500 MB 的压缩包。代价：每次升级都要重新 build + 传一遍（构建缓存带不过去），
+  传完还得记得删包。
+- **方案 B：GitHub Actions 构建并推到 GHCR，服务器 `docker compose pull`。**
+  前提：仓库在 GitHub 上、写一个 workflow 文件、服务器能访问 `ghcr.io`（国内一般可以，慢就再配加速），
+  私有仓库还要给服务器一个 `read:packages` 的 PAT。代价：多维护一套 CI 配置、把 `image:` 换成
+  `ghcr.io/...` 并去掉 `build:`；好处是**以后升级只要 `pull`**，那台 2 核机器从此不编译。
+
+> 两条路都只是"换个地方编译"，**数据（`loom-data` / `loom-mysql-data` 卷、`.env`）始终在服务器上**，
+> 换构建方式不影响它们，也不会丢数据。
+
+### 5.3 开始构建
+
 ```bash
 cd /opt/loom
 docker compose up -d --build
 ```
 
-**首次构建要多久**：没有在目标机上实测过（见 §10 的说明），但按依赖量估算：
+### 5.4 首次构建要多久（2 核 + 国内网络）
+
+没有在 8.138.163.168 上实测过（原因见 §10.2 的说明），下面是按依赖量和 2 核算力的估算，
+**前提是 §2.1 的加速器和 §5.1 的两个镜像源都已生效**：
 
 | 阶段 | 2 核 / 国内网络 | 说明 |
 | --- | --- | --- |
-| 拉基础镜像（maven / temurin / mysql / node / nginx） | 1–3 分钟 | 取决于网络与镜像加速 |
-| 后端 `mvn package`（含依赖下载） | 3–8 分钟 | 2 核机器编译 + 从中央仓库拉几百个 jar |
-| 前端 `npm ci && npm run build` | 1–3 分钟 | 含 `vue-tsc` 类型检查 |
-| **合计** | **约 6–15 分钟**（首次） | 之后再改代码重建，靠层缓存通常 1–3 分钟 |
+| 拉 5 个基础镜像（首次） | 1–3 分钟 | 加速器配对了 ~1 分钟（腾讯云内网更快）；地址不对会卡 10 分钟以上（那是坑 1） |
+| 后端 `mvn package`（含依赖下载） | 2–6 分钟 | 阿里云拉 100+ 个 jar + 2 核编译 172 个 `.java`（7 个模块、约 2 万行，含 Lombok 注解处理） |
+| 前端 `npm ci && npm run build` | 1–3 分钟 | npmmirror 装 `node_modules` + `vue-tsc` 类型检查 + `vite build` |
+| 运行镜像里 `apt-get install git curl …` | 0.5–2 分钟 | 这一步走 **Ubuntu 官方源**（`archive.ubuntu.com`），**没有**做国内替换：能通但偏慢，属可选优化（见下） |
+| **合计** | **约 6–12 分钟**（首次） | 改代码重建靠层缓存 + `/root/.m2` cache mount，通常 **1–3 分钟** |
+
+> 为什么没顺手把 `apt` 源也换成国内镜像？换 `sources.list` 会引入新的失败面
+> （镜像缺包、签名证书过期、发行版代号对不上），而它只值一两分钟 —— 相比之下
+> 关系更大的三个环节（基础镜像 / Maven / npm）都已经处理了。真嫌慢，可以在
+> `Dockerfile` 的 runtime 阶段前自己加一句 sed 把 `archive.ubuntu.com` 换掉，
+> 但请先确认那台机器上的镜像可用。
+
+实测口径（想拿真数字就跑这两条）：
+
+```bash
+time docker compose build loom        # 后端：拉依赖 + 编译
+time docker compose build nginx       # 前端：npm ci + vite build
+```
 
 > 机器是 2 核，构建期会把 CPU 打满，这期间别在上面跑别的重活。
-> 也可以在本机构建好镜像再传上去（见 §10.4），服务器上就只剩 `docker load`。
+> 另外别随手 `docker builder prune` —— 它会把 Maven 的 jar 缓存一起清掉，下次构建又得重新下几十分钟。
+> 磁盘吃紧（§1 要求 ≥ 20 GB）时再清，清完心里有数就行。
+> 嫌慢就走 §5.2 的方案 A / B。
 
-**看进度 / 看日志**：
+### 5.5 看进度 / 看日志
 
 ```bash
 docker compose ps                        # 三个服务，STATUS 里出现 (healthy) 才算好
@@ -611,12 +791,33 @@ docker compose build loom      # 单独构建后端，错误会直接打出来
 docker compose build nginx
 ```
 
-- `Could not transfer artifact ...` / `ETIMEDOUT`：构建机连不上 Maven 中央仓库 / npm registry。
-  挂上构建机可用的代理，或按 `Dockerfile` 里注释的提示换成国内镜像源；重试即可（层缓存会接着上次）。
+- `Could not transfer artifact ...` / `ETIMEDOUT` / `Failed to connect ... repo.maven.apache.org`：
+  构建期连不上 Maven 仓库。本套件**默认已经走阿里云**，出现这个说明镜像源没生效或那个源也不通：
+  1. 先确认 `.env` 里 `MAVEN_MIRROR` 是不是被误写成空值（空 = 官方 Central，国内基本拉不动）；
+  2. 换一个源试试：`MAVEN_MIRROR=https://maven.aliyun.com/repository/public`（或公司 Nexus）；
+  3. 实在不行就从能出网的机器上按 §10.4 的方案 A 构建好再传。
+  npm 侧同理，看 `.env` 里的 `NPM_REGISTRY`。
+- **改了 `MAVEN_MIRROR` / `NPM_REGISTRY` 但构建行为没变**：这两个是 `build.args`，
+  只在**重新构建时**生效，而且它们只影响"下载依赖"的那几层。确认姿势：
+  ```bash
+  docker compose build --progress=plain loom 2>&1 | grep -E 'Maven 镜像源|Downloading from' | head
+  docker compose build --progress=plain nginx 2>&1 | grep -E 'npm registry|生效的 registry'
+  ```
+  日志里还是老地址，多半是 `.env` 没保存 / 改在了别的目录（compose 只读**当前工作目录**的 `.env`）。
 - `npm ci` 报 `EUSAGE`：`package-lock.json` 与 `package.json` 不同步 —— 两个 Dockerfile 都写了
   `|| npm install` 兜底，会自己算一次依赖树。
 - `out of memory` 出现在 maven 阶段：2 核机器同时编译前后端容易吃紧，先 `docker compose build loom`，
   再 `docker compose build nginx`，分开建。
+- **临时换一次源、不想改 `.env`**：`docker compose build` 支持 `--build-arg`（会覆盖 compose 里的取值），
+  但 `docker compose up --build` **没有**这个选项 —— 只想试一下就用 `build`：
+  ```bash
+  docker compose build --build-arg MAVEN_MIRROR= loom            # 空值 = 官方源
+  docker compose build --build-arg NPM_REGISTRY= nginx
+  # 等价的原生写法（不经过 compose）：
+  docker build --build-arg MAVEN_MIRROR= -t loom-backend:test .
+  docker build -f deploy/nginx/Dockerfile --build-arg NPM_REGISTRY= -t loom-web:test .
+  ```
+  试完记得 `docker compose up -d`（不是 `--build`）用刚建好的镜像起容器。
 
 ### 9.11 引擎显示「未安装」，建站做不了
 
@@ -667,18 +868,130 @@ free -h                                        # 宿主机整体
 docker compose exec loom sh -c 'cat /sys/fs/cgroup/memory.current 2>/dev/null'   # 后端 cgroup 用量（字节）
 ```
 
-### 10.4 不想在服务器上构建？在本机构建再传（可选）
+### 10.4 不想在服务器上构建？构建好再传（可选，两种方案）
+
+服务器的 2 核是全流程里最慢的一环（§5.4）。下面两条路都能把它从"编译机"降级成"只跑容器"，
+**二选一，不用都上**。背景说明见 §5.2。
+
+#### 方案 A：本机（任意一台装了 Docker 的机器）构建 + `docker save` + `scp`
+
+前提：构建机能装 Docker（Windows 用 Docker Desktop 即可）、**架构必须和服务器一致**（`x86_64`；
+Apple Silicon / ARM 的 Windows 机器要用 `--platform linux/amd64` 显式指定）、
+`scp` 链路能搬 ~500 MB。
 
 ```bash
-# 本机（架构必须和服务器一致：x86_64）
+# ① 本机（仓库根目录；本机也要有 .env —— 构建期变量从这里读）
+cd /path/to/make-your-own-web
 docker compose build
 docker save loom-backend:latest loom-web:latest | gzip > loom-images.tar.gz
+ls -lh loom-images.tar.gz                       # 约 400–600 MB
 scp loom-images.tar.gz root@8.138.163.168:/opt/
 
-# 服务器
+# ② 服务器
 gunzip -c /opt/loom-images.tar.gz | docker load
-cd /opt/loom && docker compose up -d          # 注意：不要带 --build
+cd /opt/loom && docker compose up -d            # ← 千万别带 --build，否则又去编译了
+docker compose ps
+rm -f /opt/loom-images.tar.gz                   # 传输包别留着占磁盘
 ```
+
+要点：
+
+- `docker compose up -d` **不带 `--build`** 就不会重新编译，直接用刚 `load` 进来的同名镜像
+  （`loom-backend:latest` / `loom-web:latest`，和 compose 里的 `image:` 对上就行）。
+- **`MAVEN_MIRROR` / `NPM_REGISTRY` 是在"构建机"上编译时就固化进镜像的**：在服务器上改这两个值
+  对已 load 的镜像毫无影响。改它们要回到构建机重新 build。
+- 运行时变量（`SPRING_DATASOURCE_URL`、`LOOM_*`、`TZ`…）仍然由服务器上的 `.env` 在**创建容器时**
+  注入，不受影响。
+- 升级 = 重新 build + save + scp + load + `up -d`（同样不带 `--build`）。
+
+#### 方案 B：GitHub Actions 构建 → 推到 GHCR → 服务器 `pull`
+
+前提：仓库在 GitHub 上；服务器能访问 `ghcr.io`（国内通常能通，慢的话可以给 `daemon.json`
+的 `registry-mirrors` 之外再加相应的镜像代理，或用云厂商的容器镜像服务做中转）；
+私有仓库还要给服务器一个只有 `read:packages` 权限的 PAT。
+
+**① 加一个 workflow**（`.github/workflows/docker-publish.yml` —— **本套件未包含这个文件**，
+需要的话自己加；它不属于部署链路，只在 CI 上跑）：
+
+```yaml
+name: build-and-push
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+jobs:
+  images:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write            # 推 GHCR 必须要
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: backend
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          push: true
+          tags: ghcr.io/${{ github.repository_owner }}/loom-backend:latest
+
+      - name: web
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/nginx/Dockerfile
+          push: true
+          tags: ghcr.io/${{ github.repository_owner }}/loom-web:latest
+```
+
+**② 服务器侧改 compose**：把两个 `image:` 换成 GHCR 地址，并**去掉 `build:` 段**
+（留着它，`up -d --build` 还会在本地重新编译）：
+
+```yaml
+  loom:
+    image: ghcr.io/<你的账号或组织>/loom-backend:latest
+    # build:                            ← 注释掉整段 build:
+    #   context: .
+    #   dockerfile: Dockerfile
+
+  nginx:
+    image: ghcr.io/<你的账号或组织>/loom-web:latest
+    # build:
+    #   context: .
+    #   dockerfile: deploy/nginx/Dockerfile
+```
+
+**③ 拉取并启动**：
+
+```bash
+# 私有包才需要登录（公开包可跳过）；PAT 只需要 read:packages
+echo '<你的PAT>' | docker login ghcr.io -u <你的账号> --password-stdin
+
+cd /opt/loom
+docker compose pull
+docker compose up -d              # 不带 --build，用 pull 下来的镜像
+docker compose ps
+```
+
+代价与注意：
+
+- 要维护一个 workflow 文件，镜像地址从此和 GitHub 账号绑定（换仓库要改 compose）；
+- 免费额度：公开仓库的 Actions 与 GHCR 存储免费，私有仓库会吃分钟数和存储配额；
+- `MAVEN_MIRROR` / `NPM_REGISTRY` 在 runner（境外）上**不需要国内镜像**，留空更合适 ——
+  runner 直连官方源反而更快；
+- 排错要回 Actions 日志看，不再有"服务器上重新 build 一次"这种兜底手段。
+
+> 无论走 A 还是 B，**数据卷（`loom-data` / `loom-mysql-data`）、`.env`、MySQL 数据都还在服务器上**，
+> 换构建方式不会丢数据；`--build` 也从来不动卷。
 
 ### 10.5 想用真 harness（`claude` / `dsh`）怎么办
 

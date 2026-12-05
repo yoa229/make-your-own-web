@@ -9,7 +9,9 @@
 #  Docker 不能跨 Dockerfile `COPY --from=<另一个镜像的构建阶段>`，compose 也不会
 #  为"镜像 A 依赖镜像 B 的产物"排序构建。所以前端构建原样内联在这里。
 #  frontend/Dockerfile 是同一套步骤的「只产 dist」版（CI / 单独排查用），
-#  **改构建步骤时两个文件要一起改。**
+#  **改构建步骤时两个文件要一起改。**（唯一有意保持不一致的地方是下面那个
+#  `ARG NPM_REGISTRY`：只有本文件——也就是部署链路——接了国内 npm 镜像，
+#  frontend/Dockerfile 仍走官方 registry；需要的话照这边的写法加同样的 ARG 即可。）
 #
 #  构建（上下文是仓库根目录）：
 #      docker build -f deploy/nginx/Dockerfile -t loom-web:latest .
@@ -17,8 +19,15 @@
 # =============================================================================
 
 
-# ------------------------------------------------- ① 前端构建（需要 Node，仅在构建期）
+#  ------------------------------------------------- ① 前端构建（需要 Node，仅在构建期）
 FROM node:22-alpine AS webbuild
+
+# npm 走国内镜像（npmmirror 是 registry.npmjs.org 的完整镜像，包内容一致）。
+#   ARG 可覆盖：
+#     docker build --build-arg NPM_REGISTRY= -f deploy/nginx/Dockerfile .    ← 空值 = 官方源
+#     docker compose build nginx      ← 走 .env 里的 NPM_REGISTRY（见 .env.example）
+#   空值时不设 registry，npm 用内建的官方 https://registry.npmjs.org。
+ARG NPM_REGISTRY=https://registry.npmmirror.com
 
 WORKDIR /app
 
@@ -30,8 +39,22 @@ ENV npm_config_update_notifier=false \
 COPY frontend/package.json frontend/package-lock.json ./
 
 # npm ci 严格按 lockfile 装；lockfile 与 package.json 漂移时它会报 EUSAGE 退出，
-# 用 npm install 兜底（部署链路上宁可多算一次依赖树，也不要让人卡在这儿）
-RUN npm ci --no-audit --no-fund || npm install --no-audit --no-fund
+# 用 npm install 兜底（部署链路上宁可多算一次依赖树，也不要让人卡在这儿）。
+# registry 用 `npm config set` 落到 /root/.npmrc：
+#   - 这一层是普通镜像层，ARG 一变就重建，不会出现"改了 NPM_REGISTRY 但旧 .npmrc 还在"；
+#   - 同时也覆盖 postinstall 之类自己再调 npm 的脚本（它们读的是同一份 .npmrc）。
+#   - 兜底那句 `|| npm install` 走同一个 registry，不用重复传参。
+# npm config get registry 会把最终生效的地址打进构建日志，方便核对。
+RUN set -eu; \
+    if [ -n "${NPM_REGISTRY:-}" ]; then \
+      npm config set registry "${NPM_REGISTRY}"; \
+      echo "[build] npm registry = ${NPM_REGISTRY}"; \
+    else \
+      npm config delete registry > /dev/null 2>&1 || true; \
+      echo '[build] NPM_REGISTRY 为空 → 使用官方 registry.npmjs.org'; \
+    fi; \
+    echo "[build] 生效的 registry: $(npm config get registry)"; \
+    npm ci --no-audit --no-fund || npm install --no-audit --no-fund
 
 COPY frontend/ ./
 
