@@ -159,10 +159,14 @@ services:
       #    cordis.patch.yml），base URL 默认 https://api.deepseek.com。
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
       DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
-      # ③ DSH_HOME 一般**留空**：dsh 把空值当"没设"，回落到 `$HOME/.dsh`
-      #    （= /home/loom/.dsh，属主 1001，Dockerfile 里 stat 校验过）。
-      #    只有想把 dsh 的会话/配置挪进 /data（跟着 loom-data 卷一起备份）时才填，
-      #    例如 DSH_HOME=/data/.dsh —— 那样得确认那个目录对 uid 1001 可写。
+      # ③ DSH_HOME **留空即可**：留空时由平台（CliAgentAdapter → HarnessEnvironment）在
+      #    启动 harness 进程时注入 `{LOOM_DATA_DIR}/.dsh`，也就是这里的 /data/.dsh。
+      #    好处有三条：
+      #      · 不依赖 `$HOME` 可写 —— 本机实测 $HOME 不可写时 dsh 直接 EPERM 退出；
+      #      · 跟着 loom-data 卷走：容器重建后 profile 还在，不用重新搭；
+      #      · 和 .secret-key、workspaces/ 同处一个地方，备份脚本列一份就够了。
+      #    管理员显式写了这个键（非空）就**尊重显式值**，平台不覆盖；那样要自己确认
+      #    那个目录对 uid 1001 可写（例如 DSH_HOME=/home/loom/.dsh）。
       DSH_HOME: ${DSH_HOME:-}
       LOOM_DEMO_SEED: ${LOOM_DEMO_SEED:-true}
       LOOM_DEMO_EMAIL: ${LOOM_DEMO_EMAIL:-lin@loom.local}
@@ -179,22 +183,23 @@ services:
       # ★ 最需要备份的东西之一：.secret-key / workspaces / deploy 全在这里。
       #   卷名固定叫 loom-data（见文件末尾 volumes:），备份命令可以写死。
       - loom-data:/data
-      # ★ 故意**没有**给 ~/.claude 和 ~/.dsh 加卷（一条条说清为什么，别照抄别处）：
+      # ★ 故意**没有**给 ~/.claude 加卷（一条条说清为什么，别照抄别处）：
       #   ① 里面没有任何"登录态/凭据"值得留 —— 两个 harness 的鉴权全靠上面那组
       #      环境变量，容器重启/重建后照旧能用，不存在"要重新登录一次"的代价；
       #   ② 首次初始化的成本接近零：本机实测 claude 第一次跑写出 ~/.claude.json +
-      #      ~/.claude/{projects,sessions,backups}（几 KB，无网络）；dsh 第一次跑写出
-      #      ~/.dsh/profiles/headless/{package.json,cordis.yml,cordis.patch.yml,
-      #      pnpm-workspace.yaml} 再把镜像里的包软链进 profiles/node_modules（无网络、
-      #      无 pnpm install）。加起来是毫秒级，不是"每次重建都要等几分钟"；
-      #   ③ 反过来，留一份跨镜像升级的旧状态才是风险：dsh 的
-      #      profiles/node_modules 里全是**指向 /usr/local/lib/node_modules/... 的软链**，
-      #      镜像里换版本后这些软链要靠它自己的 heal 逻辑修；claude 的
-      #      ~/.claude.json 里也会记上一次会话/项目状态。两样都属于"能重建就别持久化"。
+      #      ~/.claude/{projects,sessions,backups}（几 KB，无网络），是毫秒级，
+      #      不是"每次重建都要等几分钟"；
+      #   ③ 反过来，留一份跨镜像升级的旧状态才是风险：claude 的 ~/.claude.json 里会记
+      #      上一次会话/项目状态，属于"能重建就别持久化"。
+      #   ★ dsh 的家目录**不在这条线上**：DSH_HOME 默认由平台注入 {LOOM_DATA_DIR}/.dsh
+      #     （见上面的 ③），所以它的 profile 天然跟着 /data 卷走 —— 不需要、也不该再给
+      #     ~/.dsh 单独挂卷。只有管理员显式把 DSH_HOME 指回 /home/loom/.dsh 时，
+      #     下面这段"能重建就别持久化"的权衡才适用于它（profiles/node_modules 里全是
+      #     指向 /usr/local/lib/node_modules/... 的软链，换镜像要靠 dsh 自己的 heal 修）。
       #   真要看历史会话再临时挂（或者干脆 docker cp 出来）：
       #       volumes: [loom-data:/data, loom-claude:/home/loom/.claude]
       #   挂之前记得把卷的属主弄成 1001:1001（`docker run --rm -v ... chown -R 1001:1001`），
-      #   Dockerfile 里已经预先建好这两个目录并 chown 过，新卷会继承镜像里的属主。
+      #   Dockerfile 里已经预先建好 .claude / .dsh 两个目录并 chown 过，新卷会继承镜像里的属主。
     # 健康检查来自镜像（Dockerfile 的 HEALTHCHECK，打 /api/public/config）。
     # 下面 nginx 的 depends_on: condition: service_healthy 等的就是它。
     security_opt:

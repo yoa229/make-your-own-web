@@ -4,13 +4,13 @@ import { useRoute } from "vue-router";
 import {
   ArrowLeft, ExternalLink, Globe2, Lock, GitBranch, RotateCcw, RefreshCw,
   Monitor, Smartphone, Send, Loader2, Check, ShieldCheck, FileCode2,
-  Terminal, ChevronRight, Sparkles, ArrowUpRight, Copy, Circle, Ban, Square
+  Ban, Square, Sparkles, ArrowUpRight, Copy
 } from "lucide-vue-next";
 import { app } from "@/stores/app";
 import { api, ApiError, cancelRun, fetchRunState, streamChat } from "@/lib/api";
 import { isSiteEmpty } from "@/types";
 import type { RunState, Session, Site, ToolEvent, Version } from "@/types";
-import ThinkingRow from "@/components/ThinkingRow.vue";
+import RunBlocks from "@/components/RunBlocks.vue";
 
 /**
  * 轮询间隔（毫秒）。
@@ -71,8 +71,6 @@ const live = ref<{ content: string; events: ToolEvent[] } | null>(null);
  * 后端<b>不持久化</b>它，所以换会话/刷新就没了 —— 也从侧面保证它不会写进站点文件。
  */
 const runThinking = ref("");
-/** 思考过程是否展开全文（默认收起；两个渲染位置共用同一份状态） */
-const thinkingOpen = ref(false);
 /**
  * 思考行挂在哪条消息上：这一轮成功时挂到刚生成的 assistant 消息，
  * 失败（例如思考把预算吃光）时留空，单独渲染在错误提示上方。
@@ -234,7 +232,6 @@ async function load() {
   pendingUser.value = "";
   // 换会话时把上一轮的思考行也清掉（思考内容后端不持久化，本来就带不过来）
   runThinking.value = "";
-  thinkingOpen.value = false;
   thinkingMessageId.value = "";
   // 换会话 = 换一条运行：上一台的轮询必须立刻停，别把它的快照刷到新页面上
   stopPolling();
@@ -422,7 +419,6 @@ async function send(text?: string) {
   live.value = { content: "", events: [] };
   // 新一轮：上一轮的思考行/错误都清掉，别让旧内容挂在新回复上
   runThinking.value = "";
-  thinkingOpen.value = false;
   thinkingMessageId.value = "";
   // 上一轮的错误已经过去了，新的一轮重新开始
   errorText.value = "";
@@ -529,14 +525,6 @@ function copyUrl() {
 
 function time(value: string) {
   return new Date(value).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
-}
-
-function toolIcon(kind: string) {
-  if (kind === "read") return FileCode2;
-  if (kind === "write") return FileCode2;
-  if (kind === "check") return ShieldCheck;
-  if (kind === "run") return Terminal;
-  return Circle;
 }
 </script>
 
@@ -649,22 +637,16 @@ function toolIcon(kind: string) {
               <span>{{ time(message.createdAt) }}</span>
             </div>
             <div v-else class="msg-assistant">
-              <!-- 思考过程：默认折叠一行，挂在本轮生成的这条消息上 -->
-              <ThinkingRow
-                v-if="runThinking && message.id === thinkingMessageId"
-                :text="runThinking"
-                :open="thinkingOpen"
-                @toggle="thinkingOpen = !thinkingOpen"
+              <!--
+                这条回复的完整渲染：思考折叠行 → 工具折叠块 → Markdown 正文。
+                三个地方（落库的消息 / 运行中的 live 气泡 / 失败时的思考）共用
+                `RunBlocks`，不在这里再写一套模板 —— 以前两边各写一遍，改一处忘一处。
+              -->
+              <RunBlocks
+                :thinking="message.id === thinkingMessageId ? runThinking : ''"
+                :tools="message.events"
+                :content="message.content"
               />
-              <div v-if="message.events.length" class="tool-stack">
-                <div v-for="event in message.events" :key="event.id" class="tool-card">
-                  <span class="tool-icon"><component :is="toolIcon(event.kind)" :size="14" /></span>
-                  <div><b>{{ event.title }}</b><small>{{ event.detail }}</small></div>
-                  <span class="tool-duration">{{ event.duration }}ms</span>
-                  <Check :size="13" class="tool-check" />
-                </div>
-              </div>
-              <p class="assistant-text" v-text="message.content" />
             </div>
           </template>
 
@@ -674,28 +656,19 @@ function toolIcon(kind: string) {
           </div>
 
           <div v-if="live" class="msg-assistant live">
-            <!-- 思考还在流式到达：边收边展开成折叠行，用户能看见进度 -->
-            <ThinkingRow
-              v-if="runThinking"
-              :text="runThinking"
-              :open="thinkingOpen"
-              @toggle="thinkingOpen = !thinkingOpen"
+            <!-- 运行中：思考和工具边到边追加，正文按 Markdown 实时渲染 -->
+            <RunBlocks
+              :thinking="runThinking"
+              :tools="live.events"
+              :content="live.content"
+              :status="status"
+              live
             />
-            <div v-if="live.events.length" class="tool-stack">
-              <div v-for="event in live.events" :key="event.id" class="tool-card live-card">
-                <span class="tool-icon"><component :is="toolIcon(event.kind)" :size="14" /></span>
-                <div><b>{{ event.title }}</b><small>{{ event.detail }}</small></div>
-                <span class="tool-duration">{{ event.duration }}ms</span>
-                <Check :size="13" class="tool-check" />
-              </div>
-            </div>
-            <p v-if="live.content" class="assistant-text" v-text="live.content" />
-            <p v-if="status" class="agent-thinking"><Loader2 :size="14" class="spin" /> {{ status }}<span class="thinking-dots">…</span></p>
           </div>
 
           <!-- 这一轮失败（例如思考把输出预算吃光）：思考行留在错误提示上方，仍可展开查看 -->
           <div v-if="!live && runThinking && !thinkingMessageId" class="msg-assistant">
-            <ThinkingRow :text="runThinking" :open="thinkingOpen" @toggle="thinkingOpen = !thinkingOpen" />
+            <RunBlocks :thinking="runThinking" />
           </div>
 
           <!-- 失败原因原样显示在对话里：后端说什么就写什么（例如 FREE_QUOTA_EXHAUSTED 的引导语） -->

@@ -746,6 +746,61 @@ h1, h2, h3, h4, p { margin: 0; }
 .tool-card small { font-family: var(--mono); font-size: 8px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tool-duration { font-family: var(--mono); font-size: 8px; color: var(--muted); }
 .tool-check { color: var(--moss); }
+/* ---------- 一次运行的三类块：思考 / 工具 / 正文 ----------
+   正文（Markdown 渲染出来的东西）是主角；思考与工具都折成一行放在它上面。
+   块与块之间用一条虚线分开 —— 不分开的话，一屏里三层信息会糊成一坨。 */
+.run-blocks { display: flex; flex-direction: column; gap: 10px; }
+.run-blocks > * + * { border-top: 1px dashed var(--line); padding-top: 10px; }
+.run-blocks .tool-stack { margin-bottom: 0; }
+/* 折叠行的标题行（工具块那一行摘要）：整行可点，箭头跟着开合转 */
+.tool-group-head { cursor: pointer; }
+.tool-group-head:hover { background: rgba(21, 23, 19, .03); }
+.tool-group-arrow { transition: transform .18s var(--ease); }
+.tool-group-arrow.open { transform: rotate(90deg); }
+/* 没正常结束的步骤：红边 + 红图标，一眼能挑出来（不会被折进工具块里） */
+.tool-card.failed { border-color: rgba(242, 91, 61, .32); background: rgba(242, 91, 61, .05); }
+.tool-card.failed .tool-icon { color: var(--coral); }
+/* ---------- Markdown 正文（AI 的真实输出） ----------
+   只给标签配字，不加装饰：字号沿用对话正文的 12.5px，标题只到 h4~h6 ——
+   对话里不需要 h1~h3 那么大。渲染器只产出下面这几类标签，别的地方别复用这套类。 */
+.md-body { font-size: 12.5px; line-height: 1.9; color: var(--ink-2); overflow-wrap: anywhere; }
+.md-body > :first-child { margin-top: 0; }
+.md-body > :last-child { margin-bottom: 0; }
+.md-body p { margin: 0 0 10px; }
+.md-body h4, .md-body h5, .md-body h6 {
+  font-family: var(--serif); font-weight: 500; letter-spacing: -.02em;
+  color: var(--ink); line-height: 1.45; margin: 16px 0 6px;
+}
+.md-body h4 { font-size: 16px; }
+.md-body h5 { font-size: 14px; }
+.md-body h6 { font-size: 13px; }
+.md-body strong { font-weight: 600; color: var(--ink); }
+.md-body ul, .md-body ol { margin: 0 0 10px; padding-left: 20px; }
+.md-body li { margin: 2px 0; }
+.md-body li::marker { color: var(--moss); }
+.md-body code {
+  font-family: var(--mono); font-size: .9em;
+  background: var(--paper-3); border-radius: 4px; padding: 1px 4px;
+}
+.md-body pre {
+  margin: 0 0 10px; padding: 10px 12px;
+  background: var(--paper-3); border: 1px solid var(--line); border-radius: 8px;
+  overflow-x: auto;
+}
+.md-body pre code {
+  display: block; background: transparent; border: 0; padding: 0; border-radius: 0;
+  font-size: 10.5px; line-height: 1.7;
+  /* 换行与缩进原样保留，但超长行让它折回来：对话区只有 ~400px，横向滚动会藏内容 */
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.md-body blockquote {
+  margin: 0 0 10px; padding: 1px 0 1px 11px;
+  border-left: 2px solid var(--line); color: var(--muted);
+}
+.md-body blockquote p:last-child { margin-bottom: 0; }
+.md-body hr { border: 0; border-top: 1px solid var(--line); margin: 14px 0; }
+.md-body a { color: var(--moss); text-decoration: underline; text-underline-offset: 2px; }
+.md-body a:hover { color: var(--ink); }
 .agent-thinking { display: flex; align-items: center; gap: 7px; margin-top: 10px; font-size: 10px; color: var(--muted); }
 .thinking-dots { animation: blink 1.2s infinite; }
 @keyframes blink { 50% { opacity: .25; } }

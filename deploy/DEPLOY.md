@@ -1244,25 +1244,39 @@ SQL
 
 **不需要预置**。容器里第一次跑 `dsh --profile headless` 时会：
 
-1. 在 `$HOME/.dsh/profiles/headless/` 搭出 profile：
+1. 在 `$DSH_HOME/profiles/headless/` 搭出 profile：
    `package.json`（`bundles: [dsh-base, dsh-headless]`，`dependencies: {}`）、
    `cordis.yml`、`cordis.patch.yml`、`pnpm-workspace.yaml`；
-2. 在 `$HOME/.dsh/profiles/node_modules/` 里给"镜像中那一份 dsh 的整棵依赖树"
+2. 在 `$DSH_HOME/profiles/node_modules/` 里给"镜像中那一份 dsh 的整棵依赖树"
    **建软链**（不是下载），同一流程还会给 profile 建 `node_modules` 投影；
 3. 然后挂载 `dsh-base + dsh-headless` 两棵 bundle 跑那一次性任务。
 
 **全程不需要网络，也不需要 `pnpm install`**（profile 的 `dependencies` 是空的，
-包都指向镜像里已有的那份）。所以"每次重建容器都要重新初始化"的代价是**毫秒级**，
-这也是 §docker-compose.yml 里**没有**给 `~/.dsh` 加持久化卷的原因之一。
+包都指向镜像里已有的那份）。所以"每次重建容器都要重新初始化"的代价是**毫秒级**。
 
-- `$HOME` 必须是可写的：镜像里 `HOME=/home/loom`，属主 `1001:1001`，Dockerfile 里
-  除了 `useradd --create-home` 还额外 `stat` 断言了一遍（构建期就失败，不留隐患）。
-- `DSH_HOME` 一般不用设（默认 `$HOME/.dsh`）；`.env` 里留空即可。
+- `$DSH_HOME` **留空即可**：`CliAgentAdapter` 起 harness 进程时，如果发现 `DSH_HOME`
+  没被显式设置（空串也算没设，compose 里就是 `${DSH_HOME:-}`），会注入
+  `{LOOM_DATA_DIR}/.dsh`（容器里 = `/data/.dsh`）。这么做的理由：
+  ① 只依赖数据目录可写，**不依赖 `$HOME` 可写**（本机实测 `$HOME` 不可写时 dsh 直接
+  `EPERM` 退出：`Error: EPERM: operation not permitted, open '…\.dsh\profiles\headless\cordis.yml'`）；
+  ② profile 跟着 `loom-data` 卷走，容器重建后还在；
+  ③ 和 `.secret-key`、`workspaces/` 同处一个可备份的位置。
+  - 管理员显式设了 `DSH_HOME` 就**原样尊重**，平台不覆盖；那种目录要自己确认对 uid 1001 可写。
+- `$HOME` 仍然必须是可写的：**claude-code 要往 `~/.claude.json`、`~/.claude/` 写**。
+  镜像里 `HOME=/home/loom`，属主 `1001:1001`，Dockerfile 里除了 `useradd --create-home`
+  还额外 `stat` 断言了一遍（构建期就失败，不留隐患）。
 - **不需要** `settings.yaml`：dsh 的默认模型在组合里写死是
   `provider: deepseek-official, model: deepseek-v4-flash`，Key 由
   `apiKeyEnv: DEEPSEEK_API_KEY` 从**环境变量**取。所以只要给 `DEEPSEEK_API_KEY`，
-  开箱就能跑（`model` 名字不想要的话，在 `~/.dsh/settings.yaml` 里放一节
+  开箱就能跑（`model` 名字不想要的话，在 `$DSH_HOME/settings.yaml` 里放一节
   `agent-default-model:` 覆盖 —— 那是 dsh 自己的设置文档，和本套件无关）。
+
+**失败时平台会补一段"怎么办"**：harness 退出码非零、且输出里出现权限特征
+（`EPERM` / `EACCES` / `Permission denied` / `operation not permitted`）或 harness
+家目录路径（含 `.dsh` / `.claude`）时，`HarnessHints` 会在错误消息**末尾**追加四条
+可执行建议（数据目录可写 / harness 主目录可写 / Windows 建软链需要开发者模式 /
+可以换 api-direct 引擎），原文仍然保留。判定详见
+`loom-agent/src/main/java/com/loom/agent/adapter/HarnessHints.java`。
 
 > 本机验证的边界（诚实说明）：这台开发机是 Windows，`dsh` 建软链那一步会
 > `EPERM`（NTFS 上非管理员/未开开发者模式建不了 symlink/junction，本机 `mklink /J`
@@ -1368,7 +1382,7 @@ docker compose up -d loom && docker compose logs --tail=50 loom | grep -i hikari
 
 | 宿主机 / 卷 | 容器内 | 谁用 | 内容 |
 | --- | --- | --- | --- |
-| 命名卷 `loom-data` | `/data`（`loom`，读写） | 后端 | `.lock`、`.secret-key`、`workspaces/{siteId}/`、`deploy/s/{slug}/`、`deploy/.staging/` |
+| 命名卷 `loom-data` | `/data`（`loom`，读写） | 后端 | `.lock`、`.secret-key`、`workspaces/{siteId}/`、`deploy/s/{slug}/`、`deploy/.staging/`、`.dsh/`（harness 家目录，见下面两行） |
 | 命名卷 `loom-data` | `/data`（`nginx`，**只读**） | Nginx | 只读 `/data/deploy/s/{slug}/`（HTTP 路径 `/s/{slug}/…`） |
 | 命名卷 `loom-mysql-data` | `/var/lib/mysql` | MySQL | 数据库文件 |
 | `./deploy/nginx/nginx.docker.conf` | `/etc/nginx/nginx.conf`（只读） | Nginx | 容器版配置（改完 `restart nginx` 即生效） |
@@ -1378,7 +1392,8 @@ docker compose up -d loom && docker compose logs --tail=50 loom | grep -i hikari
 | 镜像内 `/usr/local/bin/claude` | 同左 | 后端→子进程 | claude-code 2.1.201（原生二进制，`--tools` 白名单由 `engines.command` 决定） |
 | 镜像内 `/usr/local/bin/dsh` | 同左 | 后端→子进程 | dsh 0.1.2-rc.1（`lib/bin.js`，靠上面的 node 跑） |
 | `/home/loom/.claude`、`/home/loom/.claude.json` | 同左（`loom`，读写，**不进卷**） | claude | 会话记录/项目状态；可随时重建，不需要备份（§docker-compose.yml 里说明了为什么不留卷） |
-| `/home/loom/.dsh`（= `$DSH_HOME`） | 同左（`loom`，读写，**不进卷**） | dsh | 首次运行搭出的 `profiles/headless/` 与 `profiles/node_modules/` 软链；可随时重建 |
+| 命名卷 `loom-data` | `/data/.dsh`（= `$DSH_HOME`，`loom`，读写） | 后端→dsh | **默认位置**：`DSH_HOME` 留空时平台注入 `{LOOM_DATA_DIR}/.dsh`；里面是 `profiles/headless/` 与 `profiles/node_modules/` 软链。跟着卷走，容器重建后还在 |
+| `/home/loom/.dsh` | 同左（`loom`，读写，**不进卷**） | dsh | 只有**显式**把 `DSH_HOME` 指回这里才会用；属于"能重建就别持久化"的那类 |
 
 URL → 磁盘的完整链条（已对着代码核过）：
 

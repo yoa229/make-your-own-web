@@ -196,6 +196,93 @@ class CliAgentAdapterTest {
         assertThat(publicDir.toFile().list()).isEmpty();
     }
 
+    // ------------------------------------------------------------ 运行环境（DSH_HOME / 可执行提示）
+
+    @Test
+    @DisplayName("★ 子进程的 DSH_HOME：没显式设就是 {数据目录}/.dsh，设了就用显式值")
+    void injectsDshHomeIntoHarnessEnvironment() throws IOException {
+        // 这条用例同时覆盖两种部署形态：
+        //   - 本机/默认部署：进程环境里没有 DSH_HOME → 平台注入 {数据目录}/.dsh；
+        //   - 管理员显式设了 DSH_HOME → 平台不覆盖（用他给的值）。
+        // 两个分支的判定规则由 HarnessEnvironmentTest 用纯 Map 精确锁定，这里验证"接线通不通"。
+        String parentValue = System.getenv(HarnessEnvironment.DSH_HOME);
+        String expected = parentValue == null || parentValue.isBlank()
+                ? tempDir.toAbsolutePath().normalize().resolve(".dsh").toString()
+                : parentValue;
+        Path script = fakeHarness("env-writer",
+                "@echo off\r\n> dsh-home.txt echo %DSH_HOME%\r\nexit /b 0\r\n",
+                "#!/bin/sh\necho \"$DSH_HOME\" > dsh-home.txt\n");
+
+        Sink sink = new Sink();
+        adapter.run(context(script, "记一下环境变量"), sink);
+
+        assertThat(Files.readString(publicDir.resolve("dsh-home.txt"), StandardCharsets.UTF_8).trim())
+                .as("harness 子进程拿到的 DSH_HOME")
+                .isEqualTo(expected);
+    }
+
+    @Test
+    @DisplayName("★ harness 因权限问题退出 → 错误消息末尾带一段可执行的「怎么办」")
+    void permissionFailureCarriesActionableHint() throws IOException {
+        // 真实形状（本机实测）：dsh 建软链被拒后 EPERM 退出，且一个文件都没改
+        Path script = fakeHarness("eperm",
+                "@echo off\r\n"
+                        + "echo Error: EPERM: operation not permitted, symlink '.dsh/profiles/node_modules'\r\n"
+                        + "exit /b 1\r\n",
+                "#!/bin/sh\n"
+                        + "echo \"Error: EPERM: operation not permitted, symlink '.dsh/profiles/node_modules'\"\n"
+                        + "exit 1\n");
+
+        Sink sink = new Sink();
+        assertThatThrownBy(() -> adapter.run(context(script, "做一个首页"), sink))
+                .isInstanceOf(IllegalStateException.class)
+                // 原文仍在（不替换）
+                .hasMessageContaining("退出码 1")
+                .hasMessageContaining("EPERM")
+                // 末尾追加的可执行提示
+                .hasMessageContaining("这看起来是运行环境问题，不是模型的问题")
+                .hasMessageContaining("确认数据目录可写：" + tempDir.toAbsolutePath().normalize())
+                .hasMessageContaining("开发者模式")
+                .hasMessageContaining("api-direct");
+    }
+
+    @Test
+    @DisplayName("普通模型报错（HTTP 401）→ 不追加运行环境提示（别把用户带偏）")
+    void plainModelFailureCarriesNoEnvironmentHint() throws IOException {
+        Path script = fakeHarness("auth-fail",
+                "@echo off\r\necho Error: HTTP 401 Unauthorized\r\nexit /b 1\r\n",
+                "#!/bin/sh\necho \"Error: HTTP 401 Unauthorized\"\nexit 1\n");
+
+        Sink sink = new Sink();
+        assertThatThrownBy(() -> adapter.run(context(script, "做一个首页"), sink))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("退出码 1")
+                .hasMessageNotContaining("这看起来是运行环境问题");
+    }
+
+    @Test
+    @DisplayName("退出码非零但产出了文件：改动保留，附注里同样给出可执行提示")
+    void partialFailureNoteCarriesHint() throws IOException {
+        Path script = fakeHarness("eperm-late",
+                "@echo off\r\n"
+                        + "> index.html echo ok\r\n"
+                        + "echo Error: EACCES: permission denied, open '.dsh/settings.yaml'\r\n"
+                        + "exit /b 1\r\n",
+                "#!/bin/sh\n"
+                        + "echo ok > index.html\n"
+                        + "echo \"Error: EACCES: permission denied, open '.dsh/settings.yaml'\"\n"
+                        + "exit 1\n");
+
+        Sink sink = new Sink();
+        adapter.run(context(script, "顺手收个尾"), sink);
+
+        assertThat(publicDir.resolve("index.html")).exists();
+        assertThat(sink.deltas).anyMatch(text -> text.contains("这看起来是运行环境问题"));
+        // 改动仍然被保住（不是判成失败）
+        assertThat(sink.tools).anyMatch(event -> "write".equals(event.kind())
+                && String.valueOf(event.detail()).contains("index.html"));
+    }
+
     @Test
     @DisplayName("★ 命令不存在 → HARNESS_NOT_INSTALLED，且绝不回退到 LLM 适配器")
     void missingHarnessFailsLoudly() {

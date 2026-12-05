@@ -45,6 +45,8 @@ import java.util.concurrent.atomic.AtomicReference;
  *       = 不弹窗即拒绝，站外写入被 harness 自己挡掉；</li>
  *   <li>{@code stderr} 合并进 {@code stdout}：harness 的报错往往写在 stderr，
  *       而失败时用户最需要看到的恰恰是它；</li>
+ *   <li>{@code DSH_HOME} 没被显式设置时，平台注入 {@code {数据目录}/.dsh}
+ *       （见 {@link HarnessEnvironment}）—— 不依赖 {@code $HOME} 可写，profile 也跟着数据卷走；</li>
  *   <li>命令只来自管理员配置的 {@code engines.command}，<b>绝不</b>由用户输入拼成。</li>
  * </ul>
  *
@@ -165,6 +167,12 @@ public class CliAgentAdapter implements AgentAdapter {
                     "引擎「" + agent.getName() + "」的 harness 启动失败：" + e.getMessage());
         }
 
+        // ★ DSH_HOME：显式设置过就尊重（不覆盖），没设就注入 {数据目录}/.dsh。
+        //   为什么不是 $HOME/.dsh：那台 Windows 开发机上 $HOME 不可写，dsh 第一轮就 EPERM 退出；
+        //   而数据目录是平台自己验过可写的，且跟着数据卷走（容器重建后 profile 还在、能一起备份）。
+        Path dataDir = dataDir();
+        String dshHome = HarnessEnvironment.apply(builder, dataDir);
+
         Process process;
         try {
             process = builder.start();
@@ -225,6 +233,14 @@ public class CliAgentAdapter implements AgentAdapter {
             throw new RunCancelledException();
         }
 
+        // 运行环境类失败的"怎么办"：只在退出码非零、且输出里出现权限 / harness 家目录特征时才有。
+        // 原来这里只是把上游 stderr 原样回贴（"Error: EPERM ... symlink ..."），用户读不懂；
+        // 判断逻辑是纯函数（HarnessHints），拼在错误消息**末尾**，不替换上游原文。
+        String environmentHint = HarnessHints
+                .explain(exit, capture.tail(), dataDir == null ? null : dataDir.toString(), dshHome)
+                .map(text -> "\n\n" + text)
+                .orElse("");
+
         // 最后一道防线：这一轮有没有动到站点目录之外的东西
         checkOutsideChanges(outsideBefore, agent);
 
@@ -264,7 +280,8 @@ public class CliAgentAdapter implements AgentAdapter {
             } else {
                 why = "harness 正常结束，但既没有改动文件，也没有输出任何内容";
             }
-            throw new IllegalStateException(why + "，这次改动没有生效。它的输出尾部：\n" + capture.tail());
+            throw new IllegalStateException(why + "，这次改动没有生效。它的输出尾部：\n" + capture.tail()
+                    + environmentHint);
         }
 
         int written = 0;
@@ -299,13 +316,31 @@ public class CliAgentAdapter implements AgentAdapter {
         if (exit != 0) {
             // 有产物就保住：退出码非零可能是收尾步骤失败，而不是"什么都没做成"
             String note = "\n\n（注意：harness 退出码是 " + exit + "，但它确实改动了文件，"
-                    + "所以这次改动被保留了；输出尾部供排查：\n" + capture.tail() + "）";
+                    + "所以这次改动被保留了；输出尾部供排查：\n" + capture.tail() + "）"
+                    + environmentHint;
             sink.delta(note);
             reply += note;
             log.warn("[agent] harness 退出码 {} 但产出了 {} 个文件的改动", exit, written);
         }
         log.info("[agent] CLI 适配器完成：engine={} 改动 {} 个文件 exit={}",
                 agent.getId(), changed.size(), exit);
+    }
+
+    // ------------------------------------------------------------ 环境
+
+    /**
+     * 数据根目录（{@code loom.data-dir}）。
+     *
+     * <p>两个用处：给 harness 注入 {@code DSH_HOME}（{@link HarnessEnvironment}），
+     * 以及运行环境类失败的提示里告诉用户"哪个目录该可写"（{@link HarnessHints}）。
+     * 配置为空时返回 {@code null} —— 此时不注入、提示里留占位，而不是猜一个目录出来。
+     */
+    private Path dataDir() {
+        String configured = properties.dataDir();
+        if (configured == null || configured.isBlank()) {
+            return null;
+        }
+        return Path.of(configured).toAbsolutePath().normalize();
     }
 
     // ------------------------------------------------------------ 站外防护

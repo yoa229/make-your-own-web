@@ -11,6 +11,9 @@ import { Sparkles } from "lucide-vue-next";
  * <p>展开状态由父组件持有（`open` + `toggle`）：思考行在流式阶段和落库后渲染在
  * 两个不同的位置，状态放在这里会随着组件重新挂载被重置。
  *
+ * <p>文案统一成一行 `思考过程 · 1,842 字` —— 和工具块的 `工具调用 · 14 步`
+ * 是同一个句式，两条折叠行并排时读起来才是一套东西。
+ *
  * <p>样式全部复用 `base.css` 里已有的对话卡片类（`tool-stack` / `tool-card` /
  * `tool-icon` / `tool-duration` / `assistant-text`），不引入新的视觉风格。
  *
@@ -41,8 +44,8 @@ const chars = computed(() => props.text.length.toLocaleString());
     >
       <span class="tool-icon"><Sparkles :size="14" /></span>
       <div>
-        <b>思考过程</b>
-        <small>{{ chars }} 字</small>
+        <b>思考过程 · {{ chars }} 字</b>
+        <small>{{ open ? "已展开全文" : "不是正文" }}</small>
       </div>
       <span class="tool-duration">{{ open ? "收起" : "展开" }}</span>
     </div>
