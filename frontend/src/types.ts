@@ -623,8 +623,90 @@ export interface AdminUser {
   username: string | null;
   role: string;
   suspended: boolean;
+  /** 已用站点数（软删除的不计，与用户端配额口径一致） */
   siteCount: number;
+  /**
+   * 站点数上限（`users.site_limit`）。管理员可以在用户详情里改
+   * （`PATCH /api/admin/users/{id}`），所以「已用 / 上限」要成对显示。
+   */
+  siteLimit: number;
   sessionCount: number;
+  createdAt: string;
+}
+
+/**
+ * 改某个用户的账号参数（`PATCH /api/admin/users/{id}`）的请求体。
+ *
+ * <p>**每一项都是「不传 = 不改」**：只传 `siteLimit` 就只动上限，只传 `nickname`
+ * 就只动昵称，两个都不传后端会回 400（一次什么都没改的"更新"没有意义）。
+ *
+ * <p>`siteLimit` 的规则由后端强制：0-1000 的整数，且**不能小于该用户当前的站点数**
+ * （否则界面上会出现「已用 5 / 上限 2」这种自相矛盾的状态）。
+ */
+export interface AdminUserUpdate {
+  siteLimit?: number;
+  nickname?: string;
+}
+
+/**
+ * 某个用户名下的一个站点（`GET /api/admin/users/{id}/sites` 的元素）。
+ *
+ * <p>与别的列表不同，这里**包含软删除的站点**（`deleted=true`）：
+ * 管理员看的是"他名下到底有什么、删过什么"。已删除的行只展示、不给「下线」动作。
+ *
+ * <p>`status` 复用站点状态机（DRAFT / READY / PUBLISHED / BLOCKED / DELETED），
+ * 渲染胶囊时走既有的 `app.statusLabel()` / `app.statusTone()`，不要另起文案表。
+ */
+export interface AdminUserSite {
+  id: string;
+  slug: string;
+  name: string;
+  status: string;
+  visits: number;
+  /** 每次成功发布 +1；0 = 从没上线过 */
+  deployVersion: number;
+  category: string | null;
+  createdAt: string;
+  publishedAt: string | null;
+  /** 软删除标记；此时 `status` 通常也是 DELETED */
+  deleted: boolean;
+}
+
+/**
+ * 某个用户的会话（`GET /api/admin/users/{id}/sessions` 的元素）。
+ *
+ * <p>按 `updatedAt` 倒序、**最多 200 条**（不分页）：一个用户通常几十个会话；
+ * 上限是防止极端账号把整张表拉进内存。
+ */
+export interface AdminSessionSummary {
+  id: string;
+  title: string | null;
+  agentId: string;
+  modelId: string;
+  siteId: string;
+  /** 该会话的消息条数 */
+  messageCount: number;
+  /** 会话级累计 token（不是消息级） */
+  tokens: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/**
+ * 会话里的一个消息（`GET /api/admin/sessions/{id}/messages` 的元素），按 `seq` 升序。
+ *
+ * <p>**没有 `tokens` 字段**：`messages` 表只存正文与工具事件，每条消息的 token
+ * 用量根本没有落库（累计值在 {@link AdminSessionSummary.tokens} 上）。
+ * 前端不要为此自己估一个数字出来。
+ *
+ * <p>`events` 是工具事件数组，折叠展示复用 `RunBlocks` / `ToolGroupRow`。
+ */
+export interface AdminSessionMessage {
+  id: string;
+  seq: number;
+  role: "user" | "assistant";
+  content: string;
+  events: ToolEvent[];
   createdAt: string;
 }
 

@@ -25,6 +25,9 @@ class ModelClientTest {
 
     private HttpServer server;
 
+    /** 假上游收到的请求体（断言"参数发没发出去"） */
+    private final List<String> requestBodies = new ArrayList<>();
+
     @AfterEach
     void tearDown() {
         if (server != null) {
@@ -51,10 +54,34 @@ class ModelClientTest {
     private static final int CONNECT_TIMEOUT_SECONDS = 5;
 
     private ModelClient.ChatRequest request(ModelClient.Protocol protocol, String baseUrl, String model) {
+        return request(protocol, baseUrl, model, null);
+    }
+
+    /** 带思考强度的请求（{@code reasoningEffort = null} 表示"不发这个参数"） */
+    private ModelClient.ChatRequest request(
+            ModelClient.Protocol protocol, String baseUrl, String model, String reasoningEffort
+    ) {
         return new ModelClient.ChatRequest(
                 "DEEPSEEK", model, protocol, baseUrl, "你是网站设计师",
                 List.of(ModelClient.Message.user("做一个花房网站")), 1024,
-                REQUEST_TIMEOUT_SECONDS, CONNECT_TIMEOUT_SECONDS);
+                REQUEST_TIMEOUT_SECONDS, CONNECT_TIMEOUT_SECONDS, reasoningEffort);
+    }
+
+    /** 假上游：把收到的请求体原样记下来，用于断言"参数有没有被真的发出去" */
+    private String recordingServer(String path, String sse) throws IOException {
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext(path, exchange -> {
+            requestBodies.add(new String(
+                    exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            byte[] bytes = sse.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "text/event-stream");
+            exchange.sendResponseHeaders(200, bytes.length);
+            try (OutputStream out = exchange.getResponseBody()) {
+                out.write(bytes);
+            }
+        });
+        server.start();
+        return "http://127.0.0.1:" + server.getAddress().getPort();
     }
 
     // ------------------------------------------------------------ OpenAI
@@ -138,7 +165,10 @@ class ModelClientTest {
                 .isInstanceOf(ModelCallException.class)
                 .hasMessageContaining("思考把输出预算（1024 tokens）吃光了")
                 .hasMessageContaining("output_tokens=16384")
-                .hasMessageContaining("本次思考");
+                .hasMessageContaining("本次思考")
+                // 可执行建议：先调低设置项，再拆小需求，最后才换引擎
+                .hasMessageContaining("model.reasoning-effort")
+                .hasMessageContaining("dsh / claude-code");
 
         assertThat(recorder.texts).as("思考内容绝不能当正文").isEmpty();
         assertThat(recorder.thoughts).containsExactly("想了很久还是没想好");
@@ -249,8 +279,107 @@ class ModelClientTest {
                 .hasMessageContaining("模型返回了空内容");
     }
 
-    // ------------------------------------------------------------ 路由
+    // ------------------------------------------------------------ 思考强度（reasoning_effort）
 
+    @Test
+    @DisplayName("★ reasoning_effort 只在有值时出现在 OpenAI 请求体里（有值才发，不为所有调用方塞默认值）")
+    void openAiSendsReasoningEffortOnlyWhenPresent() throws Exception {
+        String sse = """
+                data: {"choices":[{"delta":{"content":"好"}}]}
+
+                data: [DONE]
+
+                """;
+        String baseUrl = recordingServer("/chat/completions", sse);
+        OpenAiChatClient client = new OpenAiChatClient(new ObjectMapper());
+
+        client.chat(request(ModelClient.Protocol.OPENAI, baseUrl, "deepseek-flash", "low"),
+                "sk-x", d -> { });
+        assertThat(requestBodies).hasSize(1);
+        assertThat(requestBodies.get(0)).contains("\"reasoning_effort\":\"low\"");
+
+        client.chat(request(ModelClient.Protocol.OPENAI, baseUrl, "deepseek-flash", null),
+                "sk-x", d -> { });
+        assertThat(requestBodies.get(1))
+                .as("null = 不发送这个参数，别的调用方不该被我们替它做决定")
+                .doesNotContain("reasoning_effort");
+    }
+
+    @Test
+    @DisplayName("★ OpenAI 回复带上 finish_reason 与思考字数（'预算被吃光'要靠它判断）")
+    void openAiReplyCarriesDiagnostics() throws Exception {
+        String sse = """
+                data: {"choices":[{"delta":{"reasoning_content":"先想想配色"}}]}
+
+                data: {"choices":[{"delta":{"content":"好的"}}]}
+
+                data: {"choices":[{"delta":{},"finish_reason":"length"}],"usage":{"prompt_tokens":9,"completion_tokens":65536}}
+
+                data: [DONE]
+
+                """;
+        String baseUrl = startServer("/chat/completions", 200, sse, "text/event-stream");
+        OpenAiChatClient client = new OpenAiChatClient(new ObjectMapper());
+
+        ModelClient.ChatReply reply = client.chat(
+                request(ModelClient.Protocol.OPENAI, baseUrl, "deepseek-flash"), "sk-x", d -> { });
+
+        assertThat(reply.content()).isEqualTo("好的");
+        assertThat(reply.finishReason()).isEqualTo("length");
+        assertThat(reply.thinkingChars()).isEqualTo("先想想配色".length());
+        assertThat(reply.hadThinking()).isTrue();
+        assertThat(reply.stoppedByLength()).isTrue();
+    }
+
+    @Test
+    @DisplayName("★ Anthropic 协议的思考强度走顶层 output_config.effort（有值才发）")
+    void anthropicSendsOutputConfigOnlyWhenPresent() throws Exception {
+        String sse = """
+                data: {"type":"content_block_delta","delta":{"text":"花房"}}
+
+                data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}
+
+                """;
+        String baseUrl = recordingServer("/messages", sse);
+        AnthropicMessagesClient client = new AnthropicMessagesClient(new ObjectMapper());
+
+        client.chat(request(ModelClient.Protocol.ANTHROPIC, baseUrl, "deepseek-flash", "low"),
+                "sk-ant-x", d -> { });
+        assertThat(requestBodies).hasSize(1);
+        assertThat(requestBodies.get(0)).contains("\"output_config\":{\"effort\":\"low\"}");
+
+        client.chat(request(ModelClient.Protocol.ANTHROPIC, baseUrl, "deepseek-flash", null),
+                "sk-ant-x", d -> { });
+        assertThat(requestBodies.get(1)).doesNotContain("output_config");
+    }
+
+    @Test
+    @DisplayName("★ Anthropic 回复带上 stop_reason 与思考字数")
+    void anthropicReplyCarriesDiagnostics() throws Exception {
+        String sse = """
+                data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}
+
+                data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"先想一下"}}
+
+                data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"花房"}}
+
+                data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}
+
+                """;
+        String baseUrl = startServer("/messages", 200, sse, "text/event-stream");
+        AnthropicMessagesClient client = new AnthropicMessagesClient(new ObjectMapper());
+
+        ModelClient.ChatReply reply = client.chat(
+                request(ModelClient.Protocol.ANTHROPIC, baseUrl, "deepseek-flash"), "sk-ant-x", d -> { });
+
+        assertThat(reply.content()).isEqualTo("花房");
+        assertThat(reply.finishReason()).isEqualTo("end_turn");
+        assertThat(reply.thinkingChars()).isEqualTo("先想一下".length());
+        assertThat(reply.hadThinking()).isTrue();
+        assertThat(reply.stoppedByLength()).isFalse();
+    }
+
+    // ------------------------------------------------------------ 路由
     @Test
     @DisplayName("按协议选客户端；未知协议报错")
     void factoryRoutesByProtocol() {

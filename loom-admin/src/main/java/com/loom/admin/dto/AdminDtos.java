@@ -1,6 +1,9 @@
 package com.loom.admin.dto;
 
 import com.loom.admin.model.AdminAuditLog;
+import com.loom.agent.model.ChatMessage;
+import com.loom.agent.model.ChatSession;
+import com.loom.agent.model.ToolEvent;
 import com.loom.common.settings.AppSetting;
 import com.loom.common.settings.Setting;
 import com.loom.deploy.model.SiteDeploymentSummary;
@@ -8,10 +11,13 @@ import com.loom.site.model.Site;
 import com.loom.user.model.User;
 import com.loom.user.service.UserService;
 import jakarta.validation.constraints.Email;
+import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
+
+import java.util.List;
 
 /** 管理模块的请求 / 响应载体。 */
 public final class AdminDtos {
@@ -88,6 +94,30 @@ public final class AdminDtos {
     ) {
     }
 
+    /**
+     * 改某个用户的账号参数（{@code PATCH /api/admin/users/{id}}）。
+     *
+     * <p><b>每一字段都是"没传 = 不改"</b>：只传 {@code siteLimit} 就只动上限，
+     * 只传 {@code nickname} 就只动昵称。两个都不传是 400（一次什么都没改的
+     * "更新"没有意义，也不该落一条空审计）。
+     *
+     * <p>为什么上限要单独走这条接口，而不是让人去改 {@code users} 表：
+     * 建用户时能设上限（{@link CreateUserRequest#siteLimit}），但建完之后原来<b>没有任何入口</b>
+     * 能改它 —— 用户多要一个位置，管理员只能重建账号。
+     *
+     * @param siteLimit 站点数上限，<b>0-1000 的整数</b>；另外还要求
+     *                  <b>不小于该用户当前的站点数</b>（否则他的现有站点就已经超额了），
+     *                  这条读站点的规则只有服务层能判（见 {@code AdminService#updateUser}）
+     * @param nickname  昵称 / 显示名，最长 40 字（与建用户、自助改资料同一套规则）
+     */
+    public record UpdateUserRequest(
+            @Min(value = 0, message = "站点上限不能为负数")
+            @Max(value = 1000, message = "站点上限最大 1000")
+            Integer siteLimit,
+            @Size(max = 40, message = "昵称最长 40 字") String nickname
+    ) {
+    }
+
     // ------------------------------------------------------------ 响应
 
     /**
@@ -95,6 +125,9 @@ public final class AdminDtos {
      *
      * @param nickname 昵称 / 显示名（{@code users.nickname}）
      * @param username 账号标识（{@code users.username}）；可空，不是唯一键，仅供展示
+     * @param siteCount 已用站点数（软删除的不计，与用户端配额口径一致）
+     * @param siteLimit 站点数上限（{@code users.site_limit}）；管理员可在用户详情里改，
+     *                  「已用 / 上限」两个数字要一起出现才有意义
      */
     public record AdminUserView(
             String id,
@@ -104,14 +137,113 @@ public final class AdminDtos {
             String role,
             boolean suspended,
             long siteCount,
+            int siteLimit,
             long sessionCount,
             String createdAt
     ) {
         public static AdminUserView of(User user, long siteCount, long sessionCount) {
             return new AdminUserView(user.getId(), user.getEmail(), user.getNickname(),
                     user.getUsername(), user.getRole().name(), user.isSuspended(), siteCount,
-                    sessionCount, user.getCreatedAt() == null ? null : user.getCreatedAt().toString());
+                    user.getSiteLimit(), sessionCount,
+                    user.getCreatedAt() == null ? null : user.getCreatedAt().toString());
         }
+    }
+
+    /**
+     * 某个用户的站点（{@code GET /api/admin/users/{id}/sites} 的元素）。
+     *
+     * <p>与管理端其它列表不同，这里<b>包含软删除的站点</b>（{@code deleted=true}）：
+     * 管理员打开一个用户，要看的是"他名下到底有过什么"，而不是"还剩什么"。
+     * 已删除的行前端只展示、不给动作（对它下线没有意义）。
+     *
+     * <p>{@code status} 是站点状态机（DRAFT / READY / PUBLISHED / BLOCKED / DELETED），
+     * 前端用既有 {@code statusLabel} / {@code statusTone} 渲染胶囊 —— 不要另起一套文案。
+     *
+     * @param deployVersion 每次成功发布 +1；0 = 从没上线过
+     * @param deleted       软删除标记；{@code status} 此时通常也是 DELETED
+     */
+    public record AdminUserSiteView(
+            String id,
+            String slug,
+            String name,
+            String status,
+            long visits,
+            int deployVersion,
+            String category,
+            String createdAt,
+            String publishedAt,
+            boolean deleted
+    ) {
+        public static AdminUserSiteView of(Site site) {
+            return new AdminUserSiteView(
+                    site.getId(), site.getSlug(), site.getName(),
+                    site.getStatus() == null ? null : site.getStatus().name(),
+                    site.getVisits(), site.getDeployVersion(), site.getCategory(),
+                    iso(site.getCreatedAt()), iso(site.getPublishedAt()),
+                    site.getDeletedAt() != null);
+        }
+    }
+
+    /**
+     * 某个用户的会话（{@code GET /api/admin/users/{id}/sessions} 的元素）。
+     *
+     * <p>按 {@code updated_at} 倒序、<b>最多 200 条</b>（不分页）：一个用户通常几十个会话，
+     * 分页对管理员没有意义；上限是防止极端账号把整张表拉进内存。
+     *
+     * @param messageCount 该会话的消息条数（一次 GROUP BY 算出来，不是逐会话 count）
+     * @param tokens       该会话累计 token（{@code sessions.tokens}，会话级而不是消息级）
+     */
+    public record AdminSessionView(
+            String id,
+            String title,
+            String agentId,
+            String modelId,
+            String siteId,
+            long messageCount,
+            int tokens,
+            String createdAt,
+            String updatedAt
+    ) {
+        public static AdminSessionView of(ChatSession session, long messageCount) {
+            return new AdminSessionView(
+                    session.getId(), session.getTitle(), session.getAgentId(),
+                    session.getModelId(), session.getSiteId(), messageCount,
+                    session.getTokens(), iso(session.getCreatedAt()), iso(session.getUpdatedAt()));
+        }
+    }
+
+    /**
+     * 会话里的一条消息（{@code GET /api/admin/sessions/{id}/messages} 的元素），按 {@code seq} 升序。
+     *
+     * <p>{@code events} 是工具事件数组（只读展示，前端折叠成一行"工具调用 · N 步"）。
+     *
+     * <p><b>没有 {@code tokens} 字段</b>：{@code messages} 表只存 content 与 events，
+     * 每条消息的 token 用量<b>根本没有落库</b>（累计值在 {@code sessions.tokens} 上）。
+     * 宁可少一个字段，也不编一个 0 出来冒充真实用量。
+     *
+     * <p>{@code content} 是模型/用户写的原文（Markdown 或纯文本），前端自行渲染；
+     * 管理端能看用户对话是<b>有权访问</b>（`/api/admin/**` 已由安全装配限死 ROLE_ADMIN），
+     * 但这也意味着内容不该被写进日志或导出去。
+     */
+    public record AdminMessageView(
+            String id,
+            int seq,
+            String role,
+            String content,
+            List<ToolEvent> events,
+            String createdAt
+    ) {
+        public static AdminMessageView of(ChatMessage message) {
+            List<ToolEvent> events = message.getEvents() == null ? List.of() : message.getEvents();
+            return new AdminMessageView(
+                    message.getId(), message.getSeq(), message.getRole(),
+                    message.getContent(), events, iso(message.getCreatedAt()));
+        }
+    }
+
+    /** {@code Instant → ISO-8601 字符串}；空值就是空值，不编一个时间出来 */
+    private static String iso(java.time.Instant instant) {
+        return instant == null ? null : instant.toString();
     }
 
     /**

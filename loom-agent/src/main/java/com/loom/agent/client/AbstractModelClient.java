@@ -204,6 +204,8 @@ abstract class AbstractModelClient implements ModelClient {
      * 用户已经在前端看到了思考内容，但拿不到站点代码 —— 文案要说清预算是多少、
      * 思考占了多少，以及下一步怎么办。
      *
+     * <p>实现搬到 {@link ModelDiagnostics}：适配器（{@code LlmAgentAdapter}）也要用同一套话。
+     *
      * @param maxTokens     这次请求声明的输出上限
      * @param outputTokens  上游报的输出 token（0 = 没报）
      * @param thinkingChars 收到的思考内容字数
@@ -211,13 +213,7 @@ abstract class AbstractModelClient implements ModelClient {
     protected static String thinkingBudgetExhausted(
             int maxTokens, int outputTokens, int thinkingChars
     ) {
-        StringBuilder out = new StringBuilder("思考把输出预算（").append(maxTokens)
-                .append(" tokens）吃光了，没有余量写正文");
-        if (outputTokens > 0) {
-            out.append("（上游报 output_tokens=").append(outputTokens).append("）");
-        }
-        out.append("；本次思考 ").append(thinkingChars).append(" 字（已在对话里展示，没有写进站点）");
-        return out.toString();
+        return ModelDiagnostics.thinkingBudgetExhausted(maxTokens, outputTokens, thinkingChars);
     }
 
     /**

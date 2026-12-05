@@ -2,6 +2,7 @@ package com.loom.agent.adapter;
 
 import com.loom.agent.client.ModelClient;
 import com.loom.agent.client.ModelClientFactory;
+import com.loom.agent.client.ModelDiagnostics;
 import com.loom.agent.client.ModelProperties;
 import com.loom.agent.model.ChatMessage;
 import com.loom.agent.model.ModelDef;
@@ -143,57 +144,55 @@ public class LlmAgentAdapter implements AgentAdapter {
         //   用户新建模型时 id 由显示名自动生成（「我的 DeepSeek」→ deepseek），
         //   把这个 id 发给厂商只会得到 400；上游模型名为空时才回退到 id（老数据）。
         String upstreamModel = context.model().effectiveUpstreamModel();
+        // ★ 思考强度：api-direct 是一次性调用（没有工具循环），思考没有任何收益，
+        //   只会吃掉写文件的输出预算。值来自设置项 model.reasoning-effort（默认 low）。
+        String effort = settings.choiceValue(AppSetting.MODEL_REASONING_EFFORT);
         // 显示名与上游模型名一起打：排错时一眼能看出"界面上的这个名字，实际发的是哪个 model"
-        log.info("[agent] 调用模型：显示名「{}」→ 上游 model={}（base_url={}, protocol={}）",
-                context.model().getName(), upstreamModel, baseUrl, protocol);
+        log.info("[agent] 调用模型：显示名「{}」→ 上游 model={}（base_url={}, protocol={}, reasoning_effort={}）",
+                context.model().getName(), upstreamModel, baseUrl, protocol, effort);
 
-        ModelClient.ChatRequest request = new ModelClient.ChatRequest(
-                context.model().getProvider(),
-                upstreamModel,
-                ModelClient.Protocol.parse(protocol),
-                baseUrl,
-                systemPrompt(context),
-                messages,
-                maxOutputTokens,
-                settings.intValue(AppSetting.MODEL_TIMEOUT_SECONDS),
-                settings.intValue(AppSetting.MODEL_CONNECT_TIMEOUT_SECONDS));
-
-        ModelClient.ChatReply reply;
-        try {
-            reply = clients.forProtocol(protocol).chat(request, apiKey,
-                    new ModelClient.StreamListener() {
-                        /**
-                         * 模型侧的正文增量暂时不往前端推（输出里混着整站代码，见类注释的取舍说明），
-                         * 但思考内容要<b>立刻</b>推：它只是给人看的进度，不含代码，
-                         * 而且绝不写进站点文件。
-                         */
-                        @Override
-                        public void text(String delta) {
-                            // 见上：正文等解析完再以"说明文字"的形式推
-                        }
-
-                        @Override
-                        public void thinking(String delta) {
-                            sink.thinking(delta);
-                        }
-                    });
-        } catch (RuntimeException e) {
-            throw new IllegalStateException(e.getMessage(), e);
-        }
-
+        ModelClient.ChatReply reply =
+                call(context, protocol, baseUrl, upstreamModel, messages, maxOutputTokens,
+                        effort, apiKey, sink);
         // token 已经花掉了：先报用量，再去做可能失败的解析与落盘（记账不能等人成功）
         sink.usage(reply.totalTokens());
 
         ParseResult parsed = parse(reply.content());
-        if (parsed.files().isEmpty()) {
-            if (!parsed.dropped().isEmpty()) {
-                throw new IllegalStateException(
-                        "模型的输出被长度上限截断了（" + maxOutputTokens
-                                + " tokens），文件「" + String.join("、", parsed.dropped())
-                                + "」没有写完。这次改动没有落盘 —— 可以把需求拆小一点，"
-                                + "或者让它只改一个文件。");
+        if (parsed.files().isEmpty() && parsed.dropped().isEmpty()) {
+            // ★ 一个文件块都没有：不能用同一份请求重打一次（同样的提示词、同样的参数，
+            //   结果不会变，只会再烧一个满额 token）。改用"简短模式"重试一次：
+            //   思考强度降到 minimal + 提示词前加强指令。只重试这一种情况 ——
+            //   网络错误 / 401 / 超时在 call() 里就已经抛出去了，重试也没用。
+            log.warn("[agent] 第 1 次尝试没有产出文件块（输出 {} 字、思考 {} 字，finish_reason={}），"
+                            + "改用简短模式重试一次",
+                    reply.content().length(), reply.thinkingChars(),
+                    reply.finishReason() == null ? "（无）" : reply.finishReason());
+            sink.status("第 1 次没写出文件，已改用简短模式重试");
+            String secondEffort = retryEffort();
+            log.info("[agent] 第 2 次尝试：reasoning_effort={}（原 {}），提示词前加了「【重试】」强指令",
+                    secondEffort, effort);
+
+            ModelClient.ChatReply retried = call(context, protocol, baseUrl, upstreamModel,
+                    retryMessages(messages), maxOutputTokens, secondEffort, apiKey, sink);
+            // 重试多花的那一次 token 也是真花掉了，一起记账
+            sink.usage(retried.totalTokens());
+
+            ParseResult retriedParsed = parse(retried.content());
+            if (retriedParsed.files().isEmpty()) {
+                throw new IllegalStateException(noFilesAfterRetryMessage(
+                        reply, retried, retriedParsed, maxOutputTokens));
             }
-            throw new IllegalStateException("模型没有按约定返回文件块，这次改动没有落盘");
+            reply = retried;
+            parsed = retriedParsed;
+        }
+        if (parsed.files().isEmpty()) {
+            // 走到这里只剩"输出被长度上限截断"这一种：完整块 0 个，但有半截块。
+            // 不重试：半截块说明模型已经在写文件了，问题出在预算不够，而不是格式不对。
+            throw new IllegalStateException(
+                    "模型的输出被长度上限截断了（" + maxOutputTokens
+                            + " tokens），文件「" + String.join("、", parsed.dropped())
+                            + "」没有写完。这次改动没有落盘 —— 可以把需求拆小一点，"
+                            + "或者让它只改一个文件。");
         }
 
         int written = 0;
@@ -235,6 +234,150 @@ public class LlmAgentAdapter implements AgentAdapter {
     }
 
     // ------------------------------------------------------------ 提示词
+
+    /**
+     * 重试时加在提示词最前面的强指令（<b>只对第 2 次尝试生效</b>）。
+     *
+     * <p>为什么要有它：第 1 次失败最常见的原因不是"模型不会写"，而是它把回答写成了
+     * "我来帮你设计……首先我们要考虑……"这种复述需求的长篇解释，或者干脆把整段预算
+     * 花在思考上。同一份提示词再打一次只会得到同样的东西，所以要显式改掉这个行为：
+     * 不要解释、不要复述、不要思考，直接给文件块。
+     */
+    static final String RETRY_INSTRUCTION = """
+            【重试】上一次回答没有产出任何文件。这一次请直接输出文件块，
+            不要解释、不要复述需求、不要输出思考过程。格式严格如下：
+            <<<FILE index.html>>>
+            ……完整内容……
+            <<<END>>>
+            """;
+
+    /**
+     * 发一次请求。
+     *
+     * <p>正文增量不往前端推（输出里混着整站代码，见类注释的取舍说明），
+     * 但思考内容要<b>立刻</b>推：它只是给人看的进度，不含代码，而且绝不写进站点文件。
+     *
+     * <p>异常在这里原样往上抛（只包一层 {@link IllegalStateException}）——
+     * 网络错误 / 401 / 超时都是"重试也没用"的失败，由调用方直接失败，<b>不重试</b>。
+     */
+    private ModelClient.ChatReply call(
+            RunContext context, String protocol, String baseUrl, String upstreamModel,
+            List<ModelClient.Message> messages, int maxOutputTokens, String reasoningEffort,
+            String apiKey, EventSink sink
+    ) {
+        ModelClient.ChatRequest request = new ModelClient.ChatRequest(
+                context.model().getProvider(),
+                upstreamModel,
+                ModelClient.Protocol.parse(protocol),
+                baseUrl,
+                systemPrompt(context),
+                messages,
+                maxOutputTokens,
+                settings.intValue(AppSetting.MODEL_TIMEOUT_SECONDS),
+                settings.intValue(AppSetting.MODEL_CONNECT_TIMEOUT_SECONDS),
+                reasoningEffort);
+        try {
+            return clients.forProtocol(protocol).chat(request, apiKey,
+                    new ModelClient.StreamListener() {
+                        @Override
+                        public void text(String delta) {
+                            // 见上：正文等解析完再以"说明文字"的形式推
+                        }
+
+                        @Override
+                        public void thinking(String delta) {
+                            sink.thinking(delta);
+                        }
+                    });
+        } catch (RuntimeException e) {
+            throw new IllegalStateException(e.getMessage(), e);
+        }
+    }
+
+    /**
+     * 重试用的提示词：<b>只把最后一条用户消息</b>前面加上 {@link #RETRY_INSTRUCTION}。
+     *
+     * <p>系统提示词那份格式约定（{@link #INSTRUCTIONS}）保持不变 —— 重试要改的是
+     * "这次别啰嗦"，不是把整站规则推翻重来。
+     */
+    static List<ModelClient.Message> retryMessages(List<ModelClient.Message> messages) {
+        if (messages == null || messages.isEmpty()) {
+            return List.of(ModelClient.Message.user(RETRY_INSTRUCTION));
+        }
+        int lastUser = -1;
+        for (int i = messages.size() - 1; i >= 0; i--) {
+            if ("user".equals(messages.get(i).role())) {
+                lastUser = i;
+                break;
+            }
+        }
+        List<ModelClient.Message> retried = new ArrayList<>(messages.size());
+        for (int i = 0; i < messages.size(); i++) {
+            ModelClient.Message message = messages.get(i);
+            retried.add(i == lastUser
+                    ? ModelClient.Message.user(RETRY_INSTRUCTION + "\n\n" + message.content())
+                    : message);
+        }
+        return retried;
+    }
+
+    /**
+     * 重试用的思考强度：固定降到最低档 {@code minimal}（词表顺序见
+     * {@link AppSetting#MODEL_REASONING_EFFORT}，{@code minimal} 是第一项）。
+     *
+     * <p>为什么"设置项本来更低就不动"在这条代码里是恒成立的：{@code minimal}
+     * 已经是词表里最低的一档，配置成 {@code minimal} 时降到 {@code minimal} 等于没动；
+     * 配得更高（{@code low}/{@code medium}/…）才真的降。
+     */
+    static String retryEffort() {
+        return AppSetting.MODEL_REASONING_EFFORT.choices().get(0);
+    }
+
+    /**
+     * 两次尝试都没有文件块时的错误信息。
+     *
+     * <p>必须回答三个问题，否则用户只能看到一句"没有按约定返回文件块"：
+     * <ol>
+     *   <li><b>试了几次</b>（两次，第 2 次用的是简短模式）；</li>
+     *   <li><b>每次输出了什么</b>（正文多少字、思考多少字、finish_reason）；</li>
+     *   <li><b>根因是什么</b> —— 撞上长度上限 + 有思考内容，就是"思考把预算吃光了"，
+     *       这时要说清预算是多少、思考占了多少，并给出可执行的建议。</li>
+     * </ol>
+     */
+    static String noFilesAfterRetryMessage(
+            ModelClient.ChatReply first, ModelClient.ChatReply retry,
+            ParseResult retried, int maxOutputTokens
+    ) {
+        StringBuilder out = new StringBuilder("两次尝试都没有产出文件块，这次改动没有落盘");
+        boolean budgetEaten = (first.hadThinking() && first.stoppedByLength())
+                || (retry.hadThinking() && retry.stoppedByLength());
+        if (budgetEaten) {
+            out.append("：").append(ModelDiagnostics.thinkingBudgetExhausted(
+                    maxOutputTokens,
+                    Math.max(first.outputTokens(), retry.outputTokens()),
+                    Math.max(first.thinkingChars(), retry.thinkingChars())));
+        }
+        if (!retried.dropped().isEmpty()) {
+            out.append("；第 2 次写起了文件块但在长度上限处被截断（")
+                    .append(String.join("、", retried.dropped())).append("）");
+        }
+        out.append("。第 1 次：").append(summary(first))
+                .append("；第 2 次（简短模式）：").append(summary(retry))
+                .append("。建议：").append(ModelDiagnostics.EFFORT_ADVICE);
+        return out.toString();
+    }
+
+    /** 一次回复的摘要，形如 {@code 输出 132 字、思考 16374 字、finish_reason=length} */
+    static String summary(ModelClient.ChatReply reply) {
+        StringBuilder out = new StringBuilder("输出 ").append(reply.content().length()).append(" 字");
+        if (reply.hadThinking()) {
+            out.append("、思考 ").append(reply.thinkingChars()).append(" 字");
+        }
+        if (reply.finishReason() != null) {
+            out.append("、finish_reason=").append(reply.finishReason());
+        }
+        return out.toString();
+    }
 
     /**
      * 单次输出上限：<b>模型自己填了就用它的</b>，否则用全局设置

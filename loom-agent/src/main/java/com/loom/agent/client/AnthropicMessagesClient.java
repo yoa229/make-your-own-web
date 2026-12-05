@@ -117,7 +117,10 @@ public class AnthropicMessagesClient extends AbstractModelClient {
                         request.modelId(), attemptNo, MAX_ATTEMPTS,
                         displayUrl(result.facts().endpoint()), inputTokens, outputTokens,
                         result.text().length(), result.thinking().length());
-                return new ChatReply(result.text(), inputTokens, outputTokens);
+                // finish_reason / 思考字数一并带出去：适配器要靠它判断"文件块一个都没有"
+                // 是不是思考把预算吃光了（两个协议给的是同一套字段）
+                return new ChatReply(result.text(), inputTokens, outputTokens,
+                        result.facts().stopReason(), result.thinking().length());
             }
 
             lastFacts = result.facts();
@@ -258,6 +261,12 @@ public class AnthropicMessagesClient extends AbstractModelClient {
         if (request.system() != null && !request.system().isBlank()) {
             body.put("system", request.system());
         }
+        // 思考强度：Anthropic 格式是顶层 output_config.effort，<b>只有调用方要求时才发</b>
+        // （不给所有请求都塞默认值；不认这个字段的兼容端点会直接 400）
+        String effort = trimToNull(request.reasoningEffort());
+        if (effort != null) {
+            body.putObject("output_config").put("effort", effort);
+        }
 
         ArrayNode messages = body.putArray("messages");
         for (Message message : request.messages()) {
@@ -323,7 +332,7 @@ public class AnthropicMessagesClient extends AbstractModelClient {
         StringBuilder out = new StringBuilder();
         if ("max_tokens".equals(facts.stopReason())) {
             out.append(thinkingBudgetExhausted(facts.maxTokens(), outputTokens, thinkingChars))
-                    .append("。建议：把需求拆小一点，或换用不产生思考内容的引擎（dsh 走 OpenAI 协议）后重试");
+                    .append("。建议：").append(ModelDiagnostics.EFFORT_ADVICE);
         } else if (facts.stopReason() != null) {
             out.append("上游这次只回了思考内容（stop_reason=").append(facts.stopReason())
                     .append("），没有输出正文")

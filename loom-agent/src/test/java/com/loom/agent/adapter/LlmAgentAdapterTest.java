@@ -3,6 +3,7 @@ package com.loom.agent.adapter;
 import com.loom.agent.AgentTestApplication;
 import com.loom.agent.client.ModelClient;
 import com.loom.agent.client.ModelClientFactory;
+import com.loom.agent.client.ModelCallException;
 import com.loom.agent.client.ModelProperties;
 import com.loom.agent.model.AgentDef;
 import com.loom.agent.model.ModelDef;
@@ -133,6 +134,55 @@ class LlmAgentAdapterTest {
                 new ModelProperties(java.util.Map.of()), settings, catalog);
     }
 
+    /**
+     * 按顺序回放多次回复的 stub：{@code requests} 里留下每一次真实请求，
+     * 第 N 次调用拿到 {@code replies} 的第 N 项（不够时重复最后一项）。
+     */
+    private LlmAgentAdapter sequenceAdapter(
+            List<ModelClient.ChatReply> replies, List<ModelClient.ChatRequest> requests
+    ) {
+        ModelClient stub = new ModelClient() {
+            @Override
+            public Protocol protocol() {
+                return Protocol.OPENAI;
+            }
+
+            @Override
+            public ChatReply chat(ChatRequest request, String apiKey, StreamListener listener) {
+                requests.add(request);
+                return replies.get(Math.min(requests.size() - 1, replies.size() - 1));
+            }
+        };
+        return new LlmAgentAdapter(new ModelClientFactory(List.of(stub)), new KeyRouter(cipher),
+                new ModelProperties(java.util.Map.of()), settings, catalog);
+    }
+
+    /** 第一次调用就抛异常的 stub（模拟 401 / 超时 / 网络错误） */
+    private LlmAgentAdapter failingAdapter(
+            RuntimeException error, List<ModelClient.ChatRequest> requests
+    ) {
+        ModelClient stub = new ModelClient() {
+            @Override
+            public Protocol protocol() {
+                return Protocol.OPENAI;
+            }
+
+            @Override
+            public ChatReply chat(ChatRequest request, String apiKey, StreamListener listener) {
+                requests.add(request);
+                throw error;
+            }
+        };
+        return new LlmAgentAdapter(new ModelClientFactory(List.of(stub)), new KeyRouter(cipher),
+                new ModelProperties(java.util.Map.of()), settings, catalog);
+    }
+
+    /** 一条"只解释、不写文件"的回复：api-direct 最典型的失败形态 */
+    private static final String CHATTY_REPLY = """
+            好的，我来帮你设计这个页面。首先我们要考虑整体氛围：夜色、月光、树林。
+            接下来我会选择一套深色配色，再安排版式层次……
+            """;
+
     private RunContext context(String userContent) {
         return new RunContext("u_1", "site_1", "我的站点", "个人作品", publicDir, agent, model, "",
                 List.of(), userContent, () -> false);
@@ -143,6 +193,7 @@ class LlmAgentAdapterTest {
         final List<ToolEvent> tools = new ArrayList<>();
         final List<String> deltas = new ArrayList<>();
         final List<String> thoughts = new ArrayList<>();
+        final List<Integer> usages = new ArrayList<>();
 
         @Override
         public void status(String message) {
@@ -162,6 +213,15 @@ class LlmAgentAdapterTest {
         @Override
         public void thinking(String text) {
             thoughts.add(text);
+        }
+
+        @Override
+        public void usage(int totalTokens) {
+            usages.add(totalTokens);
+        }
+
+        int totalUsage() {
+            return usages.stream().mapToInt(Integer::intValue).sum();
         }
     }
 
@@ -480,5 +540,133 @@ class LlmAgentAdapterTest {
                 "<<<FILE index.html>>>\n<html/>\n<<<END>>>", files);
 
         assertThat(text).contains("改好了").contains("index.html");
+    }
+
+    // ------------------------------------------------------------ 思考强度（reasoning_effort）
+
+    @Test
+    @DisplayName("★ api-direct 每次请求都带上设置项里的思考强度（默认 low）")
+    void sendsConfiguredReasoningEffort() {
+        withKey();
+        List<ModelClient.ChatRequest> requests = new ArrayList<>();
+
+        sequenceAdapter(List.of(new ModelClient.ChatReply(REPLY, 10, 20)), requests)
+                .run(context("改一下"), new Sink());
+
+        assertThat(requests).hasSize(1);
+        assertThat(requests.get(0).reasoningEffort())
+                .as("值来自 app_settings 的 model.reasoning-effort（默认 low）")
+                .isEqualTo("low");
+    }
+
+    // ------------------------------------------------------------ 零文件块 → 重试一次
+
+    @Test
+    @DisplayName("★ 零文件块：用简短模式重试一次（reasoning_effort=minimal + 【重试】强指令），第二次成功")
+    void retriesOnceWithMinimalEffortAndStrongInstruction() throws Exception {
+        withKey();
+        List<ModelClient.ChatRequest> requests = new ArrayList<>();
+        Sink sink = new Sink();
+
+        sequenceAdapter(List.of(
+                        // 第 1 次：只解释、不写文件（api-direct 最典型的失败形态）
+                        new ModelClient.ChatReply(CHATTY_REPLY, 100, 60, "stop", 0),
+                        new ModelClient.ChatReply(REPLY, 120, 900, "stop", 0)), requests)
+                .run(context("做一个夜色树林的页面"), sink);
+
+        assertThat(requests).as("只重试一次").hasSize(2);
+        assertThat(requests.get(0).reasoningEffort()).isEqualTo("low");
+        assertThat(requests.get(1).reasoningEffort())
+                .as("重试要降到词表里最低的一档")
+                .isEqualTo("minimal");
+        assertThat(requests.get(0).messages().get(0).content())
+                .as("第 1 次的提示词里不该有强指令")
+                .doesNotContain("【重试】");
+        assertThat(requests.get(1).messages().get(0).content())
+                .as("强指令只对这次重试生效")
+                .contains("【重试】")
+                .contains("请直接输出文件块")
+                .contains("<<<FILE index.html>>>");
+
+        assertThat(publicDir.resolve("index.html")).exists();
+        assertThat(Files.readString(publicDir.resolve("index.html"))).contains("花房 v1");
+        assertThat(sink.statuses)
+                .as("用户要能看出来发生了重试")
+                .contains("第 1 次没写出文件，已改用简短模式重试");
+        assertThat(sink.usages)
+                .as("两次调用的 token 都要记账")
+                .containsExactly(160, 1020);
+        assertThat(sink.totalUsage()).isEqualTo(1180);
+    }
+
+    @Test
+    @DisplayName("★ 两次都没有文件块才失败：只重试一次，错误里带两次的输出摘要")
+    void failsAfterExactlyTwoAttempts() throws Exception {
+        withKey();
+        List<ModelClient.ChatRequest> requests = new ArrayList<>();
+        LlmAgentAdapter adapter = sequenceAdapter(
+                List.of(new ModelClient.ChatReply(CHATTY_REPLY, 100, 60, "stop", 0)), requests);
+
+        assertThatThrownBy(() -> adapter.run(context("x"), new Sink()))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("两次尝试都没有产出文件块")
+                .hasMessageContaining("这次改动没有落盘")
+                .hasMessageContaining("第 1 次：输出 " + CHATTY_REPLY.length() + " 字")
+                .hasMessageContaining("第 2 次（简短模式）");
+
+        assertThat(requests).as("不是无限重试：两次就停").hasSize(2);
+        assertThat(Files.list(publicDir).toList()).isEmpty();
+    }
+
+    @Test
+    @DisplayName("★ 401 / 网络错误不触发重试（重试也没用，只会再烧一次 token）")
+    void doesNotRetryOnUpstreamError() {
+        withKey();
+        List<ModelClient.ChatRequest> requests = new ArrayList<>();
+        LlmAgentAdapter adapter = failingAdapter(
+                new ModelCallException("模型请求失败（HTTP 401）：invalid api key"), requests);
+
+        assertThatThrownBy(() -> adapter.run(context("x"), new Sink()))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("401");
+
+        assertThat(requests).hasSize(1);
+    }
+
+    @Test
+    @DisplayName("★ 预算被思考吃光（无文件块 + 有思考 + finish_reason=length）→ 明说根因并给可执行建议")
+    void diagnosesThinkingBudgetExhausted() {
+        withKey();
+        List<ModelClient.ChatRequest> requests = new ArrayList<>();
+        ModelClient.ChatReply eaten = new ModelClient.ChatReply(
+                "好的，我来设计一个夜色页面。", 700, 65536, "length", 16374);
+        LlmAgentAdapter adapter = sequenceAdapter(List.of(eaten, eaten), requests);
+
+        assertThatThrownBy(() -> adapter.run(context("黑暗的天空，皎洁的月亮照耀树林"), new Sink()))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("两次尝试都没有产出文件块")
+                .hasMessageContaining("思考把输出预算（65536 tokens）吃光了")
+                .hasMessageContaining("思考 16374 字")
+                .hasMessageContaining("model.reasoning-effort")
+                .hasMessageContaining("dsh / claude-code");
+    }
+
+    @Test
+    @DisplayName("重试的强指令只加在最后一条用户消息上，历史消息一字不改")
+    void retryMessagesOnlyTouchLastUserMessage() {
+        List<ModelClient.Message> messages = List.of(
+                ModelClient.Message.user("第一轮"),
+                ModelClient.Message.assistant("好的"),
+                ModelClient.Message.user("第二轮"));
+
+        List<ModelClient.Message> retried = LlmAgentAdapter.retryMessages(messages);
+
+        assertThat(retried).hasSize(3);
+        assertThat(retried.get(0).content()).isEqualTo("第一轮");
+        assertThat(retried.get(1).content()).isEqualTo("好的");
+        assertThat(retried.get(2).content())
+                .startsWith(LlmAgentAdapter.RETRY_INSTRUCTION)
+                .endsWith("第二轮");
+        assertThat(LlmAgentAdapter.retryEffort()).isEqualTo("minimal");
     }
 }

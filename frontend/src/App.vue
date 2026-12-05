@@ -12,6 +12,37 @@ const sidebarOpen = ref(false);
 const authPage = computed(() => ["login", "magic"].includes(String(route.name)));
 const showShell = computed(() => !!app.state.user && !authPage.value);
 
+/**
+ * 侧栏收起状态 —— 纯前端本地偏好，不进任何接口。
+ *
+ * <p>收起只是把侧栏从 248px（≤1080px 时 220px）压到 64px 的窄条、只留图标，
+ * 宽度和图标态写在 `base.css` 的 `.sidebar.is-collapsed` 里；这里是唯一的状态源，
+ * 主内容区是 `flex: 1` 的兄弟节点，会自己跟着让位，不需要额外算宽度。
+ *
+ * <p>存 `localStorage`，刷新 / 切路由都保持（`App` 不随路由重建）。
+ * 窄屏（≤860px）侧栏本来就走抽屉，收起状态在那边由 CSS 的
+ * `@media (min-width: 861px)` 挡掉，不跟抽屉打架。
+ */
+const SIDEBAR_COLLAPSE_KEY = "loom.sidebar.collapsed";
+
+function readSidebarCollapsed() {
+  try {
+    return window.localStorage.getItem(SIDEBAR_COLLAPSE_KEY) === "1";
+  } catch {
+    return false; // 存储被禁用（隐私模式）时退回展开，功能本身照常可用
+  }
+}
+
+const sidebarCollapsed = ref(readSidebarCollapsed());
+
+watch(sidebarCollapsed, (collapsed) => {
+  try {
+    window.localStorage.setItem(SIDEBAR_COLLAPSE_KEY, collapsed ? "1" : "0");
+  } catch {
+    /* 存不下就算了：本次会话内依然生效，不弹错 */
+  }
+});
+
 onMounted(() => app.init());
 
 /**
@@ -31,7 +62,12 @@ watch(
 
 <template>
   <div v-if="showShell" class="app-shell">
-    <AppSidebar :open="sidebarOpen" @close="sidebarOpen = false" />
+    <AppSidebar
+      :open="sidebarOpen"
+      :collapsed="sidebarCollapsed"
+      @close="sidebarOpen = false"
+      @toggle="sidebarCollapsed = !sidebarCollapsed"
+    />
     <div class="app-main">
       <AppTopbar @menu="sidebarOpen = true" />
       <main class="app-content" :class="{ 'studio-content': route.name === 'studio' }">

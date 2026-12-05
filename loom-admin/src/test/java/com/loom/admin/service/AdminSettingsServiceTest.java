@@ -78,7 +78,7 @@ class AdminSettingsServiceTest {
     // ------------------------------------------------------------ 种子
 
     @Test
-    @DisplayName("★ 10 项种子：键名、类型、默认值都对，模型输出上限默认 65536，自助注册默认关闭")
+    @DisplayName("★ 11 项种子：键名、类型、默认值都对，模型输出上限默认 65536，思考强度默认 low，自助注册默认关闭")
     void seedsAllSettings() {
         List<AdminDtos.SettingView> views = service.list();
 
@@ -86,6 +86,8 @@ class AdminSettingsServiceTest {
                 "model.max-output-tokens",
                 "model.timeout-seconds",
                 "model.connect-timeout-seconds",
+                // api-direct 的思考强度（默认 low：它没有工具循环，思考只会吃掉写文件的预算）
+                "model.reasoning-effort",
                 "free-token-quota",
                 "run-timeout-seconds",
                 // 外部 harness 的站外改动核查（默认开；开发时可关）
@@ -104,12 +106,19 @@ class AdminSettingsServiceTest {
         assertThat(output.updatedAt()).isNotBlank();
 
         assertThat(views).extracting(AdminDtos.SettingView::value).containsExactly(
-                "65536", "300", "15", "500000", "900", "true", "1000", "50", "2", "false");
-        assertThat(views.get(3).valueType()).isEqualTo("LONG");
+                "65536", "300", "15", "low", "500000", "900", "true", "1000", "50", "2", "false");
+        assertThat(views.get(4).valueType()).isEqualTo("LONG");
+
+        // 思考强度这一项：STRING、默认 low，说明里要写清"api-direct 没有工具循环、思考只吃预算"，
+        // 否则管理员只会看到一个叫 model.reasoning-effort 的输入框，不知道该往哪调
+        AdminDtos.SettingView effort = views.get(3);
+        assertThat(effort.valueType()).isEqualTo("STRING");
+        assertThat(effort.defaultValue()).isEqualTo("low");
+        assertThat(effort.description()).contains("api-direct").contains("工具循环");
 
         // 自助注册这一项：BOOLEAN、默认 false，而且说明里必须写清"关闭后账号由管理员创建"，
         // 否则管理员在后台只会看到一个叫 registration.enabled 的开关，不知道该不该关
-        AdminDtos.SettingView registration = views.get(9);
+        AdminDtos.SettingView registration = views.get(10);
         assertThat(registration.valueType()).isEqualTo("BOOLEAN");
         assertThat(registration.defaultValue()).isEqualTo("false");
         assertThat(registration.description()).contains("管理员");
@@ -122,7 +131,7 @@ class AdminSettingsServiceTest {
         assertThat(settings.intValue(AppSetting.MAX_SITE_FILES)).isEqualTo(7);
 
         assertThat(settings.seedMissing())
-                .as("10 项都在库里，补种不该插入任何一行")
+                .as("11 项都在库里，补种不该插入任何一行")
                 .isZero();
         assertThat(settings.intValue(AppSetting.MAX_SITE_FILES)).isEqualTo(7);
 
@@ -198,6 +207,42 @@ class AdminSettingsServiceTest {
                 .isEqualTo(ErrorCode.NOT_FOUND);
 
         assertThat(auditMapper.selectCount(null)).isZero();
+    }
+
+    @Test
+    @DisplayName("★ 思考强度只接受 minimal/low/medium/high/max：大小写不敏感、统一存小写、非法值被拒且不改库")
+    void reasoningEffortValidatesVocabulary() {
+        assertThat(service.update(admin, AppSetting.MODEL_REASONING_EFFORT.key(), " LOW ").value())
+                .as("存进库里的必须是小写归一化后的值")
+                .isEqualTo("low");
+        assertThat(settings.choiceValue(AppSetting.MODEL_REASONING_EFFORT)).isEqualTo("low");
+
+        service.update(admin, AppSetting.MODEL_REASONING_EFFORT.key(), "Minimal");
+        assertThat(settings.choiceValue(AppSetting.MODEL_REASONING_EFFORT)).isEqualTo("minimal");
+
+        assertThatThrownBy(() -> service.update(
+                admin, AppSetting.MODEL_REASONING_EFFORT.key(), "超快"))
+                .isInstanceOf(BizException.class)
+                .hasMessageContaining("只接受 minimal / low / medium / high / max")
+                .hasMessageContaining("收到「超快」")
+                .extracting(e -> ((BizException) e).errorCode())
+                .isEqualTo(ErrorCode.PARAM_INVALID);
+
+        assertThat(settings.choiceValue(AppSetting.MODEL_REASONING_EFFORT))
+                .as("校验发生在落库之前，非法值不会把已有的值改坏")
+                .isEqualTo("minimal");
+    }
+
+    @Test
+    @DisplayName("★ 读路径宽松：库里被手工写成非法值时退回默认值 low，不让每次模型调用都失败")
+    void choiceValueFallsBackToDefaultWhenStoredValueIsInvalid() {
+        settings.seedMissing();
+        Setting row = settingMapper.selectById(AppSetting.MODEL_REASONING_EFFORT.key());
+        row.setValue("超快");
+        settingMapper.updateById(row);
+        settings.invalidate();
+
+        assertThat(settings.choiceValue(AppSetting.MODEL_REASONING_EFFORT)).isEqualTo("low");
     }
 
     // ------------------------------------------------------------ 缓存 / 审计

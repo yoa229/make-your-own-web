@@ -1,15 +1,21 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from "vue";
+import { computed, reactive, ref, watch } from "vue";
+import { useRoute, useRouter } from "vue-router";
 import {
   Users, Globe2, MessageSquare, ShieldAlert, LogOut, Ban, Power, AlertTriangle, Boxes,
-  Pencil, Plus, Trash2, X, Loader2, KeyRound
+  Pencil, Plus, Trash2, X, Loader2, KeyRound, ChevronLeft
 } from "lucide-vue-next";
 import { app } from "@/stores/app";
 import { api, ApiError } from "@/lib/api";
 import { adoptPage, pageQuery, pagingState, reloadPage } from "@/lib/paging";
+import {
+  ADMIN_TAB_PLATFORM, ADMIN_TAB_USERS, adminTabQuery, parseAdminTab, type AdminTab
+} from "@/lib/adminTab";
 import PagerBar from "@/components/PagerBar.vue";
+import RunBlocks from "@/components/RunBlocks.vue";
 import type {
-  AdminAgent, AdminCatalog, AdminOverview, AdminSetting, AdminUser, AdminUserCreate, Agent, AgentInput,
+  AdminAgent, AdminCatalog, AdminOverview, AdminSessionMessage, AdminSessionSummary, AdminSetting,
+  AdminUser, AdminUserCreate, AdminUserSite, AdminUserUpdate, Agent, AgentInput,
   AuditEntry, DeploymentEntry, EngineKind, Model, ModelInput, PageResult, PendingRepublish, ProtocolDetail
 } from "@/types";
 
@@ -19,6 +25,9 @@ import type {
  * <p>刻意<b>不共用</b>同一个 `page`：翻审计日志不该把用户表也翻过去，
  * 而且它们的页大小也不一样（管理台表格行高较大，默认 10；审计一行只占一条，
  * 用 20）。分页状态、请求、翻页条都是同一套写法，见 `@/lib/paging`。
+ *
+ * <p>「用户管理」与「平台管理」两个区块各有自己的分页状态，
+ * 所以<b>切区块不会把另一块的页码弄乱</b>（回到用户管理还是刚才那一页）。
  */
 
 /** 管理台表格每页 10 行（行高较大，一屏正好） */
@@ -62,19 +71,6 @@ async function loadOverview() {
     data.value = await api<AdminOverview>("/api/admin/overview");
   } catch (e) {
     app.notify(e instanceof ApiError ? e.message : "管理数据加载失败", "error");
-  }
-}
-
-async function load() {
-  loading.value = true;
-  try {
-    await loadOverview();
-    await Promise.all([
-      loadUsers(), loadAudit(), loadDeployments(), loadCatalog(), loadPendingRepublish(),
-      loadRegistrationFlag()
-    ]);
-  } finally {
-    loading.value = false;
   }
 }
 
@@ -131,7 +127,72 @@ async function loadDeployments(page = deployPaging.page): Promise<DeploymentEntr
   }
 }
 
-onMounted(load);
+// ------------------------------------------------------------ 两个区块：用户管理 / 平台管理
+
+/**
+ * 管理后台的两个区块。
+ *
+ * <p>为什么要在页面内部再分一层：原来这六块（引擎 / 平台模型 / 待审核 / 用户 / 部署 / 审计）
+ * 平铺在一张长页面上，管理员每天要做的事（找人、看他的站点和会话）被夹在平台配置中间。
+ * 现在顶上选一次区块，下面只显示这一块的模块（各自的 `v-if="tab === ..."`）：
+ * <ul>
+ *   <li><b>用户管理</b>（默认）：用户列表 + 新建用户 + 某个用户的详情（站点 / 会话 / 对话内容）；</li>
+ *   <li><b>平台管理</b>：总览统计 / 引擎 / 平台模型 / 待审核申请 / 部署记录 / 审计日志 / 平台设置。</li>
+ * </ul>
+ *
+ * <p>状态记在 <b>URL query</b>（`?tab=users` / `?tab=platform`）而不是组件内部：
+ * 刷新、收藏、从别处直接贴一条链接进来，都要落到同一个区块。
+ * 解析规则本身在 `@/lib/adminTab`（纯函数，可以单独验证）。
+ */
+const USERS_TAB: AdminTab = ADMIN_TAB_USERS;
+const PLATFORM_TAB: AdminTab = ADMIN_TAB_PLATFORM;
+
+const route = useRoute();
+const router = useRouter();
+
+/** 当前区块。唯一事实来源是 URL query，组件自己不另存一份（否则两者会不同步） */
+const tab = computed<AdminTab>(() => parseAdminTab(route.query.tab));
+
+/** 每个区块各自是否已经拉过数据：切回来不重复请求 */
+const loadedTabs = reactive<Record<AdminTab, boolean>>({ users: false, platform: false });
+
+/**
+ * 切区块：只改 URL，数据由下面的 `watch(tab)` 负责拉。
+ *
+ * <p>用 `router.replace` 而不是 `push`：翻区块不算"进入一个新页面"，
+ * 浏览器的后退键应该回到进入管理台之前那个页面，而不是在两个区块之间来回跳。
+ */
+function switchTab(next: AdminTab) {
+  if (next === tab.value) return;
+  void router.replace({ query: { ...route.query, ...adminTabQuery(next) } });
+}
+
+/**
+ * 第一次进入某个区块时把它需要的接口拉起来。
+ *
+ * <p>两个区块的接口是分开的：进「用户管理」不该顺带去拉引擎目录与部署记录。
+ * 概览（几个数字）两块都要，所以两条路都会拉。
+ */
+async function activateTab(which: AdminTab) {
+  if (loadedTabs[which]) return;
+  loading.value = true;
+  try {
+    if (which === USERS_TAB) {
+      await Promise.all([loadUsers(), loadOverview()]);
+    } else {
+      await Promise.all([
+        loadOverview(), loadAudit(), loadDeployments(), loadCatalog(), loadPendingRepublish(),
+        loadSettings()
+      ]);
+    }
+    loadedTabs[which] = true;
+  } finally {
+    loading.value = false;
+  }
+}
+
+// 直接访问 `/admin?tab=platform` 时这里立刻就是 platform；刷新同理
+watch(tab, (next) => void activateTab(next), { immediate: true });
 
 // ------------------------------------------------------------ 目录：引擎与模型
 
@@ -208,6 +269,7 @@ async function forceLogout(id: string) {
     // 只重拉"被这次动作改到"的两块：用户表当前页 + 审计（多了一条记录）。
     // 概览数字不变，其它表更不变 —— 不整页刷新。
     await Promise.all([reloadPage(usersPaging, loadUsers), loadAudit()]);
+    syncDetailRow();
   } catch (e) {
     app.notify(e instanceof ApiError ? e.message : "操作失败", "error");
   } finally { busy.value = ""; }
@@ -224,6 +286,7 @@ async function suspend(user: { id: string; suspended: boolean }) {
     });
     app.notify(user.suspended ? "账号已恢复。" : "账号已暂停。", "success");
     await Promise.all([reloadPage(usersPaging, loadUsers), loadAudit()]);
+    syncDetailRow();
   } catch (e) {
     app.notify(e instanceof ApiError ? e.message : "操作失败", "error");
   } finally { busy.value = ""; }
@@ -287,6 +350,186 @@ async function saveResetPassword() {
   }
 }
 
+// ------------------------------------------------------------ 用户详情（站点 / 会话 / 对话内容）
+
+/**
+ * 详情面板的数据。
+ *
+ * <p>放在一个面板里而不是新页面：管理员的心智是"在列表里点一个人，看完就回去继续找人"，
+ * 跳走一个路由再返回会丢掉用户列表的页码（列表状态在组件里，不在 URL 上）。
+ * 面板复用既有的 `.modal-backdrop` / `.create-modal`（全站所有表单都是这个壳），
+ * 只把宽度放宽到 960px —— 里面要同时摆站点表和会话表。
+ *
+ * <p>四个接口各司其职：资料（`PATCH /api/admin/users/{id}`）、
+ * 站点（`GET .../sites`，含已删除）、会话（`GET .../sessions`）、
+ * 对话内容（`GET /api/admin/sessions/{id}/messages`）。
+ */
+const detail = ref<AdminUser | null>(null);
+/** 他的站点：含软删除的，`deleted=true` 的行只展示、不给动作 */
+const detailSites = ref<AdminUserSite[]>([]);
+/** 他的会话：按最近更新倒序，最多 200 条（后端上限） */
+const detailSessions = ref<AdminSessionSummary[]>([]);
+const detailLoading = ref(false);
+const detailError = ref("");
+/** 资料表单的两个可编辑字段（上限写成 `string | number`：`<input type=number>` 会把值转成 number） */
+const nicknameInput = ref("");
+const limitInput = ref<string | number>("");
+const savingDetail = ref(false);
+
+/** 正在看哪个会话的对话内容；`null` = 显示会话列表 */
+const detailSession = ref<AdminSessionSummary | null>(null);
+const messages = ref<AdminSessionMessage[]>([]);
+const messagesLoading = ref(false);
+const messagesError = ref("");
+
+function openDetail(user: AdminUser) {
+  detail.value = user;
+  detailSites.value = [];
+  detailSessions.value = [];
+  detailError.value = "";
+  nicknameInput.value = user.nickname;
+  limitInput.value = user.siteLimit;
+  closeSession();
+  void loadDetail();
+}
+
+function closeDetail() {
+  detail.value = null;
+  closeSession();
+}
+
+/**
+ * 拉这个人的站点与会话。
+ *
+ * <p>两个请求并行：两份独立数据，串行只会让面板多等一个来回。
+ * 失败只写进面板里的 `detailError`（不弹 toast）：管理员正看着这个人，
+ * 错误留在原地说清"哪一半没拉到"比一条飘过去的提示有用。
+ */
+async function loadDetail() {
+  const user = detail.value;
+  if (!user) return;
+  detailLoading.value = true;
+  detailError.value = "";
+  try {
+    const [sites, sessions] = await Promise.all([
+      api<AdminUserSite[]>(`/api/admin/users/${user.id}/sites`),
+      api<AdminSessionSummary[]>(`/api/admin/users/${user.id}/sessions`)
+    ]);
+    detailSites.value = sites;
+    detailSessions.value = sessions;
+  } catch (e) {
+    detailError.value = e instanceof ApiError ? e.message : "这个用户的站点与会话没拉到";
+  } finally {
+    detailLoading.value = false;
+  }
+}
+
+/**
+ * 保存资料（昵称 + 站点上限）。
+ *
+ * <p>后端回的是改完之后的 `AdminUserView`（带最新的已用站点数），直接换掉手里这一份，
+ * 不"本地改一改就当成功了" —— 上限是配额判据，必须以服务端为准。
+ */
+async function saveDetail() {
+  const user = detail.value;
+  if (!user || savingDetail.value) return;
+  const nickname = nicknameInput.value.trim();
+  if (!nickname) {
+    detailError.value = "昵称不能为空。";
+    return;
+  }
+  const limit = siteLimitForSave(limitInput.value);
+  if (limit == null || limit > 1000) {
+    detailError.value = "站点上限要填 0-1000 的整数。";
+    return;
+  }
+  if (limit < user.siteCount) {
+    // 前端先说清楚，省一次注定 400 的请求；后端仍会独立校验（它是权威）
+    detailError.value = `该用户已有 ${user.siteCount} 个站点，上限不能低于它。`;
+    return;
+  }
+  const body: AdminUserUpdate = { siteLimit: limit, nickname };
+  savingDetail.value = true;
+  detailError.value = "";
+  try {
+    const saved = await api<AdminUser>(`/api/admin/users/${user.id}`, {
+      method: "PATCH",
+      body: JSON.stringify(body)
+    });
+    detail.value = saved;
+    nicknameInput.value = saved.nickname;
+    limitInput.value = saved.siteLimit;
+    app.notify("已保存该用户的资料。", "success");
+    // 列表里那一行的「已用 / 上限」也跟着变了；审计多了一条 UPDATE_USER
+    await Promise.all([reloadPage(usersPaging, loadUsers), loadAudit()]);
+  } catch (e) {
+    // 后端文案（「该用户已有 N 个站点，上限不能低于它」）比任何前端措辞都准，原样显示
+    detailError.value = e instanceof ApiError ? e.message : "保存失败";
+  } finally {
+    savingDetail.value = false;
+  }
+}
+
+/**
+ * 面板里的这个人被别处改过（暂停 / 强制下线）之后，把列表里的新行同步进来。
+ *
+ * <p>为什么不重新请求：没有「单个用户」的读接口，而这些动作本来就重拉了用户表当前页。
+ * 找得到就用新数据，找不到（翻过页/不在这一页）就保持原样 ——
+ * 面板里的站点与会话内容不受这些动作影响。
+ */
+function syncDetailRow() {
+  const current = detail.value;
+  if (!current) return;
+  const fresh = users.value.find((u) => u.id === current.id);
+  if (fresh) detail.value = fresh;
+}
+
+/** 打开某个会话的对话内容（同一个面板内切换，不叠第二层弹窗） */
+async function openSession(session: AdminSessionSummary) {
+  detailSession.value = session;
+  messages.value = [];
+  messagesError.value = "";
+  messagesLoading.value = true;
+  try {
+    messages.value = await api<AdminSessionMessage[]>(
+      `/api/admin/sessions/${session.id}/messages`
+    );
+  } catch (e) {
+    messagesError.value = e instanceof ApiError ? e.message : "会话内容没拉到";
+  } finally {
+    messagesLoading.value = false;
+  }
+}
+
+/** 回到会话列表 */
+function closeSession() {
+  detailSession.value = null;
+  messages.value = [];
+  messagesError.value = "";
+}
+
+/*
+ * 四张表的列宽（只覆盖网格列数，不新增样式类 —— 与 `republishCols` / `deploymentCols`
+ * 是同一套做法）。用户表多了一列「管理」入口，默认的 6 列宽对不上了。
+ */
+const userCols = { gridTemplateColumns: "2fr .6fr .6fr .5fr .8fr 1.2fr" };
+/** 详情面板：站点 / 状态 / 访问 / 版本 / 创建 / 操作 */
+const detailSiteCols = { gridTemplateColumns: "1.7fr .7fr .5fr .5fr .9fr .9fr" };
+/** 详情面板：标题 / 引擎·模型 / 消息 / token / 最近更新 / 操作 */
+const detailSessionCols = { gridTemplateColumns: "1.8fr 1.1fr .5fr .5fr .9fr .8fr" };
+/** 平台设置：键 / 值 / 说明 / 默认 / 更新时间 */
+const settingCols = { gridTemplateColumns: "1.5fr .6fr 1.8fr .6fr .8fr" };
+
+/** 会话标题可能为空（无标题的老会话），显示占位而不是一片空白 */
+function sessionTitle(session: { title: string | null }): string {
+  return session.title?.trim() || "（未命名会话）";
+}
+
+/** 引擎 / 模型：目录没拉到时 `app.*Name` 会退回 id，不编名字 */
+function engineAndModel(agentId: string, modelId: string): string {
+  return `${app.agentName(agentId)} / ${app.modelName(modelId)}`;
+}
+
 // ------------------------------------------------------------ 自助注册开关
 
 /** 设置项的键名（后端 `AppSetting.REGISTRATION_ENABLED`，默认 false） */
@@ -301,9 +544,21 @@ const REGISTRATION_KEY = "registration.enabled";
 const registrationOpen = ref<boolean | null>(null);
 const registrationSaving = ref(false);
 
-async function loadRegistrationFlag() {
+/**
+ * 全部可调设置项（`GET /api/admin/settings`）。
+ *
+ * <p>「平台设置」那一块用：`registration.enabled` 有自己的开关行，
+ * 其余（免费额度、超时、上限…）在这里只读展示 —— 它们都有各自的业务入口与校验，
+ * 不该由这张表随手改；但管理员需要能看见"平台现在是多少"。
+ */
+const settingsRows = ref<AdminSetting[]>([]);
+/** 除「自助注册」以外的设置项（那一项在上面有开关，不重复列） */
+const otherSettings = computed(() => settingsRows.value.filter((s) => s.key !== REGISTRATION_KEY));
+
+async function loadSettings() {
   try {
     const rows = await api<AdminSetting[]>("/api/admin/settings");
+    settingsRows.value = rows;
     const row = rows.find((item) => item.key === REGISTRATION_KEY);
     registrationOpen.value = row ? row.value === "true" : null;
   } catch (e) {
@@ -314,8 +569,9 @@ async function loadRegistrationFlag() {
 /**
  * 一键开关自助注册。
  *
- * <p>为什么这个开关长在「所有人」这块：它决定"账号从哪来"。
- * 打开 = 登录页出现注册入口；关闭 = 只能由管理员在这里新建用户。
+ * <p>为什么这个开关归「平台管理」：它决定"账号从哪来"，是全平台的一个开关，
+ * 而不是某一个用户的属性。打开 = 登录页出现注册入口；关闭 = 只能由管理员在
+ * 「用户管理」里新建用户。
  */
 async function toggleRegistration() {
   const current = registrationOpen.value;
@@ -332,8 +588,8 @@ async function toggleRegistration() {
       next ? "已开放自助注册：登录页会出现注册入口。" : "已关闭自助注册：账号改为由管理员创建。",
       "success"
     );
-    // 改设置会落一条审计（UPDATE_SETTING），顺手把审计表刷新
-    await loadAudit();
+    // 改设置会落一条审计（UPDATE_SETTING）；顺手把设置清单与审计表都刷新
+    await Promise.all([loadSettings(), loadAudit()]);
   } catch (e) {
     app.notify(e instanceof ApiError ? e.message : "设置没改成", "error");
   } finally {
@@ -442,6 +698,8 @@ async function offline(siteId: string) {
     app.notify("站点已强制下线。", "success");
     // 下线改了站点状态：部署记录那一行（站点状态胶囊）变了、公开站点数变了、审计多一条
     await Promise.all([reloadPage(deployPaging, loadDeployments), loadOverview(), loadAudit()]);
+    // 用户详情面板里的那条站点也变成了 BLOCKED —— 它开着就顺手刷新
+    if (detail.value) void loadDetail();
   } catch (e) {
     app.notify(e instanceof ApiError ? e.message : "操作失败", "error");
   } finally { busy.value = ""; }
@@ -896,7 +1154,31 @@ function deploySize(d: DeploymentEntry): string {
       <span class="admin-badge"><span class="live-dot" /> 管理员模式</span>
     </header>
 
-    <div v-if="data" class="admin-stats">
+    <!--
+      区块切换：用户管理 / 平台管理。
+      状态记在 URL query（`?tab=users` / `?tab=platform`），刷新与直接访问都回到同一块；
+      默认进「用户管理」—— 管理员日常最常做的事是找人，不是改目录。
+      视觉沿用既有的 chip 药丸（`.chip` + `.active`），不新造控件。
+    -->
+    <nav class="chip-row" style="margin: 0 0 34px; gap: 8px" aria-label="管理区块">
+      <button
+        class="chip"
+        :class="{ active: tab === 'users' }"
+        :aria-current="tab === 'users' ? 'page' : undefined"
+        style="display: inline-flex; align-items: center; gap: 6px"
+        @click="switchTab('users')"
+      ><Users :size="13" /> 用户管理</button>
+      <button
+        class="chip"
+        :class="{ active: tab === 'platform' }"
+        :aria-current="tab === 'platform' ? 'page' : undefined"
+        style="display: inline-flex; align-items: center; gap: 6px"
+        @click="switchTab('platform')"
+      ><Boxes :size="13" /> 平台管理</button>
+    </nav>
+
+    <!-- ==================== 平台管理 ==================== -->
+    <div v-if="data && tab === 'platform'" class="admin-stats">
       <div><Users :size="16" /><b>{{ data.users }}</b><span>用户</span></div>
       <div><Globe2 :size="16" /><b>{{ data.sites }}</b><span>站点</span></div>
       <div><MessageSquare :size="16" /><b>{{ data.sessions }}</b><span>会话</span></div>
@@ -904,7 +1186,7 @@ function deploySize(d: DeploymentEntry): string {
       <div><Boxes :size="16" /><b>{{ data.deployments }}</b><span>部署站点</span></div>
     </div>
 
-    <section class="admin-section">
+    <section v-if="tab === 'platform'" class="admin-section">
       <div class="section-title">
         <div><span class="eyebrow">CATALOG / ENGINES · 共 {{ engines.length }} 个（含停用）</span><h2>引擎。</h2></div>
         <button class="btn ghost sm" @click="openEngine(null)"><Plus :size="13" /> 新建引擎</button>
@@ -948,7 +1230,7 @@ function deploySize(d: DeploymentEntry): string {
       </div>
     </section>
 
-    <section class="admin-section">
+    <section v-if="tab === 'platform'" class="admin-section">
       <div class="section-title">
         <div><span class="eyebrow">CATALOG / MODELS · 共 {{ catalogModels.length }} 个（含停用）</span><h2>平台模型。</h2></div>
         <button class="btn ghost sm" @click="openModel(null)"><Plus :size="13" /> 新建平台模型</button>
@@ -1013,7 +1295,7 @@ function deploySize(d: DeploymentEntry): string {
       所以恢复的路是：作者写说明申请 → 管理员在这里同意或驳回。
       同意会重新发布并清空下线字段；驳回保持 BLOCKED，理由写进审计。
     -->
-    <section class="admin-section">
+    <section v-if="tab === 'platform'" class="admin-section">
       <div class="section-title">
         <div>
           <span class="eyebrow">REPUBLISH / 待审核 {{ republishPaging.total }} 条</span>
@@ -1059,51 +1341,42 @@ function deploySize(d: DeploymentEntry): string {
       />
     </section>
 
-    <section class="admin-section">
+    <!-- ==================== 用户管理 ==================== -->
+    <section v-if="tab === 'users'" class="admin-section">
       <div class="section-title">
         <div>
           <span class="eyebrow">USERS · 共 {{ usersPaging.total }} 位</span>
           <h2>所有人</h2>
         </div>
         <div style="display: flex; align-items: center; gap: 14px; flex-wrap: wrap">
-          <span class="muted small">强制下线会吊销登录会话；暂停会阻止新的运行；重置密码同样会吊销会话。今天有 {{ data?.activeToday ?? 0 }} 位活跃用户。</span>
+          <span class="muted small">每一行都能点「管理」看他的站点与会话；暂停 / 强制下线 / 重置密码同样会吊销会话并落审计。</span>
           <!-- 自助注册默认关闭：账号由管理员在这里建 -->
           <button class="btn ghost sm" @click="openUser"><Plus :size="13" /> 新建用户</button>
         </div>
       </div>
-      <!-- 自助注册开关：决定"账号从哪来"，所以就在「所有人」这块顶上 -->
-      <div class="toggle-row">
-        <span>
-          <b>开放自助注册</b>
-          <small>
-            {{ registrationOpen === null
-              ? "正在读取设置项…"
-              : registrationOpen
-                ? "当前开放：登录页会出现注册入口，任何人都能自己注册。"
-                : "当前关闭：默认状态，登录页没有注册入口，账号只能由管理员在这里创建。" }}
-          </small>
-        </span>
-        <button
-          class="switch"
-          :class="{ on: registrationOpen === true }"
-          :disabled="registrationSaving || registrationOpen === null"
-          title="改完立刻生效：登录页的注册入口读的是同一个设置项"
-          @click.prevent="toggleRegistration"
-        ><i /></button>
-      </div>
       <p class="settings-note">
         自助注册关闭时，账号只能在这里创建（密码由管理员设定，落库即哈希，之后不再显示）。
         站点上限留空就用平台默认值；勾选「管理员」会得到一个能和这里看见同样东西的账号，请谨慎。
+        开关「自助注册」在<b>平台管理 → 平台设置</b>里。
       </p>
       <div class="admin-table">
-        <div class="admin-row admin-head-row"><span>用户</span><span>角色</span><span>站点</span><span>会话</span><span>状态</span><span>操作</span></div>
-        <div v-for="u in users" :key="u.id" class="admin-row">
+        <div class="admin-row admin-head-row" :style="userCols">
+          <span>用户</span><span>角色</span><span>站点（已用 / 上限）</span><span>会话</span><span>状态</span><span>操作</span>
+        </div>
+        <div v-for="u in users" :key="u.id" class="admin-row" :style="userCols">
           <div class="admin-user"><span class="avatar avatar-sm">{{ u.nickname.slice(0, 1) }}</span><div><b>{{ u.nickname }}</b><small>{{ u.email }}</small></div></div>
           <span class="mini-tag">{{ u.role }}</span>
-          <span class="mono">{{ u.siteCount }}</span>
+          <!-- 已用 / 上限成对显示：只给一个数字看不出还能不能再建站 -->
+          <span class="mono">{{ u.siteCount }} / {{ u.siteLimit }}</span>
           <span class="mono">{{ u.sessionCount }}</span>
           <span class="status-pill" :class="u.suspended ? 'status-failed' : 'status-running'"><i /> {{ u.suspended ? "已暂停" : "正常" }}</span>
-          <div class="admin-actions">
+          <div class="admin-actions" style="gap: 6px">
+            <!-- 详情入口：站点 / 会话 / 对话内容 / 资料编辑都在里面 -->
+            <button class="btn ghost sm" title="查看并管理这个用户" @click="openDetail(u)">管理</button>
+            <!--
+              列表上的三个快捷动作保留（详情面板里也有同样三个）：
+              「找出这个人」和「马上踢他下线」是两种节奏，后者不该逼人先开面板。
+            -->
             <button class="icon-button" title="强制下线" :disabled="busy === u.id" @click="forceLogout(u.id)"><LogOut :size="14" /></button>
             <button class="icon-button" :title="u.suspended ? '恢复账号' : '暂停账号'" :disabled="busy === u.id" @click="suspend(u)"><Ban :size="14" /></button>
             <!-- 自己那一行不给重置：会把自己也踢下线，改自己的密码走设置页 -->
@@ -1135,7 +1408,7 @@ function deploySize(d: DeploymentEntry): string {
       （以前那种行点「下线」会走到后端然后报「找不到站点」）。
       「下线」只在站点当前是 PUBLISHED 时出现，BLOCKED / READY / DRAFT 都不显示。
     -->
-    <section class="admin-section">
+    <section v-if="tab === 'platform'" class="admin-section">
       <div class="section-title">
         <div>
           <span class="eyebrow">DEPLOYMENTS · 共 {{ deployPaging.total }} 个站点</span>
@@ -1178,7 +1451,7 @@ function deploySize(d: DeploymentEntry): string {
       />
     </section>
 
-    <section class="admin-section">
+    <section v-if="tab === 'platform'" class="admin-section">
       <div class="section-title">
         <div>
           <span class="eyebrow">AUDIT LOG · 共 {{ auditPaging.total }} 条</span>
@@ -1207,7 +1480,216 @@ function deploySize(d: DeploymentEntry): string {
       />
     </section>
 
+    <!--
+      平台设置：全平台生效的开关与参数（`app_settings`）。
+      「自助注册」有自己的开关行（它决定账号从哪来，管理员最常动它）；
+      其余键只读展示 —— 它们各有各的业务入口与校验，不该由这张表随手改，
+      但"平台现在是多少"必须看得见。
+    -->
+    <section v-if="tab === 'platform'" class="admin-section">
+      <div class="section-title">
+        <div>
+          <span class="eyebrow">PLATFORM / SETTINGS · 共 {{ settingsRows.length }} 项</span>
+          <h2>平台设置。</h2>
+        </div>
+        <span class="muted small">改完立刻生效，不需要重启。</span>
+      </div>
+      <div class="toggle-row">
+        <span>
+          <b>开放自助注册</b>
+          <small>
+            {{ registrationOpen === null
+              ? "正在读取设置项…"
+              : registrationOpen
+                ? "当前开放：登录页会出现注册入口，任何人都能自己注册。"
+                : "当前关闭：默认状态，登录页没有注册入口，账号只能由管理员在「用户管理」里创建。" }}
+          </small>
+        </span>
+        <button
+          class="switch"
+          :class="{ on: registrationOpen === true }"
+          :disabled="registrationSaving || registrationOpen === null"
+          title="改完立刻生效：登录页的注册入口读的是同一个设置项"
+          @click.prevent="toggleRegistration"
+        ><i /></button>
+      </div>
+      <p class="settings-note">
+        下面这些是全平台生效的参数，由后端在每次请求时读取（改库即生效）。
+        它们各自有明确的所有者与校验，这里只做展示；要改请走对应的入口。
+      </p>
+      <div class="admin-table">
+        <div class="admin-row admin-head-row" :style="settingCols">
+          <span>键</span><span>当前值</span><span>说明</span><span>默认值</span><span>更新时间</span>
+        </div>
+        <div v-for="s in otherSettings" :key="s.key" class="admin-row" :style="settingCols">
+          <span class="mono">{{ s.key }}</span>
+          <span class="mono">{{ s.value }}</span>
+          <span class="muted" :title="s.description ?? ''">{{ s.description || "—" }}</span>
+          <span class="mono muted">{{ s.defaultValue ?? "—" }}</span>
+          <span class="mono muted">{{ stamp(s.updatedAt) }}</span>
+        </div>
+        <div v-if="!otherSettings.length" class="manage-empty">没有其它可调设置项。</div>
+      </div>
+    </section>
+
     <aside class="admin-note"><AlertTriangle :size="17" /> 所有写操作（新建用户、暂停、强制下线、站点下线、目录与开关改动）都会落审计记录，包含原因与操作人。</aside>
+
+    <!--
+      用户详情面板（「管理」入口）。
+      壳沿用既有的 `.modal-backdrop` / `.create-modal`，只把宽度放宽到 960px：
+      里面要同时摆站点表与会话表。内容分两层 ——
+        第一层：资料（昵称 / 站点上限可编辑）+ 快捷动作 + 他的站点 + 他的会话；
+        第二层：点会话进来看对话内容（工具事件折叠复用 RunBlocks），可退回列表。
+      「上限可编辑」是这次补的能力：原来只有建用户时能设，之后管理员改不了。
+    -->
+    <Teleport to="body">
+      <div v-if="detail" class="modal-backdrop" @mousedown.self="closeDetail">
+        <section
+          class="create-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-label="用户详情"
+          style="width: min(960px, 100%)"
+        >
+          <button class="modal-x icon-button" aria-label="关闭" @click="closeDetail"><X :size="18" /></button>
+          <div class="modal-head">
+            <span class="eyebrow">USER / {{ detail.role }} · {{ detail.id }}</span>
+            <h2>{{ detail.nickname }}</h2>
+            <p>{{ detail.email }} · 注册于 {{ stamp(detail.createdAt) }}</p>
+          </div>
+
+          <!-- 第二层：某个会话的对话内容 -->
+          <div v-if="detailSession" class="modal-body">
+            <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 14px">
+              <button class="btn ghost sm" @click="closeSession"><ChevronLeft :size="13" /> 返回会话列表</button>
+              <span class="muted small">
+                {{ sessionTitle(detailSession) }} · {{ engineAndModel(detailSession.agentId, detailSession.modelId) }}
+                · {{ detailSession.messageCount }} 条消息 · {{ detailSession.tokens }} tokens
+              </span>
+            </div>
+            <div v-if="messagesLoading" class="page-loading"><Loader2 :size="16" class="spin" /> 正在读取会话内容…</div>
+            <p v-else-if="messagesError" class="form-error">{{ messagesError }}</p>
+            <div v-else style="max-height: 52vh; overflow: auto; padding-right: 6px">
+              <template v-for="m in messages" :key="m.id">
+                <div v-if="m.role === 'user'" class="msg-user">
+                  <p>{{ m.content }}</p>
+                  <span>#{{ m.seq }} · {{ stamp(m.createdAt) }}</span>
+                </div>
+                <div v-else class="msg-assistant">
+                  <!-- 正文 Markdown + 工具事件折叠：与铸造台用的是同一个组件，样式与行为完全一致 -->
+                  <RunBlocks :tools="m.events" :content="m.content" />
+                  <span class="muted small" style="display: block; margin-top: 6px">{{ "#" + m.seq }} · {{ stamp(m.createdAt) }}</span>
+                </div>
+              </template>
+              <div v-if="!messages.length" class="manage-empty">这个会话还没有消息。</div>
+            </div>
+          </div>
+
+          <!-- 第一层：资料 + 站点 + 会话 -->
+          <div v-else class="modal-body">
+            <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 18px">
+              <span class="mini-tag">{{ detail.role }}</span>
+              <span class="mini-tag muted">站点 {{ detail.siteCount }} / {{ detail.siteLimit }}</span>
+              <span class="mini-tag muted">会话 {{ detail.sessionCount }}</span>
+              <span class="status-pill" :class="detail.suspended ? 'status-failed' : 'status-running'"><i /> {{ detail.suspended ? "已暂停" : "正常" }}</span>
+            </div>
+
+            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 14px">
+              <label class="field">
+                <span>昵称</span>
+                <input v-model="nicknameInput" maxlength="40" placeholder="显示名" />
+              </label>
+              <label class="field">
+                <span>站点上限（0-1000）</span>
+                <input v-model="limitInput" type="number" min="0" max="1000" step="1" :placeholder="String(detail.siteLimit)" />
+                <small class="field-hint">
+                  不能低于他现有的 {{ detail.siteCount }} 个站点（软删除的不算）。改完会落一条 UPDATE_USER 审计。
+                </small>
+              </label>
+            </div>
+            <p v-if="detailError" class="form-error">{{ detailError }}</p>
+            <div style="display: flex; gap: 8px; flex-wrap: wrap; margin: 2px 0 20px">
+              <button class="btn primary sm" :disabled="savingDetail" @click="saveDetail">
+                <Loader2 v-if="savingDetail" :size="13" class="spin" />{{ savingDetail ? "正在保存…" : "保存资料" }}
+              </button>
+              <button class="btn ghost sm" :disabled="busy === detail.id" @click="forceLogout(detail.id)">
+                <LogOut :size="13" /> 强制下线
+              </button>
+              <button class="btn ghost sm" :disabled="busy === detail.id" @click="suspend(detail)">
+                <Ban :size="13" /> {{ detail.suspended ? "恢复账号" : "暂停账号" }}
+              </button>
+              <!-- 自己不给重置：会把自己也踢下线，改自己的密码走设置页 -->
+              <button
+                class="btn ghost sm"
+                :disabled="detail.id === app.state.user?.id"
+                :title="detail.id === app.state.user?.id ? '改自己的密码请到设置页' : '重置这个用户的密码'"
+                @click="openReset(detail)"
+              ><KeyRound :size="13" /> 重置密码</button>
+            </div>
+
+            <p class="eyebrow">SITES · 共 {{ detailSites.length }} 个（含已删除）</p>
+            <div class="admin-table" style="margin-bottom: 22px">
+              <div class="admin-row admin-head-row" :style="detailSiteCols">
+                <span>站点</span><span>状态</span><span>访问</span><span>版本</span><span>创建时间</span><span>操作</span>
+              </div>
+              <div v-for="s in detailSites" :key="s.id" class="admin-row" :style="detailSiteCols">
+                <div class="admin-user">
+                  <div>
+                    <b>{{ s.name }}</b>
+                    <small>{{ s.slug }} · {{ s.category || "未分类" }}</small>
+                  </div>
+                </div>
+                <span>
+                  <span class="status-pill" :class="'status-' + app.statusTone(s.status)"><i /> {{ app.statusLabel(s.status) }}</span>
+                  <!-- 软删除的行只展示：对它下线没有任何意义 -->
+                  <span v-if="s.deleted" class="mini-tag muted">已删除</span>
+                </span>
+                <span class="mono">{{ s.visits }}</span>
+                <span class="mono">{{ s.deployVersion ? "v" + s.deployVersion : "—" }}</span>
+                <span class="mono muted">{{ stamp(s.createdAt) }}</span>
+                <div class="admin-actions">
+                  <button
+                    v-if="s.status === 'PUBLISHED' && !s.deleted"
+                    class="icon-button"
+                    title="强制下线这个站点"
+                    :disabled="busy === s.id"
+                    @click="offline(s.id)"
+                  ><Power :size="14" /></button>
+                  <span v-else class="muted small">—</span>
+                </div>
+              </div>
+              <div v-if="!detailSites.length" class="manage-empty">他还没有建过站点。</div>
+            </div>
+
+            <p class="eyebrow">SESSIONS · 共 {{ detailSessions.length }} 个（最近更新的在前，最多 200 条）</p>
+            <div class="admin-table">
+              <div class="admin-row admin-head-row" :style="detailSessionCols">
+                <span>会话</span><span>引擎 / 模型</span><span>消息</span><span>tokens</span><span>最近更新</span><span>操作</span>
+              </div>
+              <div v-for="s in detailSessions" :key="s.id" class="admin-row" :style="detailSessionCols">
+                <div class="admin-user">
+                  <div><b>{{ sessionTitle(s) }}</b><small>{{ s.id }}</small></div>
+                </div>
+                <span class="mono">{{ engineAndModel(s.agentId, s.modelId) }}</span>
+                <span class="mono">{{ s.messageCount }}</span>
+                <span class="mono">{{ s.tokens }}</span>
+                <span class="mono muted">{{ stamp(s.updatedAt) }}</span>
+                <div class="admin-actions">
+                  <button class="btn ghost sm" title="查看对话内容" @click="openSession(s)">查看</button>
+                </div>
+              </div>
+              <div v-if="!detailSessions.length" class="manage-empty">他还没有会话。</div>
+            </div>
+            <p v-if="detailLoading" class="muted small" style="margin-top: 10px">正在读取他的站点与会话…</p>
+          </div>
+
+          <div class="modal-actions" style="justify-content: flex-end; padding-top: 4px">
+            <button class="btn ghost sm" @click="closeDetail">关闭</button>
+          </div>
+        </section>
+      </div>
+    </Teleport>
+
 
     <Teleport to="body">
       <div v-if="engineOpen" class="modal-backdrop" @mousedown.self="engineOpen = false">

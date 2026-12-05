@@ -12,6 +12,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -100,6 +101,23 @@ public class SettingsService {
     }
 
     /**
+     * 词表型设置项（例如 {@code model.reasoning-effort}）：返回的<b>一定是合法取值之一</b>。
+     *
+     * <p>写入口（{@link #update}）是严格的，但读路径必须宽松：有人手工改库、或者
+     * 老版本留下的值不在词表里时，退回默认值并打 WARN ——
+     * 一个误改不该让每一次模型调用都失败，更不该让整个服务起不来。
+     */
+    public String choiceValue(AppSetting def) {
+        String raw = value(def);
+        if (def.accepts(raw)) {
+            return raw.trim().toLowerCase(Locale.ROOT);
+        }
+        log.warn("[settings] {} 的值「{}」不在可选值 {} 里，按默认值 {} 处理",
+                def.key(), raw, def.choices(), def.defaultValue());
+        return def.defaultValue();
+    }
+
+    /**
      * 全部设置项（含 {@code description / valueType / updatedAt}），按 {@link AppSetting}
      * 的声明顺序排；表里多出来的未知键排在最后（按键名）。后台列表用。
      */
@@ -147,7 +165,8 @@ public class SettingsService {
     public synchronized Setting update(String key, String rawValue) {
         AppSetting def = AppSetting.find(key).orElseThrow(() -> new BizException(
                 ErrorCode.NOT_FOUND, "未知的设置项: " + key));
-        String normalized = def.type().normalize(def.key(), rawValue);
+        // 类型校验 + 词表校验 + 归一化全在 AppSetting 里（一处定义，写入口与后台共用）
+        String normalized = def.normalize(rawValue);
 
         Setting existing = settings.selectById(def.key());
         String before = existing == null ? null : existing.getValue();

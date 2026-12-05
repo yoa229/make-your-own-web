@@ -1095,3 +1095,87 @@ h1, h2, h3, h4, p { margin: 0; }
   .studio-top-actions .btn { flex: 1; }
   .msg-user { max-width: 94%; }
 }
+
+/* ---------- sidebar collapse（收起 / 展开）----------
+   收起态 = 64px 窄条，只留图标；展开态还是老样子（248px / ≤1080px 时 220px）。
+   窄屏 ≤860px 的侧栏是老的那套抽屉，收起态整体压在 `min-width: 861px` 里，
+   跟抽屉的 transform 动画互不干扰；既有规则一条没改，这里全是新增 class。 */
+.side-collapse-row { display: flex; padding: 0 0 12px; }
+.side-collapse {
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: transparent;
+  color: rgba(242, 239, 230, .55);
+  font-size: 11.5px;
+  display: flex; align-items: center; gap: 9px;
+  transition: .18s var(--ease);
+}
+.side-collapse:hover { color: var(--paper); background: rgba(242, 239, 230, .07); border-color: var(--line-dark); }
+.side-collapse:focus-visible, .sidebar .side-link:focus-visible { outline: 2px solid var(--lime); outline-offset: 2px; }
+.side-collapse-label { white-space: nowrap; }
+
+/* 抽屉模式下没有「收起」这回事，两个键一起藏 */
+@media (max-width: 860px) {
+  .side-collapse-row { display: none; }
+}
+
+@media (min-width: 861px) {
+  /* 宽度过渡 180ms（150-200ms 区间），沿用 --ease。
+     只在这个区间挂 transition，窄屏抽屉的 transform 动画不受影响。 */
+  .sidebar { transition: width .18s var(--ease), flex-basis .18s var(--ease), padding .18s var(--ease); }
+
+  .sidebar.is-collapsed { width: 64px; flex: 0 0 64px; padding: 24px 10px 18px; }
+
+  /* 文字、配额卡、在线状态全收起，只留图标 */
+  .sidebar.is-collapsed .brand-type,
+  .sidebar.is-collapsed .side-link span,
+  .sidebar.is-collapsed .side-link em,
+  .sidebar.is-collapsed .quota-card,
+  .sidebar.is-collapsed .agent-status,
+  .sidebar.is-collapsed .side-collapse-label,
+  .sidebar.is-collapsed .side-user div { display: none; }
+
+  .sidebar.is-collapsed .sidebar-head { justify-content: center; padding: 0 0 24px; }
+  .sidebar.is-collapsed .brand { gap: 0; justify-content: center; }
+  .sidebar.is-collapsed .side-link { width: 44px; margin: 0 auto; padding: 0; gap: 0; justify-content: center; }
+  .sidebar.is-collapsed .side-collapse-row { padding: 0 0 10px; justify-content: center; }
+  .sidebar.is-collapsed .side-collapse { flex: 0 0 44px; padding: 0; gap: 0; justify-content: center; }
+  .sidebar.is-collapsed .side-user { flex-direction: column; align-items: center; gap: 7px; padding-top: 12px; }
+  .sidebar.is-collapsed .side-user .icon-button { margin-left: 0; }
+
+  /* 轻量 tooltip：收起态看不到名称，hover / 键盘聚焦时在右侧浮出来 */
+  .sidebar.is-collapsed .side-link,
+  .sidebar.is-collapsed .side-collapse { position: relative; }
+  .sidebar.is-collapsed .side-link::after,
+  .sidebar.is-collapsed .side-collapse::after {
+    content: attr(data-label);
+    position: absolute;
+    left: calc(100% + 9px);
+    top: 50%;
+    padding: 5px 9px;
+    border-radius: 7px;
+    border: 1px solid var(--line-dark);
+    background: var(--sidebar-2);
+    color: var(--paper);
+    font-size: 11px;
+    line-height: 1.2;
+    white-space: nowrap;
+    box-shadow: 0 10px 26px rgba(21, 23, 19, .28);
+    opacity: 0;
+    transform: translateY(-50%) translateX(-4px);
+    pointer-events: none;
+    transition: opacity .15s var(--ease), transform .15s var(--ease);
+    z-index: 60;
+  }
+  .sidebar.is-collapsed .side-link:hover::after,
+  .sidebar.is-collapsed .side-link:focus-visible::after,
+  .sidebar.is-collapsed .side-collapse:hover::after,
+  .sidebar.is-collapsed .side-collapse:focus-visible::after {
+    opacity: 1;
+    transform: translateY(-50%) translateX(0);
+  }
+}

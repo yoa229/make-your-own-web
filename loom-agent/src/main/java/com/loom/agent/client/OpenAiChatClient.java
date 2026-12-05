@@ -56,6 +56,13 @@ public class OpenAiChatClient extends AbstractModelClient {
         if (request.maxTokens() > 0) {
             body.put("max_tokens", request.maxTokens());
         }
+        // 思考强度：<b>只有调用方明确要求时才发</b>。
+        // 不给所有请求都塞一个默认值 —— 别的调用方（例如只关心正文的路径）不该被
+        // 我们替它做这个决定；而且有些 OpenAI 兼容上游不认这个参数，塞了会直接 400。
+        String effort = trimToNull(request.reasoningEffort());
+        if (effort != null) {
+            body.put("reasoning_effort", effort);
+        }
 
         ArrayNode messages = body.putArray("messages");
         if (request.system() != null && !request.system().isBlank()) {
@@ -132,15 +139,15 @@ public class OpenAiChatClient extends AbstractModelClient {
                     thinking.length(), request.modelId(),
                     finishReason[0] == null ? "（无）" : finishReason[0], usage[1]);
             StringBuilder message = new StringBuilder();
-            if ("length".equals(finishReason[0]) || "max_tokens".equals(finishReason[0])) {
+            if (ModelDiagnostics.stoppedByLength(finishReason[0])) {
                 message.append(thinkingBudgetExhausted(request.maxTokens(), usage[1], thinking.length()))
-                        .append("。建议：把需求拆小一点，或换用不产生思考内容的模型后重试");
+                        .append("。建议：").append(ModelDiagnostics.EFFORT_ADVICE);
             } else {
                 message.append("上游这次只回了思考内容，没有输出正文（finish_reason=")
                         .append(finishReason[0] == null ? "（无）" : finishReason[0]).append("）")
                         .append("；本次思考 ").append(thinking.length())
                         .append(" 字（已在对话里展示，没有写进站点）")
-                        .append("。建议：稍后重试，或换一个不产生思考内容的模型");
+                        .append("。建议：").append(ModelDiagnostics.EFFORT_ADVICE);
             }
             message.append("；端点=").append(displayUrl(url));
             message.append("；上游原始帧样本=").append(samples);
@@ -152,9 +159,17 @@ public class OpenAiChatClient extends AbstractModelClient {
         }
         int inputTokens = usage[0] > 0 ? usage[0] : estimate(request.system()) + estimate(String.valueOf(request.messages()));
         int outputTokens = usage[1] > 0 ? usage[1] : estimate(text);
+        if (ModelDiagnostics.stoppedByLength(finishReason[0]) && !thinking.isEmpty()) {
+            // 正文没写完 + 思考占了一大截 = 这次虽然产出了些文字，但预算几乎都花在思考上。
+            // 记一条 WARN：适配器会把"零文件块 + 这个原因"拼成可执行的错误文案
+            log.warn("[model] OpenAI 端点因输出上限停止 model={} finish_reason={} 正文={} 字 思考={} 字 out={}",
+                    request.modelId(), finishReason[0], text.length(), thinking.length(), usage[1]);
+        }
         log.info("[model] OpenAI 协议调用完成 model={} in={} out={} 正文={} 字 思考={} 字",
                 request.modelId(), inputTokens, outputTokens, text.length(), thinking.length());
-        return new ChatReply(text, inputTokens, outputTokens);
+        // finish_reason / 思考字数一并带出去：适配器要靠它判断"一个文件块都没有"
+        // 是不是思考把预算吃光了（两个协议给的是同一套字段）
+        return new ChatReply(text, inputTokens, outputTokens, finishReason[0], thinking.length());
     }
 
     /** 空串归一成 null */

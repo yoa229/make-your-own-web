@@ -1,5 +1,10 @@
 package com.loom.common.settings;
 
+import com.loom.common.api.BizException;
+import com.loom.common.api.ErrorCode;
+
+import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 
 /**
@@ -33,6 +38,27 @@ public enum AppSetting {
     /** 建连超时（秒） */
     MODEL_CONNECT_TIMEOUT_SECONDS("model.connect-timeout-seconds", SettingType.INT, "15",
             "模型建连超时（秒）"),
+
+    /**
+     * {@code api-direct} 单次调用用的思考强度（DeepSeek 的 {@code reasoning_effort}）。
+     *
+     * <p>为什么需要它：{@code api-direct} 是<b>一次性调用</b> —— 平台把提示词发给模型，
+     * 模型必须一口气把整站代码写回来，没有 tool loop 可以让它"边写边改"。
+     * 思考在这个形态下没有任何收益，只会吃掉写文件的输出预算：
+     * 实测同一个需求、同一个模型（{@code deepseek-flash}），默认强度下 74.5 秒里
+     * 65536 的 {@code max_output_tokens} 全花在思考上，正文一个字没剩、站点一个文件都没有。
+     *
+     * <p>默认 {@code low}：够用又不至于把预算烧光。{@code minimal} 只在重试时用
+     * （见 {@code LlmAgentAdapter}），{@code medium} 及以上留给管理员按需调 ——
+     * 需求很复杂、又想让它想清楚时可以把这一项调高。
+     *
+     * <p>另外两个引擎（{@code dsh} / {@code claude-code}）<b>不受这一项影响</b>：
+     * 它们自带工具循环，思考能换来更少的改动次数，是划算的。
+     */
+    MODEL_REASONING_EFFORT("model.reasoning-effort", SettingType.STRING, "low",
+            "api-direct 的单次调用用的思考强度（minimal/low/medium/high/max）；"
+                    + "api-direct 没有工具循环，思考只会吃掉写文件的预算",
+            List.of("minimal", "low", "medium", "high", "max")),
 
     /** 平台免费 token 额度：每个用户 × 每个平台模型 */
     FREE_TOKEN_QUOTA("free-token-quota", SettingType.LONG, "500000",
@@ -82,12 +108,22 @@ public enum AppSetting {
     private final SettingType type;
     private final String defaultValue;
     private final String description;
+    /** 词表型设置项的合法取值（按"从低到高"的顺序）；空表示不限制取值 */
+    private final List<String> choices;
 
     AppSetting(String key, SettingType type, String defaultValue, String description) {
+        this(key, type, defaultValue, description, List.of());
+    }
+
+    AppSetting(
+            String key, SettingType type, String defaultValue, String description,
+            List<String> choices
+    ) {
         this.key = key;
         this.type = type;
         this.defaultValue = defaultValue;
         this.description = description;
+        this.choices = List.copyOf(choices);
     }
 
     /** 库里 {@code app_settings.setting_key} 的取值 */
@@ -107,6 +143,42 @@ public enum AppSetting {
     /** 后台列表里给管理员看的说明 */
     public String description() {
         return description;
+    }
+
+    /** 词表型设置项的合法取值（有序）；空列表表示这一项不限制取值 */
+    public List<String> choices() {
+        return choices;
+    }
+
+    /** 这个值是不是本项的合法取值（大小写不敏感；不限制取值的项恒为 true） */
+    public boolean accepts(String value) {
+        if (choices.isEmpty()) {
+            return value != null && !value.isBlank();
+        }
+        return value != null && choices.contains(value.trim().toLowerCase(Locale.ROOT));
+    }
+
+    /**
+     * 校验并归一化一个<b>外部输入</b>，返回要落库的字符串。
+     *
+     * <p>先按 {@link SettingType} 校验（空值 / 超长 / 数字格式），再对词表型设置项做词表校验，
+     * 并<b>统一存小写</b>：{@code "LOW"}、{@code " Low "} 在库里都是 {@code "low"}，
+     * 否则下游要拿它去和上游参数比对时又得自己 trim + toLowerCase。
+     *
+     * @throws BizException {@link ErrorCode#PARAM_INVALID} 值不合法
+     */
+    public String normalize(String rawValue) {
+        String text = type.normalize(key, rawValue);
+        if (choices.isEmpty()) {
+            return text;
+        }
+        String lower = text.toLowerCase(Locale.ROOT);
+        if (!choices.contains(lower)) {
+            throw new BizException(ErrorCode.PARAM_INVALID,
+                    "设置项 " + key + " 只接受 " + String.join(" / ", choices)
+                            + "（大小写不敏感），收到「" + text + "」");
+        }
+        return lower;
     }
 
     /** 默认值的整数形态（只有 INT/LONG 有意义） */

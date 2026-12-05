@@ -17,8 +17,11 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
+import java.util.Collection;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 /**
@@ -85,6 +88,67 @@ public class SessionService {
         }
         return sessions.selectList(new LambdaQueryWrapper<ChatSession>()
                 .eq(ChatSession::getOwnerId, ownerId));
+    }
+
+    /**
+     * 某用户的会话，<b>最近更新的在前</b>，最多 {@code limit} 条。
+     *
+     * <p>给管理端的「这个用户的会话」用：那里不分页（一个用户通常几十个会话），
+     * 但<b>必须有上限</b> —— 否则一个刷了几千个会话的号会把整张表拉进内存再发给浏览器。
+     * 排序与截断都落在 SQL 里（{@code ORDER BY updated_at DESC} + {@code LIMIT}）。
+     *
+     * <p>{@code limit} 只接受调用方传进来的常量，不来自请求参数：
+     * 它被直接拼进 {@code LIMIT}（MyBatis-Plus 的 {@code last()} 是原样拼接），
+     * 所以这里同时挡住 {@code <= 0} 与非正数，避免把"用户输入"变成 SQL 片段。
+     */
+    public List<ChatSession> findByOwnerNewestFirst(String ownerId, int limit) {
+        if (ownerId == null || ownerId.isBlank() || limit <= 0) {
+            return List.of();
+        }
+        return sessions.selectList(new LambdaQueryWrapper<ChatSession>()
+                .eq(ChatSession::getOwnerId, ownerId)
+                .orderByDesc(ChatSession::getUpdatedAt)
+                .orderByDesc(ChatSession::getId)
+                .last("LIMIT " + limit));
+    }
+
+    /**
+     * 一批会话各自有多少条消息（管理端的会话列表用）。
+     *
+     * <p>一次 {@code GROUP BY session_id}，而不是逐会话 {@code COUNT(*)}：
+     * 管理台一屏最多 200 个会话，逐个 count 就是 200 次数据库往返。
+     *
+     * <p>返回的 Map 里<b>没有</b>的键表示该会话一条消息都没有（正常情况：
+     * 站点建好了但用户还没说过第一句话），调用方按 0 处理。
+     *
+     * <p>取列名时同时认 {@code sid} 与 {@code SID}：{@code selectMaps} 拿回来的是
+     * JDBC 的列标签，而列标签的大小写取决于驱动 —— 这跟
+     * {@code map-underscore-to-camel-case} 无关（那条规则只作用于实体映射）。
+     */
+    public Map<String, Long> countMessagesBySession(Collection<String> sessionIds) {
+        if (sessionIds == null || sessionIds.isEmpty()) {
+            return Map.of();
+        }
+        List<Map<String, Object>> rows = messages.selectMaps(
+                new com.baomidou.mybatisplus.core.conditions.query.QueryWrapper<ChatMessage>()
+                        .select("session_id AS sid", "COUNT(*) AS cnt")
+                        .in("session_id", sessionIds)
+                        .groupBy("session_id"));
+        Map<String, Long> counts = new HashMap<>();
+        for (Map<String, Object> row : rows) {
+            Object sessionId = label(row, "sid");
+            Object count = label(row, "cnt");
+            if (sessionId != null && count instanceof Number number) {
+                counts.put(sessionId.toString(), number.longValue());
+            }
+        }
+        return counts;
+    }
+
+    /** 取一行 {@code selectMaps} 结果里的列（大小写两种写法都认） */
+    private static Object label(Map<String, Object> row, String column) {
+        Object value = row.get(column);
+        return value != null ? value : row.get(column.toUpperCase(java.util.Locale.ROOT));
     }
 
     public List<ChatSession> findAll() {

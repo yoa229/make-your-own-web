@@ -3,12 +3,18 @@ import { computed } from "vue";
 import { useRoute } from "vue-router";
 import {
   LayoutDashboard, Compass, Globe2, Sparkles, Settings,
-  ShieldCheck, LogOut, X, ArrowUpRight, Plus
+  ShieldCheck, LogOut, X, ArrowUpRight, Plus,
+  PanelLeftClose, PanelLeftOpen
 } from "lucide-vue-next";
 import { app } from "@/stores/app";
 
-defineProps<{ open: boolean }>();
-const emit = defineEmits<{ close: [] }>();
+/**
+ * `open` —— 窄屏抽屉是否滑出（≤860px，老逻辑不变）。
+ * `collapsed` —— 宽屏下的收起状态：248px/220px 压到 64px 窄条，只留图标。
+ *                状态由 `App.vue` 持有并写入 localStorage，这里只负责呈现。
+ */
+defineProps<{ open: boolean; collapsed?: boolean }>();
+const emit = defineEmits<{ close: []; toggle: [] }>();
 const route = useRoute();
 
 /** 位置数字全部来自 `/api/users/me/quota`（不数 sites.length） */
@@ -43,16 +49,30 @@ function isActive(path: string) {
   if (path === "/") return route.path === "/";
   return route.path.startsWith(path);
 }
+
+/**
+ * 收起态下文字整行隐藏，名称靠 `title`（原生提示）+ `data-label`
+ * （`base.css` 里的轻量 tooltip）兜住；徽标数字也跟着进 tooltip，
+ * 不然「我的站点 2/3」在窄条里就丢了。
+ */
+function hintOf(label: string, badge?: string) {
+  return badge ? `${label} · ${badge}` : label;
+}
 </script>
 
 <template>
-  <aside class="sidebar" :class="{ 'is-open': open }">
+  <aside
+    id="app-sidebar"
+    class="sidebar"
+    :class="{ 'is-open': open, 'is-collapsed': collapsed }"
+    aria-label="站点导航"
+  >
     <div class="sidebar-head">
-      <RouterLink to="/" class="brand" @click="emit('close')">
+      <RouterLink to="/" class="brand" :title="collapsed ? '织站 · 工作台' : undefined" @click="emit('close')">
         <span class="brand-mark"><i /><i /><i /><i /></span>
         <span class="brand-type">织站<small>LOOM</small></span>
       </RouterLink>
-      <button class="icon-button sidebar-close" aria-label="关闭导航" @click="emit('close')">
+      <button class="icon-button sidebar-close" type="button" aria-label="关闭导航" @click="emit('close')">
         <X :size="18" />
       </button>
     </div>
@@ -64,6 +84,9 @@ function isActive(path: string) {
         :to="item.to"
         class="side-link"
         :class="{ active: isActive(item.to) }"
+        :title="collapsed ? hintOf(item.label, item.badge) : undefined"
+        :aria-label="collapsed ? hintOf(item.label, item.badge) : undefined"
+        :data-label="hintOf(item.label, item.badge)"
         @click="emit('close')"
       >
         <component :is="item.icon" :size="17" />
@@ -75,6 +98,9 @@ function isActive(path: string) {
         to="/admin"
         class="side-link"
         :class="{ active: isActive('/admin') }"
+        :title="collapsed ? '管理后台' : undefined"
+        :aria-label="collapsed ? '管理后台' : undefined"
+        data-label="管理后台"
         @click="emit('close')"
       >
         <ShieldCheck :size="17" />
@@ -111,13 +137,50 @@ function isActive(path: string) {
       <span v-else>{{ engineOnline }} 个引擎可用</span>
     </div>
 
+    <!--
+      收起 / 展开键：两种状态共用同一位置（用户卡片正上方，靠底），
+      收起后按钮也跟着变成 44px 居中的窄键 —— 位置对得上，不会找不到。
+      窄屏（≤860px）走抽屉，这一排由 CSS 隐藏。
+    -->
+    <div class="side-collapse-row">
+      <button
+        v-if="!collapsed"
+        class="side-collapse"
+        type="button"
+        title="收起侧栏"
+        aria-label="收起侧栏"
+        aria-controls="app-sidebar"
+        aria-expanded="true"
+        @click="emit('toggle')"
+      >
+        <PanelLeftClose :size="16" />
+        <span class="side-collapse-label">收起侧栏</span>
+      </button>
+      <button
+        v-else
+        class="side-collapse"
+        type="button"
+        title="展开侧栏"
+        aria-label="展开侧栏"
+        aria-controls="app-sidebar"
+        aria-expanded="false"
+        data-label="展开侧栏"
+        @click="emit('toggle')"
+      >
+        <PanelLeftOpen :size="16" />
+      </button>
+    </div>
+
     <div class="side-user">
-      <span class="avatar">{{ app.state.user?.initial }}</span>
+      <span
+        class="avatar"
+        :title="collapsed ? `${app.state.user?.nickname}${app.state.user?.username ? ` (@${app.state.user?.username})` : ''}` : undefined"
+      >{{ app.state.user?.initial }}</span>
       <div>
         <b>{{ app.state.user?.nickname }}</b>
         <small v-if="app.state.user?.username">@{{ app.state.user?.username }}</small>
       </div>
-      <button class="icon-button" title="退出登录" @click="app.logout()">
+      <button class="icon-button" type="button" title="退出登录" aria-label="退出登录" @click="app.logout()">
         <LogOut :size="16" />
       </button>
     </div>

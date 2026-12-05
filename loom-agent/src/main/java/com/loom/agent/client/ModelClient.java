@@ -103,6 +103,12 @@ public interface ModelClient {
      * @param maxTokens             输出上限
      * @param timeoutSeconds        单次请求超时（秒）；&lt;= 0 时客户端取内置下限
      * @param connectTimeoutSeconds 建连超时（秒）；&lt;= 0 时客户端取内置下限
+     * @param reasoningEffort       思考强度（{@code minimal/low/medium/high/max}）。
+     *                              <b>可空</b>：{@code null} 表示"不发送这个参数"，
+     *                              客户端绝不能给所有请求都塞一个默认值 ——
+     *                              这只该由调用方按自己的场景决定
+     *                              （一次性调用、没有工具循环的场景思考没有收益，
+     *                              只会吃掉写文件的输出预算）。
      */
     record ChatRequest(
             String provider,
@@ -113,20 +119,60 @@ public interface ModelClient {
             List<Message> messages,
             int maxTokens,
             int timeoutSeconds,
-            int connectTimeoutSeconds
+            int connectTimeoutSeconds,
+            String reasoningEffort
     ) {
+        /** 不带思考强度的请求（{@code reasoningEffort = null}，不会往请求体里加这个参数） */
+        public ChatRequest(
+                String provider,
+                String modelId,
+                Protocol protocol,
+                String baseUrl,
+                String system,
+                List<Message> messages,
+                int maxTokens,
+                int timeoutSeconds,
+                int connectTimeoutSeconds
+        ) {
+            this(provider, modelId, protocol, baseUrl, system, messages,
+                    maxTokens, timeoutSeconds, connectTimeoutSeconds, null);
+        }
     }
 
     /**
      * 一次回复。
      *
-     * @param content      完整文本
-     * @param inputTokens  输入 token（上游没返回时为估算值）
-     * @param outputTokens 输出 token（上游没返回时为估算值）
+     * @param content       完整文本（<b>不含</b>思考内容）
+     * @param inputTokens   输入 token（上游没返回时为估算值）
+     * @param outputTokens  输出 token（上游没返回时为估算值）
+     * @param finishReason  上游的停止原因（OpenAI 的 {@code finish_reason} /
+     *                      Anthropic 的 {@code stop_reason}）；拿不到时为 {@code null}。
+     *                      {@code length} / {@code max_tokens} 说明是撞上输出上限停的，
+     *                      "思考把预算吃光"就靠它判断
+     * @param thinkingChars 这次收到的思考内容字数（0 = 上游没给思考）。
+     *                      思考内容本身不在这里（它只用于展示，绝不当正文）
      */
-    record ChatReply(String content, int inputTokens, int outputTokens) {
+    record ChatReply(
+            String content, int inputTokens, int outputTokens,
+            String finishReason, int thinkingChars
+    ) {
+        /** 不带诊断信息的回复（没有思考内容的调用方用这个） */
+        public ChatReply(String content, int inputTokens, int outputTokens) {
+            this(content, inputTokens, outputTokens, null, 0);
+        }
+
         public int totalTokens() {
             return inputTokens + outputTokens;
+        }
+
+        /** 上游这次发过思考内容（无论有没有写完正文） */
+        public boolean hadThinking() {
+            return thinkingChars > 0;
+        }
+
+        /** 停止原因是不是"撞上输出上限"（两个协议的叫法不同） */
+        public boolean stoppedByLength() {
+            return "length".equals(finishReason) || "max_tokens".equals(finishReason);
         }
     }
 }

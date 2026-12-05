@@ -10,12 +10,15 @@ import com.loom.user.model.User;
 import com.loom.user.service.AuthService;
 import jakarta.validation.Valid;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+
+import java.util.List;
 
 /**
  * 管理后台接口。整组路径在安全装配里要求 {@code ROLE_ADMIN}。
@@ -96,6 +99,74 @@ public class AdminController {
     ) {
         return ApiResponse.ok(admin.setSuspended(
                 requireAdmin(), id, body.suspended(), body.reason()));
+    }
+
+    /**
+     * 改某个用户的账号参数：{@code {siteLimit?, nickname?}} → {@code AdminUserView}。
+     *
+     * <p>两个字段都是<b>不传就不改</b>；都传就一次改两样。规则（服务层强制）：
+     * <ul>
+     *   <li>{@code siteLimit} 必须是 <b>0-1000</b> 的整数，且
+     *       <b>不能小于该用户当前的站点数</b>（否则界面上会出现"已用 5 / 上限 2"）；
+     *   </li>
+     *   <li>{@code nickname} 不能是空白串（最长 40 字，与建用户同一套）；</li>
+     *   <li>两个都不传 → <b>400</b>：一次什么都没改的"更新"没有必要，也不该落一条空审计。</li>
+     * </ul>
+     *
+     * <p>每次成功都落一条 {@code UPDATE_USER} 审计，{@code reason} 是
+     * 「站点上限 2 → 5」这种改前改后形式。<b>可以改自己的上限</b>（不会踢自己下线），
+     * 但要留痕。
+     *
+     * @return 200 + 改完之后的 {@code AdminUserView}（含最新的已用站点数 / 会话数）
+     * @throws com.loom.common.api.BizException 用户不存在（404）/ 参数不合法（400）
+     */
+    @PatchMapping("/users/{id}")
+    public ApiResponse<AdminDtos.AdminUserView> updateUser(
+            @PathVariable String id,
+            @Valid @RequestBody AdminDtos.UpdateUserRequest body
+    ) {
+        return ApiResponse.ok(admin.updateUser(requireAdmin(), id, body));
+    }
+
+    /**
+     * 某个用户名下的<b>全部站点</b>（含软删除的），按创建时间倒序。
+     *
+     * <p>不分页：一个人能有几个站点是由他账号的上限决定的（上限最大 1000，
+     * 现实中是个位数），这里要是分页，用户详情里的"站点"一栏就得配一个翻页条。
+     * 软删除的行带 {@code deleted=true}，前端只展示不给动作。
+     */
+    @GetMapping("/users/{id}/sites")
+    public ApiResponse<List<AdminDtos.AdminUserSiteView>> userSites(@PathVariable String id) {
+        requireAdmin();
+        return ApiResponse.ok(admin.userSites(id));
+    }
+
+    /**
+     * 某个用户的会话列表，按最近更新倒序、<b>最多 200 条</b>（不分页）。
+     *
+     * <p>200 是服务层的硬上限：一个用户通常几十个会话，分页对管理员没有意义；
+     * 但没有上限的话，一个刷了几千个会话的号会把整张表拉进内存再发给浏览器。
+     */
+    @GetMapping("/users/{id}/sessions")
+    public ApiResponse<List<AdminDtos.AdminSessionView>> userSessions(@PathVariable String id) {
+        requireAdmin();
+        return ApiResponse.ok(admin.userSessions(id));
+    }
+
+    /**
+     * 一个会话的全部消息，按 {@code seq} 升序。
+     *
+     * <p><b>不检查会话属于谁</b>：这是管理员的越权读（"有权处置账号，就有权看清他在聊什么"），
+     * 而路径本身在安全装配里要求 {@code ROLE_ADMIN}（{@code /api/admin/**}）。
+     * 普通用户调它拿到的是 403，不是别人的聊天记录。
+     *
+     * <p>{@code events} 是工具事件数组，前端折叠成一行"工具调用 · N 步"；
+     * 响应里<b>没有</b>每条消息的 token —— 那个数根本没落库（累计值在会话上）。
+     */
+    @GetMapping("/sessions/{id}/messages")
+    public ApiResponse<List<AdminDtos.AdminMessageView>> sessionMessages(@PathVariable String id) {
+        requireAdmin();
+        return ApiResponse.ok(admin.sessionMessages(id));
     }
 
     @PostMapping("/users/{id}/force-logout")

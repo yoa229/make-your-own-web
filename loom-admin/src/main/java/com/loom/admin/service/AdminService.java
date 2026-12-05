@@ -5,6 +5,7 @@ import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.loom.admin.dto.AdminDtos;
 import com.loom.admin.model.AdminAuditLog;
 import com.loom.admin.repository.AuditLogMapper;
+import com.loom.agent.model.ChatSession;
 import com.loom.agent.service.SessionService;
 import com.loom.common.api.PageQuery;
 import com.loom.common.api.PageResult;
@@ -58,6 +59,18 @@ public class AdminService {
 
     /** 同意重新上线时写进审计的原因（这个动作没有管理员填写的理由） */
     private static final String SITE_APPROVED_REASON = "同意重新上线申请";
+
+    /** 站点上限的硬边界（与 {@code AdminDtos.UpdateUserRequest} 的校验同一套） */
+    private static final int MIN_SITE_LIMIT = 0;
+    private static final int MAX_SITE_LIMIT = 1000;
+
+    /**
+     * 管理端「某个用户的会话」最多给多少条。
+     *
+     * <p>那里刻意不分页（一个用户通常几十个会话），但<b>必须有上限</b>：
+     * 一个刷了几千个会话的号不应该把整张表拉进内存再发给浏览器。
+     */
+    private static final int MAX_ADMIN_SESSIONS = 200;
 
     /**
      * 重置密码时写进审计的原因 —— <b>固定文案，不是管理员填的</b>。
@@ -250,6 +263,144 @@ public class AdminService {
         return AdminDtos.AdminUserView.of(created, 0, 0);
     }
 
+    /**
+     * 改某个用户的账号参数：<b>站点数上限</b>、<b>昵称</b>（两个都是"不传就不改"）。
+     *
+     * <h3>为什么上限不能低于该用户当前的站点数</h3>
+     * 上限是"还能不能再建"的判据（{@code SiteService#create} 里
+     * {@code used >= siteLimit} 就拒绝）。允许设成比已用数还小，等于把一个
+     * 已经超额的账号留在库里：他既建不了新站，界面上又会显示"已用 5 / 上限 2"，
+     * 之后的每一次建站失败都得靠人去猜。与其造一个自相矛盾的状态，不如当场拒绝，
+     * 并把<b>真实数字</b>告诉管理员（"该用户已有 5 个站点，上限不能低于它"）。
+     *
+     * <h3>为什么连自己也能改</h3>
+     * 改上限不会踢人下线、也不改变会话，没有"改自己会把自己锁在外面"的风险
+     * （不像重置密码）。管理员也是用户，给自己加一个位置是正常需求 ——
+     * 但要落审计：{@code UPDATE_USER} + {@code 站点上限 2 → 5}。
+     *
+     * <h3>审计记什么</h3>
+     * {@code reason} 由服务端拼成「站点上限 2 → 5」「昵称 林知夏 → 林」这种
+     * <b>"改前 → 改后"</b>形式（两项都有就用「，」连接）。不写管理员自由输入：
+     * 这个动作没有"原因"可填，审计只需要回答"谁把什么从多少改成了多少"。
+     *
+     * <p>写入走 {@link UserService#setSiteLimit}（只更一列）/ {@link UserService#updateProfile}
+     * （顺手同步 {@code initial} 首字母），不整行回写，避免覆盖并发下刚变的
+     * {@code session_version}。
+     *
+     * @param request 两个字段都可空；<b>都为空是 400</b>（一次什么都没改的"更新"没有意义）
+     * @throws com.loom.common.api.BizException 目标不存在（404）/ 上限越界或低于已用（400）/
+     *                                           昵称为空（400）
+     */
+    @Transactional
+    public AdminDtos.AdminUserView updateUser(
+            User actor, String userId, AdminDtos.UpdateUserRequest request
+    ) {
+        User target = users.requireById(userId);
+        Integer nextLimit = request.siteLimit();
+        String nextNickname = trimToNull(request.nickname());
+        if (nextLimit == null && nextNickname == null) {
+            throw new com.loom.common.api.BizException(
+                    com.loom.common.api.ErrorCode.PARAM_INVALID,
+                    "请至少提供站点上限或昵称之一");
+        }
+
+        List<String> changes = new java.util.ArrayList<>();
+        if (nextLimit != null) {
+            if (nextLimit < MIN_SITE_LIMIT || nextLimit > MAX_SITE_LIMIT) {
+                throw new com.loom.common.api.BizException(
+                        com.loom.common.api.ErrorCode.PARAM_INVALID,
+                        "站点上限需在 " + MIN_SITE_LIMIT + "-" + MAX_SITE_LIMIT + " 之间");
+            }
+            long used = siteService.countByOwner(target.getId());
+            if (nextLimit < used) {
+                // 数字来自数据库，管理员据此就能判断该删哪个站点
+                throw new com.loom.common.api.BizException(
+                        com.loom.common.api.ErrorCode.PARAM_INVALID,
+                        "该用户已有 " + used + " 个站点，上限不能低于它");
+            }
+            changes.add("站点上限 " + target.getSiteLimit() + " → " + nextLimit);
+            users.setSiteLimit(target.getId(), nextLimit);
+        }
+        if (nextNickname != null) {
+            changes.add("昵称 " + target.getNickname() + " → " + nextNickname);
+            // 昵称不能为空：updateProfile 里也会再判一次（它同时更新 initial）
+            users.updateProfile(target.getId(), nextNickname);
+        }
+
+        User after = users.requireById(target.getId());
+        record(actor, AdminAuditLog.ACTION_UPDATE_USER, TARGET_USER,
+                after.getId(), after.getEmail(), String.join("，", changes));
+        log.info("[admin] {} 改了用户 {}：{}", actor.getNickname(), after.getEmail(),
+                String.join("，", changes));
+        return AdminDtos.AdminUserView.of(after,
+                siteService.countByOwner(after.getId()),
+                sessions.countByOwner(after.getId()));
+    }
+
+    // ------------------------------------------------------------ 某个用户的详情（站点 / 会话）
+
+    /**
+     * 某个用户名下的<b>全部</b>站点，按创建时间倒序 —— <b>包含软删除的</b>。
+     *
+     * <p>这里刻意<b>不</b>复用 {@link SiteService#findByOwner}：那个的口径是
+     * "这个用户现在还剩什么"（{@code deleted_at IS NULL}），是给用户自己看的。
+     * 管理员打开一个人的档案，要回答的是"他名下到底有过什么、删过什么"，
+     * 所以软删除的行照列，只是标上 {@code deleted=true} 让前端不给动作。
+     *
+     * <p>所以直接用 {@link SiteMapper}（与 {@link #aliveSites()} 同一个理由：
+     * 这是"管理端要什么"的读法，不该长进站点模块的对外接口里）。
+     *
+     * @throws com.loom.common.api.BizException 用户不存在（404）
+     */
+    public List<AdminDtos.AdminUserSiteView> userSites(String userId) {
+        User target = users.requireById(userId);
+        return siteMapper.selectList(new LambdaQueryWrapper<Site>()
+                        .eq(Site::getOwnerId, target.getId())
+                        .orderByDesc(Site::getCreatedAt)
+                        .orderByDesc(Site::getId))
+                .stream()
+                .map(AdminDtos.AdminUserSiteView::of)
+                .toList();
+    }
+
+    /**
+     * 某个用户的会话，按最近更新倒序，<b>最多 {@value #MAX_ADMIN_SESSIONS} 条</b>（不分页）。
+     *
+     * <p>每行带消息条数（{@link SessionService#countMessagesBySession} 一次 GROUP BY 算出来）
+     * 与累计 token —— 管理员据此判断"这个号是不是真的在用"，不用点进每个会话。
+     *
+     * @throws com.loom.common.api.BizException 用户不存在（404）
+     */
+    public List<AdminDtos.AdminSessionView> userSessions(String userId) {
+        User target = users.requireById(userId);
+        List<ChatSession> found =
+                sessions.findByOwnerNewestFirst(target.getId(), MAX_ADMIN_SESSIONS);
+        Map<String, Long> messageCounts = sessions.countMessagesBySession(
+                found.stream().map(ChatSession::getId).toList());
+        return found.stream()
+                .map(session -> AdminDtos.AdminSessionView.of(
+                        session, messageCounts.getOrDefault(session.getId(), 0L)))
+                .toList();
+    }
+
+    /**
+     * 一个会话的<b>全部消息</b>，按 {@code seq} 升序（会话内唯一的稳定顺序）。
+     *
+     * <p>这是管理员的<b>越权读</b>：不检查会话属于谁。路径本身在安全装配里要求
+     * {@code ROLE_ADMIN}（{@code /api/admin/**}），所以"别人的会话也能看"是<b>设计</b>，
+     * 不是漏了一道鉴权 —— 管理员有权处置账号，就有权看清他在聊什么。
+     * 但这意味着这些内容不许进日志、不许导出：{@link #sessionMessages} 只读不写、不落审计
+     * （看不是管理动作，改了才是）。
+     *
+     * @throws com.loom.common.api.BizException 会话不存在（404，{@code SESSION_NOT_FOUND}）
+     */
+    public List<AdminDtos.AdminMessageView> sessionMessages(String sessionId) {
+        sessions.requireById(sessionId);
+        return sessions.history(sessionId).stream()
+                .map(AdminDtos.AdminMessageView::of)
+                .toList();
+    }
+
     // ------------------------------------------------------------ 站点管理
 
     /**
@@ -415,6 +566,22 @@ public class AdminService {
 
     private String nicknameOf(String ownerId) {
         return users.byId(ownerId).map(User::getNickname).orElse("");
+    }
+
+    /**
+     * {@code "  "} → {@code null}。
+     *
+     * <p>PATCH 的语义是"没传 = 不改"，所以空白昵称必须被当成"没传"之前先判掉：
+     * 否则 {@code {"nickname": "   "}} 会变成一次把昵称改成空串的更新
+     * （{@code users.nickname} 在库里有 NOT NULL，但空串能存进去，界面上就成了一张空卡片）。
+     * 这里把它折成 {@code null}，再由"两个都没传 → 400"那条规则接住。
+     */
+    private static String trimToNull(String value) {
+        if (value == null) {
+            return null;
+        }
+        String trimmed = value.trim();
+        return trimmed.isEmpty() ? null : trimmed;
     }
 
     // ------------------------------------------------------------ 审计

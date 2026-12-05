@@ -1,6 +1,7 @@
 package com.loom.user.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.loom.common.api.BizException;
 import com.loom.common.api.ErrorCode;
 import com.loom.common.util.IdGen;
@@ -148,6 +149,26 @@ public class UserService {
         user.setSuspended(suspended);
         user.setSessionVersion(user.getSessionVersion() + 1);
         users.updateById(user);
+        return user;
+    }
+
+    /**
+     * 管理员：改某个用户的<b>站点数上限</b>。
+     *
+     * <p>只写 {@code users.site_limit} 这一列（{@code LambdaUpdateWrapper}），
+     * 不整行回写：整行回写会把并发下刚被 {@link #bumpSessionVersion} 改掉的
+     * {@code session_version} 覆盖回旧值 —— 那等于把一次"强制下线"撤回了。
+     *
+     * <p><b>不在这里校验配额与已用数</b>：那是管理端的业务规则（
+     * "上限不能低于该用户当前的站点数"），会读站点表；放这里会让用户模块反向依赖站点模块。
+     * 上限的取值合法性（0-1000）由请求体校验 + {@code AdminService} 保证。
+     */
+    public User setSiteLimit(String userId, int siteLimit) {
+        User user = requireById(userId);
+        users.update(null, new LambdaUpdateWrapper<User>()
+                .eq(User::getId, user.getId())
+                .set(User::getSiteLimit, siteLimit));
+        user.setSiteLimit(siteLimit);
         return user;
     }
 

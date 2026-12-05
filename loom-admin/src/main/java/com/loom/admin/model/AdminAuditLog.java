@@ -35,6 +35,17 @@ public class AdminAuditLog implements Identifiable {
      * 所以必须留痕：谁建的、建的是谁、给了什么角色与多大的站点上限。
      */
     public static final String ACTION_CREATE_USER = "CREATE_USER";
+    /**
+     * 管理员改了某个用户的账号参数（{@code PATCH /api/admin/users/{id}}）。
+     *
+     * <p>目前是两项：站点数上限、昵称。和 {@code CREATE_USER} 一样属于
+     * "管理员改了别人的账号"，必须留痕 —— 尤其是上限：它决定这个人还能不能建站，
+     * 事后被问"为什么他能建第 5 个站"时，答案只可能在这张表里。
+     *
+     * <p>{@code reason} 由服务端拼成 {@code 站点上限 2 → 5} 这种"改前 → 改后"形式，
+     * 不含管理员自由输入 —— 这个动作没有"原因"可填，也不该有。
+     */
+    public static final String ACTION_UPDATE_USER = "UPDATE_USER";
     /** 强制下线（吊销会话） */
     public static final String ACTION_FORCE_LOGOUT = "FORCE_LOGOUT";
     /**
