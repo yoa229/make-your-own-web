@@ -11,18 +11,19 @@
 | [01 需求分析](docs/01-需求分析.md) | 要做什么（57 条需求 + 业务规则） |
 | [02 可行性分析](docs/02-可行性分析.md) | 目标 / 范围 / 资源 / 成本 |
 | [03 系统设计](docs/03-系统设计.md) | 按模块展开的实现设计（含接口总览） |
-| **本 README** | 系统怎么跑起来：模块边界、三条主链路、11 张表为什么这么设计、已知缺陷 |
+| **本 README** | 系统怎么跑起来：模块边界、四条主链路、两种引擎执行方式、11 张表为什么这么设计、已知缺陷、部署容量 |
 
 **怎么读这份文档**（按目的跳读，不用从头读到尾）：
 
 | 你想知道 | 看哪一节 | 大约 |
 |---|---|---|
+| 2 核 4G 装不装得下、能跑几个并发 | [部署与容量](#部署与容量2-核-4g-够不够) | 5 分钟 |
 | 这系统是干嘛的、为什么这么设计 | [一、这个项目是什么](#一这个项目是什么) | 5 分钟 |
 | 某个模块负责什么、边界在哪、依赖谁 | [二、模块讲解](#二模块讲解) | 15 分钟 |
-| 登录怎么生效 / 发布怎么原子 / AI 是怎么跑起来的 | [三、系统运行逻辑](#三系统运行逻辑) | 25 分钟 |
+| 登录怎么生效 / 发布怎么原子 / AI 与 harness 怎么跑起来 | [三、系统运行逻辑](#三系统运行逻辑) | 25 分钟 |
 | 每张表为什么长这样、谁在读谁在写 | [四、数据库表讲解](#四数据库表讲解) | 20 分钟 |
 | 现在有哪些坑、能不能上生产 | [五、当前还能改进的地方](#五当前还能改进的地方) | 10 分钟 |
-| 配置项 / 安全约束 / 测试 / 备份 | [六、附录](#六附配置项安全约束测试与备份) | 5 分钟 |
+| 配置项 / 安全约束 / 错误码 / 测试 / 备份 | [六、附录](#六附配置项安全约束测试与备份) | 5 分钟 |
 
 ---
 
@@ -45,17 +46,19 @@ pwsh -File scripts\run.ps1
 
 演示账号：`lin@loom.local` / `loom1234`（首次启动自动创建，管理员）
 
-**首次启动按这个顺序干五件事**（都是幂等的，重启不会重复做坏事）：
+**首次启动要干的活**（都是幂等的，重启不会重复做坏事）：
 
 | 顺序 | 谁 | 干什么 |
 |---|---|---|
 | 1 | `schema.sql`（Spring `sql.init`） | 建 11 张表，全是 `CREATE TABLE IF NOT EXISTS`，可重复执行 |
 | 2 | `DataDirectoryLock` | 抢占 `<data-dir>/.lock` 文件锁；拿不到就**拒绝启动**（同一份文件不能被两个进程写） |
-| 3 | `SettingsInitializer` | 把 `app_settings` 的缺项补齐（8 项，只补缺不覆盖） |
-| 4 | `DemoDataInitializer` | 用户表为空时建演示管理员，并把无主平台模型归属到管理员 |
-| 5 | `SessionCatalogMigration` | 扫一遍会话：引用的引擎/模型已失效或不兼容时，切到第一个可用组合（一条会话都没有时直接返回，连目录都不读） |
+| 3（并列，`@Order(HIGHEST_PRECEDENCE)`） | `SettingsInitializer` | 把 `app_settings` 的缺项补齐（10 项，只补缺不覆盖） |
+| 3（并列，同上） | `EnginesKindCommandMigration` | 老库补上 `engines.kind` / `engines.command` 两列，并把 `dsh` / `claude-code` 回填成 `kind='cli'` + 各自的命令（**只在刚加列的那一次**，见 4.4） |
+| 4（三者之间**没有**先后保证） | `DemoDataInitializer` | 用户表为空时建演示管理员，并把无主平台模型归属到管理员 |
+| 4（同上） | `HarnessSandboxCommandMigration` | 把仍是**旧默认值**的 harness 命令升级成收紧后的版本（逐字相等才动，管理员改过一个字符就不碰） |
+| 4（同上） | `SessionCatalogMigration` | 扫一遍会话：引用的引擎/模型已失效或不兼容时，切到第一个可用组合（一条会话都没有时直接返回，连目录都不读） |
 
-3/4/5 都是 `ApplicationRunner`；`SettingsInitializer` 标了 `@Order(HIGHEST_PRECEDENCE)`，所以它一定先跑（演示管理员要用 `default-site-limit` 决定站点上限）。
+只有 `SettingsInitializer` 与 `EnginesKindCommandMigration` 标了 `@Order(HIGHEST_PRECEDENCE)` —— 这两件必须在任何"读目录"的动作之前就绪（演示管理员要用 `default-site-limit` 决定站点上限；`SessionCatalogMigration` 要读 `engines.kind` 两列）。其余三个是普通 `ApplicationRunner`，**彼此顺序没有保证**，所以它们之间不能互相依赖 —— 现在也确实没有。
 
 > 引擎 / 模型 / 分类的种子**不在启动钩子里**，而是在"第一次读目录"时补（`CatalogService.seedMissing`、`CategoryService.seedMissing`），语义同样是只补缺、不覆盖 —— 这样"表被清空了"能被下一次读取自愈。
 
@@ -93,6 +96,98 @@ loom-data/
 
 ---
 
+## 部署与容量：2 核 4G 够不够
+
+**本节讲什么**：一台 2 核 4G 的机器能装下多少 —— 按实测的工作集、磁盘占用和"要同时起几个 harness 进程"算清楚，给出可直接照抄的启动参数，以及三条跟内存无关、但会先咬人的限制。
+
+### 先看数字（实测 + 按厂商默认值估算）
+
+| 组件 | 实测 / 估算 | 来源 |
+|---|---|---|
+| Java 后端（空闲，虚拟线程池） | 工作集 **228–251 MB** | 实测（`java -jar loom.jar` 空闲 240 MB） |
+| Nginx（2 个 worker） | 约 **19 MB**（两个进程各 9–10 MB） | 实测 |
+| MySQL 8（`innodb_buffer_pool_size=128M` 默认） | 约 **350–450 MB** | 估算（含连接/临时表/元数据） |
+| JVM 默认最大堆 | 物理内存的 **1/4**（2G→512M，4G→1G） | JVM 默认值（`MaxHeapSize` = 1/4 物理内存，容器内按限额算） |
+| **一次 `claude` harness 子进程** | **约 400–420 MB**（峰值 417 MB） | 实测 |
+| 磁盘：`loom.jar` | **34.5 MB** | 实测 |
+| 磁盘：`frontend/dist` | **0.34 MB**（33 个文件） | 实测 |
+| 磁盘：单个站点 | 约 **10 KB**（纯文本站点；三文件的实例 5–15 KB） | 实测 |
+
+两条要先记住的事实：
+
+1. **JVM 默认堆 = 物理内存的 1/4**。4G 机器不设 `-Xmx` 就只有 1G 上限，2G 机器只有 512M。而 `scripts/run.ps1` 现在起的是**裸 `java -jar`**，一个内存参数都没带 —— 换句话说：换一台更小的机器，堆会**自动变小**，不会报错，只会在并发上来之后 OOM。所以这个值**必须显式写**，别赌默认值。
+2. **外部 harness 的内存不在 JVM 里**。`kind='cli'` 的引擎每跑一次就起一个 Node 进程，那块内存由操作系统单独计，`-Xmx` 管不着它。这正是下面三种场景差别巨大的原因。
+
+### 三种场景的结论
+
+**① 基线：只用 `api-direct`（`kind='llm'`）**
+
+2 核 4G **很宽裕**。实际占用约 **0.8–1.0 GB**（后端 250 MB + MySQL 400 MB + Nginx 20 MB + 系统与页缓存），剩下 3 GB 都是余量。这个配置下真正的瓶颈是**模型 API 的响应时间**，不是本机资源 —— 平台只发 HTTP 请求、解析文本、写文件。
+
+**② 用 `claude-code` 这类外部 harness（`kind='cli'`）**
+
+每次运行额外拉起一个 ~420 MB 的 Node 进程：
+
+| 同时运行的 harness | 总占用（估算） | 4G 上够不够 |
+|---|---|---|
+| 1 | 约 **1.3 GB** | 4G 完全够 |
+| 2 | 约 **1.8 GB** | 仍然安全 |
+| 3 个以上 | 约 **2.2 GB 起** | 内存开始吃紧，**但 2 核会先成为瓶颈** |
+
+第三行要点明：harness 是 **CPU 密集**的 —— 等模型响应时它在等网络，但读写文件、跑工具、逐行解析 `stream-json` 都在烧 CPU。2 核上第 3 个并发进来，三个进程开始抢那两个核，**单次运行的墙钟时间线性变差**。用户看到的是"越用越慢"，而内存统计看起来还有富余。
+
+**③ 放进容器之后**
+
+按"每个 harness 一个容器"隔离（这也是唯一能真正关住 `dsh` 的办法，见 §五 A9），每个容器要额外付：
+
+| 项 | 每个容器 |
+|---|---|
+| Docker daemon（宿主机常驻一次） | 约 **100–200 MB** |
+| 容器内 Node 运行时 | 约 **100 MB** |
+| claude 本身 | 约 **400 MB** |
+| **单容器合计** | **约 600–700 MB** |
+
+所以 4G 上**跑 2 个并发容器是舒服的上限**，3 个就要盯着了（OOM killer 会先杀掉最大的那个，也就是正在跑的那次运行，表现是"运行突然失败、日志里没有 Java 异常"）。**2 核 CPU 依然是最先顶不住的地方** —— 容器本身不省 CPU，它只省"内存的隔离"。
+
+### 建议配置（照抄即可）
+
+```bash
+java -Xmx768m -Xms384m -XX:MaxMetaspaceSize=192m -jar loom.jar
+```
+
+| 参数 | 为什么是这个值 |
+|---|---|
+| `-Xmx768m` | 2–4G 机器上给后端的上限。空闲只用 240 MB，768M 足够撑几十个并发请求 + SSE 长连接；剩下的留给 MySQL 与 harness |
+| `-Xms384m` | 与 `-Xmx` 差一半：启动快，又不会一上来就吃掉整块堆（小机器上"先占住"没好处） |
+| `-XX:MaxMetaspaceSize=192m` | 元空间默认**无上限**，钉一个上限防止类加载泄漏悄悄吃光内存。192m 对 Spring + MyBatis 的类元数据是宽松值（调太小会 `OutOfMemoryError: Metaspace`） |
+
+另外两处**不在 java 命令行里**的调小动作：
+
+```yaml
+# application.yml
+spring:
+  datasource:
+    hikari:
+      maximum-pool-size: 5    # 默认 10；2 核机器上第 6 条连接只是在排队，不是并发
+```
+
+```sql
+-- MySQL 配置
+innodb_buffer_pool_size = 128M   -- 默认值。库很小的时候别再调大：那是在跟 harness 抢内存
+```
+
+### 与内存无关、但会先咬人的三条
+
+| 限制 | 现状 | 意味着什么 |
+|---|---|---|
+| **`StoreLock` 文件锁 = 只能单实例** | `<data-dir>/.lock` 被第二个进程抢到就**拒绝启动** | **不能靠加机器横向扩展。** 想扩容只能垂直加内存/核数，或者按 `data-dir` 分片跑多套 —— 那已经是多个独立平台，不是集群 |
+| **站点工作区删除后不回收磁盘** | 软删除只释放配额，`workspaces/{siteId}/` 与 `.git` 历史都留着（§五 B5） | 纯文本站点一个才 10 KB，但 Git 历史会累积；长期跑要定期看 `loom-data` 的体积 |
+| **一次 harness 运行 86 秒起** | 实测 medium effort **86.6 秒**（默认 effort 302 秒，见 3.4） | 并发数上去后 2 核会**排队**。这个数字决定了"同时几个人在用"比"多少内存"更早成为体验瓶颈 |
+
+一句话总结：**不用外部 harness，2 核 4G 很舒服；用 `claude-code`，同时 2 个是安全线；放进容器，2 个容器是上限。真正先到顶的永远是 CPU，不是内存。**
+
+---
+
 ## 一、这个项目是什么
 
 **本节讲什么**：一句话定位、一张主流程图，以及三条决定了整个架构的取舍。
@@ -120,11 +215,13 @@ CreateSiteModal + StudioView   public/ 下产生文件    deploy     deploy/s/{s
 loom-boot     启动装配、安全装配、启动钩子、跨模块只读接口（meta / quota / usage）
 loom-admin    平台概览、封禁/强制下线、站点下线与重新上线审批、目录管理、可调设置、审计
 loom-site     站点 CRUD、状态机、配额、私有预览、Git 版本与回滚、网站中心、访问量
-loom-agent    Agent/模型目录、会话与消息、SSE 运行编排、适配器、协议客户端、token 额度
+loom-agent    Agent/模型目录、会话与消息、SSE 运行编排、两种适配器（llm / cli）、协议客户端、token 额度
 loom-deploy   产物校验、原子部署、部署记录（刻意不认识站点）
 loom-user     注册登录、魔法链接、会话版本（封禁/强制下线）、API Key 加密
 loom-common   统一响应/错误码、分页、可调设置项、工作区沙箱、工具类、SiteRunHook 端口
 ```
+
+> **"AI 是谁跑的"是最新的分水岭**：引擎现在分两种执行方式 —— `kind='llm'`（平台自己拼提示词、直接调模型 HTTP API，**平台写文件**）与 `kind='cli'`（起一个外部 harness 进程，**它自己读写站点目录**，平台只负责发提示词和事后**核查**写了什么）。前者不依赖本机装任何东西，后者能借用 Claude Code / DSH 这类成熟 harness 的工具能力，代价是"模型说它写了"不再等于"文件真的变了"。见 [2.3](#23-loom-agent--目录会话sse-运行) 与 [3.4](#34-一次-harness-运行kindcli)。
 
 ---
 
@@ -158,7 +255,7 @@ loom-common   统一响应/错误码、分页、可调设置项、工作区沙�
 | `PageQuery` / `PageResult` | 分页的唯一归一化入口：对外 `page` 0 基、`size` 默认 20 上限 100；`pages=ceil(total/size)` 由这里算，各业务不许自己算 |
 | `SettingsService` + `AppSetting` | 可调业务参数的**唯一**读写口：键名/类型/默认值只写在 `AppSetting` 枚举里，值落 `app_settings` 表，全表缓存在内存、改完立刻失效 |
 | `WorkspaceStore` | 数据目录的唯一入口：`publicDir(siteId)`、`deploySiteDir(slug)`、`resolve(base, relative)` 全部做归一化 + 越界检查，所有模块都不许自己拼路径 |
-| `SiteRunHook` | **反向依赖端口**：agent 跑完要通知 site，但 site 已经依赖 agent，所以抽象成接口由 site 实现（见 2.8） |
+| `SiteRunHook` | **反向依赖端口**：agent 跑完要通知 site，但 site 已经依赖 agent，所以抽象成接口由 site 实现（见 2.8）；另带一条**只读旁路** `siteBrief(siteId)` → `{name, category}`，让 harness 知道自己在给谁干活 |
 | `IdGen` / `Timestamps` / `SlugUtil` / `FileOps` / `ContentTypes` / `StoreLock` | 带前缀的 id、严格递增时钟、slug 生成、目录原子置换、后缀白名单、单实例文件锁 |
 
 **对外接口**：没有 HTTP 接口。它对外暴露的是 Java 类型（上面那张表），供其它模块编译期使用。
@@ -191,7 +288,7 @@ loom-common   统一响应/错误码、分页、可调设置项、工作区沙�
 |---|---|---|---|
 | GET | `/api/auth/csrf` | 公开 | 取 CSRF token（写进 `XSRF-TOKEN` cookie 并回显一份） |
 | GET | `/api/auth/me` | 公开（未登录 401） | 当前用户；前端据此判断要不要跳登录页 |
-| POST | `/api/auth/register` | 公开 | 注册并自动登录，站点上限取设置项 `default-site-limit` |
+| POST | `/api/auth/register` | 公开（受开关控制） | 注册并自动登录，站点上限取设置项 `default-site-limit`。设置项 `registration.enabled` 关闭时（**默认**）→ `40014` + **403**「自助注册已关闭（管理员可以在平台设置里打开）。需要账号请联系管理员创建。」；接口**不删**，打开开关即恢复 |
 | POST | `/api/auth/login` | 公开 | 邮箱密码登录 |
 | POST | `/api/auth/logout` | 公开 | 清上下文 + invalidate session |
 | POST | `/api/auth/magic-link` | 公开 | 签发一次性登录链接（15 分钟，内存态） |
@@ -209,15 +306,19 @@ loom-common   统一响应/错误码、分页、可调设置项、工作区沙�
 - 不知道站点状态怎么变（`DRAFT → READY`、自动发布都通过 `SiteRunHook` 交回 site 模块）
 - 不做 HTTP 鉴权（controller 里统一 `authService.requireCurrent()`）
 - 不负责"页面好不好看"（那是前端的事），也不做流式 UI
-- 没有"离线模拟"兜底：模型没配 Key 就 `60001`，绝不假装生成了一个站
+- 没有"离线模拟"兜底：模型没配 Key 就 `60001`，绝不假装生成了一个站；`kind='cli'` 的 harness 没装就 `40012`，**绝不回退成直接调模型** —— 那只是另一种"假装"
 
 **关键类**：
 
 | 类 | 角色 |
 |---|---|
 | `RunService` | 运行编排：同步段 `beginRun` → 虚拟线程里 `ensureQuota` → `adapter.run` → `finishRun` → `SiteRunHook` → 推 `done`；`finally` 里无条件记账 |
-| `LlmAgentAdapter` | 唯一的真实适配器：拼提示词、解析 `<<<FILE x>>>…<<<END>>>` 块、白名单校验后落盘、推工具卡与说明文字 |
-| `AgentAdapterRegistry` | 选适配器：`agentId` 有专门实现用它 → 否则模型有 Key 就用 `LlmAgentAdapter` → 否则 `60001` |
+| `LlmAgentAdapter` | `kind='llm'` 的适配器：拼提示词、解析 `<<<FILE x>>>…<<<END>>>` 块、白名单校验后**平台自己落盘**、推工具卡与说明文字 |
+| `CliAgentAdapter` | `kind='cli'` 的适配器：起外部 harness 进程（`cwd=public/`），提示词走 stdin 或 `{prompt}`，逐行读 `stream-json` 转 SSE 事件，跑完用**快照差集**确认它真的改了文件 |
+| `AgentAdapterRegistry` | 选适配器：**先按 `kind` 派发**（`cli` 但命令解析不到 → 直接 `40012`，**绝不回退到 LLM 适配器**）→ 再按 `agentId` 找专门实现 → 再 `LlmAgentAdapter`（模型有 Key）→ 否则 `60001` |
+| `HarnessCommand` / `HarnessSandbox` | 命令 → `ProcessBuilder`（三个占位符、绕过 `cmd.exe`、禁止 `{prompt}` 进解释器）；每轮生成本轮受限 settings JSON |
+| `HarnessOutputParser` / `WorkspaceDiff` / `ProcessTree` | 逐行解析 harness 输出；`git status` / 目录快照求差集；超时或取消时杀**整棵进程树** |
+| `OutsideChangeGuard` | 跑前跑后比对项目根快照，harness 改了站外文件就让本次运行失败（`40013`）—— 事后核查，不是阻止 |
 | `CatalogService` | 引擎/模型目录：**兼容性 = 两边 `protocols` 求交集**；种子只补缺；`resolveProtocol` 取"引擎声明顺序 ∩ 模型协议"的第一个 |
 | `SessionService` | 会话与消息：`status` 兼任运行互斥凭据；`(session_id, seq)` 保证消息顺序；`finishRun` 收尾落库 |
 | `ModelUsageService` | 额度：`ensureQuota`（执行前拦）+ `addTokens`（执行后原子累加）；只拦 `category='system'` 且不属于调用者的模型 |
@@ -240,6 +341,27 @@ loom-common   统一响应/错误码、分页、可调设置项、工作区沙�
 | POST | `/api/sessions/{id}/cancel` | 所有者 | 取消正在跑的任务 |
 
 **依赖谁 / 被谁依赖**：依赖 `loom-common`、`loom-user`；被 `loom-site`、`loom-admin`、`loom-boot` 依赖。
+
+#### 引擎的两种执行方式：`kind` 决定"谁来写文件"
+
+**这一小节讲什么**：`engines.kind` 这一列的取值、三个内置引擎各是什么，以及派发时为什么宁可报错也不回退。
+
+| id | `kind` | 说明 | 沙箱 |
+|---|---|---|---|
+| `claude-code` | `cli` | 真 harness：`claude -p --output-format stream-json --verbose --effort medium --tools "Read,Write,Edit,Glob,Grep" --permission-mode dontAsk --strict-mcp-config --settings {settings}` | 受限（`sandboxed=true`） |
+| `dsh` | `cli` | 真 harness：`dsh --profile headless {prompt}` | **不受限（`sandboxed=false`）** —— 它没有任何限制参数 |
+| `api-direct` | `llm` | 平台自己拼提示词、直接调上游 HTTP API，不需要本机装任何 harness | 不适用（没有外部进程） |
+
+`command` 是**管理员可改的普通列**：机器上装的是哪个版本、装在哪，只有管理员知道，代码里的种子只提供一份能跑的默认值。
+
+| 决策 | 为什么 |
+|---|---|
+| **一列 `kind` 区分，而不是拆 `llm_engines` / `cli_engines` 两张表** | 两种引擎其余字段完全同构（`name`/`protocols`/`capabilities`/`enabled`/`sort_order`），差别只有"命令怎么起"。拆表后选引擎要 `UNION` 两份一样的行，`sessions.agent_id` 也要指两处，每一处读取都得先判断从哪张表查 —— 和 `models` 用 `category` 区分平台/用户是同一个理由（见 4.5） |
+| **`{prompt}` 能不能用，由程序判定而不是由管理员自觉** | 提示词进 `cmd.exe` = 进 shell 解析（实测能注入，见 §6.3）。`HarnessCommand.supportsPromptArgument` 只允许"能被 `CreateProcess` 直接启动的程序"，`.cmd` 外壳必须先解析出真实目标（`node …\bin.js`）才算数 |
+| **`sandboxed` 是推导出来的，不落库** | 它 = `kind='cli'` **且**命令里含 `--tools` / `--permission-mode` / `--sandbox` / `{settings}` 之一（`HarnessCommand.restricted`）。存一列就得有人维护；推导出来的值永远和命令一致，也不会出现"标记是受限、命令已经放开" |
+| **`kind='cli'` 但命令解析不到 → 直接 `40012`，绝不回退 `LlmAgentAdapter`** | 回退等于"harness 没装"伪装成"跑成功了"：它真的会用一把 Key 调模型、真的会写出文件、真的会显示成功 —— 用户只会以为是 harness 干的。宁可当场失败，也要让"没装"这件事被看见 |
+
+`dsh` 为什么不受限还要留着：headless 模式的任务只收位置参数（没有 stdin 通道），平台没法给它加限制参数。它是"把整台机器交出去"的那个选项 —— 所以 `AgentsView` 与建站弹窗里都给它挂了醒目警告（"该引擎不受平台沙箱限制，运行时可访问整台机器的文件。仅建议在容器内使用。"），而不是只在文档里提一句（风险清单见 §五 A9）。
 
 ### 2.4 `loom-site` —— 站点生命周期
 
@@ -313,7 +435,7 @@ loom-common   统一响应/错误码、分页、可调设置项、工作区沙�
 
 ### 2.6 `loom-admin` —— 管理动作与审计
 
-**职责**：所有"影响他人账号/站点"的动作 —— 平台概览、封禁/解封、强制下线、站点强制下线、重新上线审批、目录（引擎/模型）管理、可调设置项、操作审计。
+**职责**：所有"影响他人账号/站点"的动作 —— 平台概览、管理员开户、封禁/解封、强制下线、站点强制下线、重新上线审批、目录（引擎/模型）管理、可调设置项、操作审计。
 
 **它不做什么**：
 
@@ -325,7 +447,7 @@ loom-common   统一响应/错误码、分页、可调设置项、工作区沙�
 
 | 类 | 角色 |
 |---|---|
-| `AdminService` | 概览数字、用户分页、封禁/强制下线、站点下线、审批通过/驳回、部署记录聚合、审计查询；每个写动作都 `record(...)` 一条审计 |
+| `AdminService` | 概览数字、用户分页、**新建用户**、封禁/强制下线、站点下线、审批通过/驳回、部署记录聚合、审计查询；每个写动作都 `record(...)` 一条审计 |
 | `AdminCatalogService` | 引擎/模型增删改查：改协议允许保存（拦下来只会让管理员没法修数据），受影响的会话交给启动时的 `SessionCatalogMigration` 自愈 |
 | `AdminSettingsService` | 可调设置项的读与改：未知键 404、类型不符 400、写入前校验、落审计 `UPDATE_SETTING`（含"从多少改到多少"） |
 | `AuditLogMapper` | 只追加：全平台没有"改审计 / 删审计"的入口 |
@@ -336,6 +458,7 @@ loom-common   统一响应/错误码、分页、可调设置项、工作区沙�
 |---|---|---|
 | GET | `/api/admin/overview` | 只有数字：用户/站点/会话/公开站点/24h 活跃用户/有部署的站点数 |
 | GET | `/api/admin/users` | 分页：用户列表 + 每人的站点数与会话数 |
+| POST | `/api/admin/users` | **新建用户**（`{email, nickname, password, siteLimit?, admin?}`）。自助注册关闭时的唯一开户入口：`siteLimit` 不传用 `default-site-limit`，`admin` 不传是普通用户，密码 **10-100 位**（与自助注册同一条规则），落库前 BCrypt，**返回体不含密码**（类型层面就没有这个字段）；邮箱重复 → 409。审计记 `CREATE_USER`，`reason` 只写"角色 + 站点上限"，不写密码 |
 | POST | `/api/admin/users/{id}/suspend` | 封禁/解封（封禁同时 `session_version+1`） |
 | POST | `/api/admin/users/{id}/force-logout` | 强制下线（只递增版本号，不动封禁状态） |
 | POST | `/api/admin/sites/{id}/offline` | 撤产物 + `BLOCKED` + 写下线原因 |
@@ -344,7 +467,7 @@ loom-common   统一响应/错误码、分页、可调设置项、工作区沙�
 | POST | `/api/admin/sites/{id}/reject-republish` | 驳回：理由必填，站点仍 `BLOCKED` |
 | GET | `/api/admin/deployments` | 分页：**一个站点一行**，排除 `REMOVED` 与已删除站点 |
 | GET | `/api/admin/audit` | 分页：审计记录，最新在前 |
-| GET | `/api/admin/settings` · PATCH `/{key}` | 8 个可调设置项 / 改一项 |
+| GET | `/api/admin/settings` · PATCH `/{key}` | 10 个可调设置项 / 改一项 |
 | GET | `/api/admin/catalog` · POST/PATCH/DELETE `engines\|models[/{id}]` | 目录管理（含平台模型的 Key，写入即加密） |
 
 **依赖谁 / 被谁依赖**：依赖 `loom-common`、`loom-user`、`loom-agent`、`loom-site`、`loom-deploy`；只被 `loom-boot` 依赖。
@@ -367,7 +490,7 @@ loom-common   统一响应/错误码、分页、可调设置项、工作区沙�
 | `DataDirectoryLock` | `@PostConstruct` 抢 `<data-dir>/.lock`，`@PreDestroy` 释放 |
 | `SettingsInitializer` / `DemoDataInitializer` | 两个启动钩子（顺序：设置项 → 演示账号 / 平台模型归属） |
 | `MybatisPlusConfig` | 分页插件（`PaginationInnerInterceptor`，方言 `MYSQL`）—— 没有它 `selectPage` 会静默忽略分页参数 |
-| `MetaController` / `PublicMetaController` / `QuotaController` / `UsageController` | 四个只读接口，全部是"两个模块的数据拼一张视图" |
+| `MetaController` / `PublicMetaController` / `PublicConfigController` / `QuotaController` / `UsageController` | 五个只读接口，全部是"把两边的数据拼成一张视图"，或者"读一个谁都能看的开关" |
 
 **对外接口**：
 
@@ -375,6 +498,7 @@ loom-common   统一响应/错误码、分页、可调设置项、工作区沙�
 |---|---|---|---|
 | GET | `/api/public/meta` | 公开 | 协议/状态/分类的取值全集（分类只含公共的） |
 | GET | `/api/public/demo` | 公开 | 演示账号；`demo-seed=false` 时返回 `null` |
+| GET | `/api/public/config` | 公开 | 平台开关的公开快照 `{"registrationEnabled": false}`。登录页据此决定"显示注册入口"还是"请联系管理员"。**不塞进 `/api/public/meta`**：那边是**静态**元数据（一个会话内不会变、可以一直缓存），这是**可变的运行时开关**（管理员一改就该变），缓存口径不同 |
 | GET | `/api/meta` | 登录 | 同上，但分类是"公共 + 我自己的" |
 | GET | `/api/users/me/quota` | 登录 | 站点位置要查 `SiteService.countByOwner`，会话数要查 `SessionService.countByOwner` |
 | GET | `/api/users/me/usage` | 登录 | 额度要同时知道"用户是谁"(user) 和"他有哪些模型、各用了多少"(agent) |
@@ -432,9 +556,13 @@ RunService
                                     sessionId,    Git 检查点
                                     tokenDelta)   按 auto_publish 自动发布
                     onRunFailed(siteId, reason)   只打日志
+                    siteBrief(siteId)             只读旁路，给 harness
+                      → SiteBrief(name, category) 拼提示词用（不写任何东西）
 ```
 
 要点：接口放在 `common`（谁都能依赖），实现放在 `site`（它本来就依赖 agent），agent 侧只用 `ObjectProvider` 拿可选实现 —— 编译期单向，运行期回环。返回类型是 `Object`（站点视图）而不是 `SiteView`，正是为了不让 `common` 认识站点类型。
+
+`siteBrief` 是这条边上唯一**只读**的方法，也是唯一有默认实现的方法（返回 `null`）：`kind='cli'` 的适配器要靠它把"站名 / 分类"写进 harness 的提示词，否则 harness 只知道一个目录路径、不知道自己在给谁做站；`LlmAgentAdapter` 用自己的文件块协议，不需要它。站点模块没装配时返回 `null`，适配器就退化成只用 `siteId` —— 不会因为少一个可选信息就跑不起来。
 
 **为什么 `loom-admin` 在最上层**
 
@@ -446,7 +574,7 @@ RunService
 
 ## 三、系统运行逻辑
 
-**本节讲什么**：三条真正会跑的链路 —— 登录鉴权、从建站到发布、一次 AI 运行。每条都给出编号步骤、写到哪张表、磁盘上发生了什么。
+**本节讲什么**：四条真正会跑的链路 —— 登录鉴权、从建站到发布、一次 AI 运行（`kind='llm'`）、一次外部 harness 运行（`kind='cli'`）。每条都给出编号步骤、写到哪张表、磁盘上发生了什么。
 
 ### 3.1 登录与鉴权：session、CSRF、`sessionVersion`
 
@@ -782,6 +910,100 @@ POST /api/sessions/{id}/messages
 | 平台模型的所有者不限额 | 平台模型的 `owner_id` 是**出这把 Key 的管理员**，他调用等于花自己的钱 |
 | 估算只用于"够不够跑一次" | `estimateTokens` 按字符数 × 0.7（最少 200）；真正记账用上游 `usage`，拿不到才退回估算 |
 
+### 3.4 一次 harness 运行（`kind='cli'`）
+
+**这一小节讲什么**：适配器换成"起一个外部进程"之后，一次运行多了哪些步骤 —— 命令怎么变成进程、提示词怎么进去、输出怎么变回 SSE，以及**跑完之后平台凭什么相信这件事真的发生了**。
+
+```
+① 准备（请求线程 + 虚拟线程）        ② 起进程                        ③ 收输出
+ensureQuota                          ProcessBuilder(cwd=public/)     逐行读 stream-json
+registry.resolve(kind=cli)             · 直接起真实目标               thinking → thinking
+   └ 命令解析不到 → 40012              · argv 里没有用户输入          text     → delta
+HarnessSandbox.writeSettings           · stderr 合并进 stdout         tool_use → tool
+快照 A：站点目录 + 项目根               stdin ← 提示词（或 {prompt}）   非 JSON 行 → 原样当正文
+      │                                     │
+      │                                看门狗 200ms 轮询
+      │                                  超时 / 取消 → 杀整棵进程树
+      │                                     ▼
+      └────────────────────────►  ④ 收尾：快照 B，B − A = 这一轮真改的文件
+                                     ├ 一个文件都没动 → 报错（附输出尾部）
+                                     ├ 站点目录之外被改 → 40013
+                                     └ 有改动 → 每个文件推一条 tool 卡 → finishRun → SiteRunHook
+```
+
+#### 编号步骤
+
+1. **`ensureQuota` 仍然在起进程之前**：额度不够就直接 `60004`，进程根本不会被启动 —— 这条与 3.3 一致，顺序刻意不变。
+2. **`AgentAdapterRegistry.resolve(agent, model, ownerId)`**：先看 `agent.kind`。`cli` 就先问 `HarnessCommand.available(agent.getCommand())`（第一个 token 能否在 PATH 上解析到真实文件）；解析不到 → `40012 HARNESS_NOT_INSTALLED`，**到此结束，不做任何降级**。
+3. **生成受限 settings**（命令里写了 `{settings}` 时）：`HarnessSandbox.writeSettings()` 在**系统临时目录**写一份 JSON（不能落 `public/`，否则会被发布出去），传的是**路径**而不是 JSON 本身 —— 实测 `claude --settings '{"…"}'` 只要经过一手 shell 就会变成 `Invalid JSON provided to --settings`。
+4. **拍快照 A**：`WorkspaceDiff.capture(siteRoot, publicDir, gitExe)` 优先走 `git status --porcelain -uall -- public`，没有 `.git` 时退回"相对路径 → 大小:mtime"。
+5. **起进程**（`HarnessCommand.processBuilder`）：按空白切 token（引号内保留空白）、**不做变量展开/通配/转义**；`cwd` = 站点 `public/`；`redirectErrorStream(true)` 把 stderr 并进 stdout（harness 的报错往往写在 stderr，而失败时用户最需要看的恰恰是它）；环境里加 `CI=1` / `NO_COLOR=1` / `TERM=dumb`，不让它等一个永远不会来的 TTY。
+6. **提示词进 stdin**（默认）**或作为单个 argv**（命令里显式写了 `{prompt}`）。stdin 写入放在一条虚拟线程里：提示词可能比管道缓冲区大，而 harness 也可能在读完 stdin 之前先往 stdout 写 —— 同一个线程先写完再读有互相等死的可能。
+7. **看门狗 200ms 轮询**：同时盯"超时"（`run-timeout-seconds`）和"用户取消"。任一命中就 `ProcessTree.kill` —— **不是 `destroy()`**：`claude.cmd` 是 `cmd.exe` 的壳，真正的 node 是它的子进程，只杀壳会让 node 变成孤儿继续改写站点文件。所以先 `descendants()` 收集整棵树（先子后父），再 `destroyForcibly`，最后等 5 秒确认真的没了。
+8. **逐行解析**（`HarnessOutputParser`）：`type=assistant` 的 `content` 数组按块分流成 `thinking` / `text` / `tool_use`；`type=result` 只取 `usage`；**认不出的 JSON 丢弃**，**压根不是 JSON 的行原样当正文推给前端**（"让它自己说话"，否则用户只看到一条沉默的进度条）。`system` / `thinking_tokens` 这类心跳一律丢：claude 一次运行能刷几千行，全推给浏览器会把 SSE 打满。
+9. **收尾四条判定**（见下表），然后 `finishRun` → `SiteRunHookImpl`（Git 检查点 → `DRAFT→READY` → 按需自动发布），与 3.3 的第 8~11 步完全一样 —— 换的只是"文件是谁写的"，后面那半条链路没有分叉。
+10. **`usage` 记账**：从 `type=result` 的 `input_tokens + output_tokens` 取真实值；harness 不吐这个字段时退回估算（和 3.3 的 `finally` 无条件记账是同一条规则）。
+
+#### 收尾的四条判定（顺序不能换）
+
+| # | 判定 | 结果 | 为什么排在这个位置 |
+|---|---|---|---|
+| 1 | 超时 | `40005 RUN_TIMEOUT` + 输出尾部 | 最先判：进程可能还在跑，必须先在步骤 7 被杀干净 |
+| 2 | 用户取消 | `40008 RUN_CANCELLED` | 同理，取消优先于"看看它改了什么" |
+| 3 | 站点目录之外被改动 | `40013 HARNESS_OUTSIDE_WRITE` | 越界是安全事故，不能混进"运行失败"里（用错码管理员就不会去查是哪个引擎） |
+| 4 | **站点目录一个文件都没动** | 报错 + 输出尾部（`40009`） | 最重要的一条：否则用户看到"成功了"却什么都没变，然后去怀疑模型 |
+
+退出码**不参与成败判定**，这一点反直觉但必要：
+
+- 退出码 0 + 零改动 → **仍然算失败**（"跑完了但什么也没做"不是成功）；
+- 退出码非 0 + 有改动 → **改动保留**，只在正文末尾补一句"退出码是 N，但确实改动了文件，输出尾部供排查"。因为非零往往是收尾步骤失败，而不是什么都没做成。
+
+#### 为什么不能只信模型的自我报告
+
+`LlmAgentAdapter` 那套里，"模型说它写了 `index.html`"和"磁盘上真的有 `index.html`"是同一件事 —— 文件是平台按解析结果写的。换成 harness 之后这件事断了：**文件是它写的，平台没看见过程**。它可能说自己改好了，实际一个字节没写；也可能写了十个文件，只提了三个；还可能写到一半被超时杀掉。
+
+| 做法 | 会发生什么 |
+|---|---|
+| 信 harness 的收尾文字（"已完成 ✅"） | 模型的一句话就能让平台报成功 —— 这是最坏的一种"看起来能用" |
+| 只看退出码 | 退出码 0 只说明进程正常退出，不说明它动了文件 |
+| 只看有没有新文件 | 覆盖已有文件（最常见的一次改版）完全看不到 |
+| **跑前跑后各拍一次快照，差集才是本轮产物** | 一个文件的改动 / 新增 / 删除都逃不掉，而且不需要读文件内容 |
+
+所以"这一轮改了什么"只有一个答案来源：**B − A**。这也是 `WorkspaceDiff` 存在的全部理由 —— 它不是为了好看，而是为了让"模型说它写了"重新变成"文件真的变了"。
+
+#### 沙箱：真正生效的三层，以及没成的那一层
+
+`claude-code` 的种子命令里四根杠杆（`CatalogService.defaultEngines` 里逐字可查）：
+
+| 杠杆 | 效果 |
+|---|---|
+| `--tools "Read,Write,Edit,Glob,Grep"` | 内置工具白名单，**没有 Bash** —— 没有 `whoami` / `rm` / `curl` |
+| `--permission-mode dontAsk` | 不弹窗，凡是需要授权的动作**直接拒绝**：工作目录之外的读写、网络、任务派发都在此列 |
+| `--strict-mcp-config`（且不给 `--mcp-config`） | 用户级 MCP 服务器一个都不加载 —— 否则一个 filesystem MCP 就绕开上面两条 |
+| `--settings {settings}` | 平台每轮生成的受限权限 JSON（`permissions.deny` = `Bash`/`BashOutput`/`KillShell`/`WebFetch`/`WebSearch`/`Task`/`NotebookEdit`），白名单之外的第二把锁 |
+
+**必须如实说清的两件事**：
+
+1. **`permissions.deny` 里的路径规则一条都没生效**。`Write(//**)`、`Write(**)`、绝对路径写法在 claude-code 2.1.201 上逐个试过：工作目录里该写的照样写成，站外该拒的照样拒 —— 那是 `dontAsk` 在工作，**不是规则在工作**。所以真正拦住站外写入的是 `dontAsk` 的"工作目录即边界"；`--settings` 里的 `deny` **只对工具名有效**。路径规则一个都没写进那份 JSON，就是为了不制造"看起来有防护、其实没有"的错觉（见 `HarnessSandbox` 注释）。
+2. **它是"harness 自己在遵守规则"，不是平台的隔离**。版本升级、配置漂移、用户级 `~/.claude/settings.json` 里的 `hooks`（那是外部命令，且和登录凭据写在同一份文件里，平台无法在不破坏登录的前提下屏蔽）、MCP 服务器，任何一种都可能把口子重新打开。而 `dsh` **没有任何限制能力**。
+
+所以才有 `OutsideChangeGuard`：跑前跑后比对项目根（有 `.git` 就 `git status --porcelain -uall`，没有就对 `loom-*/src` / `frontend/src` / `docs` / `deploy` / `scripts` 取 `大小+mtime`），不一致就让本次运行失败并记录是哪些文件。要点是：**它是事后核查，不是阻止** —— 进程已经跑完了。开关 `harness.outside-check`（默认 `true`）关掉之后它什么也不做，`snapshot()` 返回 `null`，上报路径自然也不会报错。开发时会同时改站点和后端源码，不关就会被自己绊到；生产环境没有理由关它。
+
+代价也诚实：这个核查会跑一次 `git status`（一次全树 stat），在几万文件的项目里是几百毫秒级的固定开销；扫不到 `.git` 也没有那几个源码目录时（例如服务的工作目录被改成了 `/`），它会打 WARN 明说"这一轮只有 harness 自己的权限在拦"，而不是假装防线还在。
+
+**残余风险与"不是硬隔离"这件事，见 §五 A9 与 §6.3。**
+
+#### 一个实测出来的性能差：`--effort medium`
+
+`claude-code` 的种子命令里有 `--effort medium`。这不是拍脑袋：**同一个建站需求，默认 effort 跑 302 秒（思考 23 万字），换 `medium` 只用 86.6 秒**，产物质量没有肉眼可见的下降。
+
+| 配置 | 耗时 | 思考量 | 判断 |
+|---|---|---|---|
+| 默认 effort | **302 秒** | 约 23 万字 | 一次运行 5 分钟，用户会以为卡死；`run-timeout-seconds`（900）都能被它吃掉三分之一 |
+| `--effort medium` | **86.6 秒** | 明显更少 | 默认值。3.5 倍的速度换几乎为零的质量损失 |
+
+`HarnessSandboxCommandMigration` 存在的理由就是这个：目录的种子是"只补缺、不覆盖"，已经部署过的环境不会因为改了 `defaultEngines()` 就换上新命令。所以启动时做一次**极窄**的升级 —— 只有当前命令**逐字等于当年的旧默认值**才替换，管理员动过一个字符（换了路径、加了参数）就一个字节都不碰。
+
 ---
 
 ## 四、数据库表讲解
@@ -876,17 +1098,30 @@ POST /api/sessions/{id}/messages
 
 ### 4.4 `engines` —— 引擎目录
 
-**一句话**：能驱动模型的"Agent"，只声明**协议**，不维护模型白名单。
+**一句话**：能驱动模型的"Agent"，只声明**协议**，外加一列**怎么执行**（`kind`）；不维护模型白名单。
 
-**关键列**：`id`（`dsh` / `claude-code`）、`name`/`vendor`/`version`/`description`/`accent`（展示）、`protocols`（逗号分隔，如 `OPENAI`）、`capabilities`（逗号分隔，如 `long_task,tools,vision`）、`enabled`、`sort_order`。
+**关键列**：
+
+| 列 | 设计含义 |
+|---|---|
+| `id` | `dsh` / `claude-code` / `api-direct`（也是 `sessions.agent_id` 的指向） |
+| `kind` | ★ `llm` = 平台自己拼提示词、直接调模型 HTTP API（`LlmAgentAdapter`）；`cli` = 起一个外部 harness 进程，让它自己读写站点目录（`CliAgentAdapter`）。`DEFAULT 'llm'` |
+| `command` | ★ harness 启动命令，**仅 `kind=cli`** 有意义。含 `{prompt}` 时提示词作为**单个参数**传入，否则走 **stdin**；含 `{settings}` 时平台每轮生成受限配置文件并把路径传进去 |
+| `protocols` | 逗号分隔，如 `OPENAI` 或 `OPENAI,ANTHROPIC` |
+| `capabilities` | 逗号分隔，如 `long_task,tools,vision`（纯展示） |
+| `name` / `vendor` / `version` / `description` / `accent` / `enabled` / `sort_order` | 展示与开关 |
 
 **为什么这么设计**：
 
 - **只声明协议**：引擎说"我懂 OPENAI"，模型说"我支持 OPENAI"，交集非空就能搭配。新增一个 OpenAI 兼容模型，所有 OpenAI 引擎自动可用，**零配置**。
+- **用一列 `kind` 区分两种执行方式，而不是拆 `llm_engines` / `cli_engines` 两张表**：两种引擎其余字段完全同构（名字、协议、能力、启用、排序），差别只有"命令怎么起"这一个字段。拆表后选引擎要 `UNION` 两份一样的行，`sessions.agent_id` 要指两处，每一处读取都得先判断从哪张表查。这和 `models` 用 `category` 区分平台/用户是同一个取舍（见 4.5）。
+- **`command` 是数据而不是代码**：机器上装的是哪个版本、装在哪，只有管理员知道；种子只给一份能跑的默认值。改小它（把 `--tools` 换成 `default`、把 `dontAsk` 换成 `acceptEdits`）很容易，改大它要想清楚。
 - `protocols` 用逗号列表而不是关联表：取值集合只有两个（`OPENAI` / `ANTHROPIC`），建 `engine_protocols` 关联表是为将来可能出现的第 20 个协议付出的复杂度，现在用不上。
 - `capabilities` 是纯展示标签（前端画小徽章），不参与任何判断 —— 所以也塞进逗号列，不做结构化。
 
-**谁读谁写**：`loom-agent` 的 `CatalogService` 读写（种子只补缺）；`loom-admin` 可增删改。
+**老库怎么升上来**：`schema.sql` 全是 `CREATE TABLE IF NOT EXISTS`，**新库带上新列、旧库一个字节都不改**，而 MyBatis-Plus 会把两列写进每条 `SELECT` —— 于是升级后第一次查询就是 `Unknown column 'kind'`。MySQL 8 又没有 `ADD COLUMN IF NOT EXISTS`（那是 MariaDB 语法），而 `spring.sql.init` 是 `continue-on-error: false`（脚本重复执行直接启动失败）。所以这一处升级写在代码里：`EnginesKindCommandMigration`（`@Order(HIGHEST_PRECEDENCE)`，保证早于读目录的 `SessionCatalogMigration`）先查 `information_schema.COLUMNS`、缺哪列补哪列，**只在刚加列的那一次**把 `dsh` / `claude-code` 回填成 `kind='cli'` + 各自的命令；之后谁把某个引擎改回 `llm`，重启都不会被改回来。
+
+**谁读谁写**：`loom-agent` 的 `CatalogService` 读写（种子只补缺、**不覆盖已有的 `command`**；历史默认值由 `HarnessSandboxCommandMigration` 极窄地升级，见 3.4）；`loom-admin` 可增删改（`kind=cli` 必填 `command`，且不能带 shell 元字符）。
 
 ### 4.5 `models` —— 模型（平台 + 用户自建）
 
@@ -992,7 +1227,7 @@ POST /api/sessions/{id}/messages
 
 **一句话**：每一个影响他人的管理动作一行，只追加。
 
-**关键列**：`actor_id` / `actor_name`、`action`（`SUSPEND_USER` / `FORCE_LOGOUT` / `OFFLINE_SITE` / `APPROVE_REPUBLISH` / `REJECT_REPUBLISH` / `CREATE_ENGINE` / `UPDATE_MODEL` / `UPDATE_SETTING` …）、`target_type`（`USER`/`SITE`/`ENGINE`/`MODEL`/`SETTING`）、`target_id`、`target_label`、`reason`、`created_at`。
+**关键列**：`actor_id` / `actor_name`、`action`（`SUSPEND_USER` / `UNSUSPEND_USER` / `FORCE_LOGOUT` / **`CREATE_USER`** / `OFFLINE_SITE` / `APPROVE_REPUBLISH` / `REJECT_REPUBLISH` / `CREATE_ENGINE` / `UPDATE_ENGINE` / `DELETE_ENGINE` / `CREATE_MODEL` / `UPDATE_MODEL` / `DELETE_MODEL` / `UPDATE_SETTING` …）、`target_type`（`USER`/`SITE`/`ENGINE`/`MODEL`/`SETTING`）、`target_id`、`target_label`、`reason`、`created_at`。
 
 **为什么这么设计**：
 
@@ -1013,14 +1248,14 @@ POST /api/sessions/{id}/messages
 
 | 决策 | 为什么 |
 |---|---|
-| **键值表** | 可调参数会持续增加（现在 8 项）。加列意味着每次加参数都要 `ALTER TABLE` + 发版；键值表加一行就行 |
+| **键值表** | 可调参数会持续增加（现在 10 项）。加列意味着每次加参数都要 `ALTER TABLE` + 发版；键值表加一行就行 |
 | **键名与默认值的唯一来源是 `AppSetting` 枚举** | 否则"代码里读的键名"和"库里存的键名"会悄悄分叉 |
 | **启动只补缺、不覆盖** | 管理员改过的值不能在下次重启被冲回默认值（与引擎/模型/分类种子同一套语义） |
 | **未知键拒绝写入** | 键必须已登记在 `AppSetting` 里，否则这张表会退化成通用键值存储，谁都能往里塞东西 |
 | **读宽容、写严格** | 库里被手工写坏（`max-site-files="五十"`）时读路径回落默认值 + WARN（一次误改不该让服务不可用）；写路径严格校验、非法值当场 400 |
 | **进程内缓存 + 写完立即失效** | 这张表个位数行、值都是小字符串，缓存几乎无成本，却让"每次发模型请求都查一次库"变成不可能 |
 
-8 个设置项：`model.max-output-tokens`(65536)、`model.timeout-seconds`(300)、`model.connect-timeout-seconds`(15)、`free-token-quota`(500000)、`run-timeout-seconds`(900)、`max-site-files`(1000)、`max-site-size-mb`(50)、`default-site-limit`(2) —— 见 [AppSetting](loom-common/src/main/java/com/loom/common/settings/AppSetting.java)。
+10 个设置项：`model.max-output-tokens`(65536)、`model.timeout-seconds`(300)、`model.connect-timeout-seconds`(15)、`free-token-quota`(500000)、`run-timeout-seconds`(900)、`harness.outside-check`(true)、`max-site-files`(1000)、`max-site-size-mb`(50)、`default-site-limit`(2)、`registration.enabled`(false) —— 见 [AppSetting](loom-common/src/main/java/com/loom/common/settings/AppSetting.java)。前 8 项是"跑起来要用的数"，后 2 项 (`harness.outside-check` / `registration.enabled`) 是**安全开关**，默认值都是保守的那一侧。
 
 **谁读谁写**：`loom-common` 的 `SettingsService`（全模块读）；`loom-admin` 的 `AdminSettingsService` 写（落审计）。
 
@@ -1032,6 +1267,8 @@ POST /api/sessions/{id}/messages
 | `sites.deleted_at` 软删除 | 释放配额但保留可追溯；工作区与 Git 历史留着（slug 也不复用） |
 | `sites` 与 `deployments` 分离 | 站点是"现在的状态"，部署是"上线过几次"；版本内容归 Git，部署记录只回答"哪次成功/失败" |
 | `models` 一张表用 `category` + `owner_id` 区分平台/用户 | 两者结构完全同构（都是 base_url + key + 协议），拆两张表会让"选模型"要 union，且每处读取都要先判断表 |
+| `engines` 用一列 `kind` 区分 `llm` / `cli`，不拆两张表 | 同上：两者结构同构，差别只有"命令怎么起"；拆表会让"选引擎"要 union，`sessions.agent_id` 也要指两处 |
+| `engines.command` 落库、可被管理员改，而不是写死在代码里 | 机器上装的是哪个版本、装在哪，只有管理员知道；代码里的种子只提供一份能跑的默认值 |
 | `models.protocols` / `engines.protocols` 是逗号列表且求交集 | 兼容性靠推导而不是白名单，新增模型零配置；真正发请求时取「引擎协议顺序 ∩ 模型协议」的第一个 |
 | `sessions` 与 `messages` 分表 | 会话是元信息（增长慢、读得多），消息是内容（增长快、单条大），分开读写 |
 | `messages` 用 `(session_id, seq)` 唯一键 | 保证顺序且天然去重；并发撞号宁可失败也不接受乱序 |
@@ -1148,13 +1385,22 @@ POST /api/sessions/{id}/messages
 - **影响**：刷新后看不到"它当时想了什么"，事后也没法复盘某次失败是不是思考吃满预算导致的。
 - **建议做法**：加 `messages.thinking TEXT NULL`，在 `finishRun` 时把累计的思考写进去（注意：**绝不能**让它进 `buildMessages` 的历史，否则下一轮白烧 token）；前端只读展示。或者只保留最后 N 千字符。
 
-#### A8. 可调设置项（`app_settings`）没有管理页面，只能调接口改
+#### A8. 可调设置项（`app_settings`）只有 1 项接了页面，其余 9 项只能调接口改
 
-- **现状**：后端有 `GET /api/admin/settings` 与 `PATCH /api/admin/settings/{key}`（落审计 `UPDATE_SETTING`），但 `AdminView.vue` 只调了 `catalog` / `users` / `deployments` / `audit` 等接口，**没有调 settings**。
-- **影响**：改额度/超时/上限必须自己发 HTTP 请求。这是当前"运维必须会 curl"的唯一一处。
-- **建议做法**：在管理端加一个"设置项"区块 —— 8 行表格，按 `valueType` 渲染数字/布尔输入，保存调 `PATCH`；后端接口已经完全够用，纯前端工作量。
+- **现状**：后端有 `GET /api/admin/settings` 与 `PATCH /api/admin/settings/{key}`（落审计 `UPDATE_SETTING`），10 项都在里面。`AdminView.vue` 现在**调了这两个接口**，但只为了一个开关：`registration.enabled` —— "所有人"区块顶上那个「开放自助注册」。其余 9 项（免费额度 / 两种超时 / 运行超时 / 文件数 / 体积 / 默认站点上限 / 站外核查）仍然没有输入框。
+- **影响**：改免费额度、单站点文件数上限这类运维参数，还是得自己发 HTTP 请求。这是当前"运维必须会 curl"的唯一一处。
+- **建议做法**：把已经拉到的 `AdminSetting[]` 直接渲染成表格 —— 按 `valueType` 渲染数字/布尔输入，保存复用现成的 `PATCH`；后端接口与审计已经完全够用，纯前端工作量。
 
 > 注意：**平台模型的 Key 是有页面的** —— 管理端"目录 → 模型"里可以填 `apiKey`（`AdminView.vue` 的 `modelForm.apiKey` → `POST/PATCH /api/admin/catalog/models` → `AdminCatalogService` 加密后写 `api_key_cipher`）。缺页面的是 `app_settings` 那一组，两件事不要混。
+
+#### A9. 外部 harness 的沙箱不是硬隔离：`dontAsk` 在工作，路径规则没有
+
+- **现状**：`kind='cli'` 的引擎以**服务进程的身份**运行，`ProcessBuilder.directory(public/)` 只是"从哪个目录开始"，**不是沙箱**。真正拦住站外写入的，是三条命令杠杆的叠加（`--tools` 白名单里没有 Bash / `--permission-mode dontAsk` 不弹窗即拒绝，工作目录即边界 / `--strict-mcp-config` 堵 MCP 旁路）。而 `--settings` 里那份 `permissions.deny`：**工具名有效，路径规则一条都没生效** —— `Write(//**)`、`Write(**)`、绝对路径写法在 claude-code 2.1.201 上逐个试过，工作目录里该写的照样写成、站外该拒的照样拒（那是 `dontAsk` 在工作，不是规则在工作）。所以路径规则干脆没写进那份 JSON，免得"看起来有防护、其实没有"。
+- **影响**（三条，按严重程度）：
+  1. **`dsh` 没有任何限制能力**：headless 模式只收位置参数，平台连参数都加不进去。它等于"把整台机器交出去"。前端（`AgentsView` + 建站弹窗）已挂醒目警告，但那只是提示，不是限制。
+  2. **用户级 `~/.claude/settings.json` 里的 `hooks` 仍会加载**，而 hook 是外部命令。凭据也写在同一份文件里，平台无法在不破坏登录的前提下屏蔽它 —— 这是管理员自己机器上的配置。
+  3. **`OutsideChangeGuard` 是事后核查，不是阻止**：进程已经跑完了，它只能发现并让这次运行失败（`40013`）。版本升级、配置漂移、MCP 都可能把口子重新打开，而平台只会在事后知道。
+- **建议做法**：**硬隔离只有容器**。把 `kind='cli'` 的运行放进一次性容器（只挂 `public/` 一个目录、`--network=none`、非 root、只读根文件系统），平台侧保留"跑前跑后核查"作为第二道防线而不是唯一一道。在那之前，生产环境不要启用 `dsh`；即便用 `claude-code`，也要接受"这是进程级约束，不是内核级隔离"这个前提。
 
 ### B. 功能缺口
 
@@ -1162,10 +1408,10 @@ POST /api/sessions/{id}/messages
 |---|---|---|---|---|
 | B1 | 用户自建分类只有数据层 | `categories` 表有 `owner_id`、`CategoryService` 有可见性过滤，但**没有"新建分类"的接口和 UI**（`CategoryService` 只有读 + 补种） | "用户可自建分类"这个设计意图目前兑现不了 | 加 `POST /api/categories`（校验 `uk_categories_owner_label`，`owner_id=当前用户`），建站弹窗里加"新建"入口 |
 | B2 | 图片/二进制资源上传缺失 | 全仓库没有 `MultipartFile`/上传端点；AI 只能产出**文本类**静态资源（HTML/CSS/JS/SVG），后缀白名单里虽然有 png/jpg/webp/ico，但没有任何写入路径 | 用户无法用自己的照片/logo；站点只能靠 CSS 渐变和 SVG 撑颜值 | 加 `POST /api/sites/{id}/assets`（大小/类型/数量受限，写 `public/`），`ArtifactVerifier` 的规则可直接复用 |
-| B3 | 没有速率限制 | 一个登录用户可以无限次触发 AI 运行（唯一的闸是**平台模型的免费额度**；用户自建模型不限额） | 自己填 Key 的用户可以无限烧自己的钱（还好）；但平台模型在额度配成负数（不限）时等于没有闸 | 按"用户 + 分钟/小时"计数（内存或库表），超限 429；与 `FREE_QUOTA_EXHAUSTED` 用不同错误码 |
-| B4 | 邮箱验证 / 密码强度 / 找回密码 | 注册只有 `@Email` 与密码长度 `@Size(min=10, max=100)`（`RegisterRequest` 的 Bean Validation），**没有**复杂度/弱密码检查、没有邮箱验证、没有找回密码；魔法链接只能登录已有账号 | 生产环境不可用（弱口令可注册、忘了密码只能找管理员、可以用一次性邮箱注册） | 先加复杂度规则（大小写/数字/符号 + 常见弱密码黑名单，或换 zxcvbn 评分）；找回密码复用魔法链接那套 token 机制 + 真实发信 |
+| B3 | 没有速率限制 | 一个登录用户可以无限次触发运行（唯一的闸是**平台模型的免费额度**；用户自建模型不限额）。`sessions.status` 只是**每个会话**的互斥，同一个人开 10 个会话就能同时跑 10 次。自助注册现在默认关闭，把"谁能拿到账号"这道前置门收紧了，但那**不是**速率限制。`kind='cli'` 的运行还会真的起一个 400+ MB 的进程 | 平台模型的额度配成负数（不限）时等于没有闸；自建模型的用户能无限烧自己的钱（还好），但能无限压服务器的 CPU 与内存 | ①按"用户 + 分钟/小时"计数（内存或库表），超限 429，与 `FREE_QUOTA_EXHAUSTED` 用不同错误码；②给**同一用户**的并发 harness 数设上限（当前没有） |
+| B4 | 邮箱验证 / 密码强度 / 找回密码 | 密码规则只有长度 `@Size(min=10, max=100)`（`RegisterRequest` 与管理员开户的 `CreateUserRequest` **故意用同一条**），**没有**复杂度/弱密码检查、没有邮箱验证、没有找回密码；魔法链接只能登录已有账号。自助注册默认关闭之后，"谁能有账号"收到管理员手上，但密码本身仍然是"够 10 位就行" | 弱口令照样能建；忘了密码只能找管理员；管理员开户时也没有"重置密码"入口（只能改库或重建账号） | 先加复杂度规则（大小写/数字/符号 + 常见弱密码黑名单，或换 zxcvbn 评分）；找回密码复用魔法链接那套 token 机制 + 真实发信。既然开户已经默认由管理员做，先补一个"管理员重置密码"是更小也更急的一步 |
 | B5 | 站点删除后工作区仍占磁盘 | `delete` 是软删除：`workspaces/{siteId}/` 与 `.git` 历史都留着（`deploy/s/{slug}` 在删除时已被 `undeploy` 移除），**没有回收策略** | 磁盘只增不减；长期跑会堆垃圾 | 加定时任务：`deleted_at` 超过 N 天的站点 → 删工作区 + 保留一行墓碑记录（或只删 `public/`，留 Git） |
-| B6 | 管理端 `/api/admin/settings` 无页面 | 同 A8（这里只在"功能缺口"视角重复一次：接口齐、页面缺） | 见 A8 | 见 A8 |
+| B6 | 管理端 `/api/admin/settings` 只有一项接页面 | 接口与审计都齐（10 项），页面只接了 `registration.enabled` 一个开关 —— 因为"账号从哪来"是唯一一件管理员会天天点的设置（见 A8） | 其余 9 项仍然只能调接口改 | 见 A8 |
 
 ### C. 架构层面的取舍（值得知道，但不一定是问题）
 
@@ -1206,24 +1452,28 @@ POST /api/sessions/{id}/messages
 
 ## 六、附：配置项、安全约束、测试与备份
 
-**本节讲什么**：剩下的参考信息 —— 哪些配置在库里、哪些在 yml、安全上有哪些硬约束、怎么跑测试、怎么备份。
+**本节讲什么**：剩下的参考信息 —— 哪些配置在库里、哪些在 yml、安全上有哪些硬约束、几个新错误码什么意思、怎么跑测试、怎么备份。
 
 ### 6.1 可调业务参数（在数据库 `app_settings`，管理员改完立刻生效）
 
-键名与默认值的唯一来源是 [AppSetting](loom-common/src/main/java/com/loom/common/settings/AppSetting.java)，启动时只补缺、不覆盖：
+键名与默认值的唯一来源是 [AppSetting](loom-common/src/main/java/com/loom/common/settings/AppSetting.java)，启动时只补缺、不覆盖。**共 10 项**：
 
-| 设置项（`app_settings.setting_key`） | 默认 | 说明 |
-|---|---|---|
-| `model.max-output-tokens` | `65536` | 单次输出上限；模型行里填了 `max_output_tokens` 时以模型为准 |
-| `model.timeout-seconds` | `300` | 单次模型请求超时（秒） |
-| `model.connect-timeout-seconds` | `15` | 模型建连超时（秒） |
-| `free-token-quota` | `500000` | 平台免费额度（按 用户 + 模型 累计），负数 = 不限 |
-| `run-timeout-seconds` | `900` | Agent 单次运行超时（秒） |
-| `max-site-files` | `1000` | 单站点产物文件数上限 |
-| `max-site-size-mb` | `50` | 单站点产物体积上限（MB） |
-| `default-site-limit` | `2` | 新用户默认站点上限；已存在用户以 `users.site_limit` 为准 |
+| 设置项（`app_settings.setting_key`） | 类型 | 默认 | 说明 |
+|---|---|---|---|
+| `model.max-output-tokens` | INT | `65536` | 单次输出上限；模型行里填了 `max_output_tokens` 时以模型为准 |
+| `model.timeout-seconds` | INT | `300` | 单次模型请求超时（秒） |
+| `model.connect-timeout-seconds` | INT | `15` | 模型建连超时（秒） |
+| `free-token-quota` | LONG | `500000` | 平台免费额度（按 用户 + 模型 累计），负数 = 不限 |
+| `run-timeout-seconds` | INT | `900` | Agent 单次运行超时（秒）。`kind='cli'` 时它也是 harness 进程的**硬超时**（到点杀整棵进程树） |
+| `harness.outside-check` | BOOLEAN | `true` | 外部 harness 跑完要不要核查"站点目录之外有没有被改动"，有改动就让本次运行失败（`40013`）。开发时同时改站点和后端源码会误报，可以关；生产没有理由关（见 §五 A9） |
+| `max-site-files` | INT | `1000` | 单站点产物文件数上限 |
+| `max-site-size-mb` | INT | `50` | 单站点产物体积上限（MB） |
+| `default-site-limit` | INT | `2` | 新用户默认站点上限（自助注册与管理员开户都取它）；已存在用户以 `users.site_limit` 为准 |
+| `registration.enabled` | BOOLEAN | **`false`** | 自助注册开关。关闭时 `POST /api/auth/register` → `40014` + 403，账号由管理员在后台建；接口**不删**，打开即恢复，不用重启 |
 
-接口是 `GET /api/admin/settings` 与 `PATCH /api/admin/settings/{key}`（`ADMIN`，落审计 `UPDATE_SETTING`）。**管理端页面暂未接这两个接口**，目前只能直接调接口改（见 §五 A8）。
+接口是 `GET /api/admin/settings` 与 `PATCH /api/admin/settings/{key}`（`ADMIN`，落审计 `UPDATE_SETTING`）。**页面只接了 `registration.enabled` 一项**（管理台「所有人」区块的开关），其余 9 项目前只能直接调接口改（见 §五 A8）。
+
+> `registration.enabled` 为什么默认关：这个平台会给登录用户起 Agent 进程，而 `kind='cli'` 且没有限制参数的 harness 能读写整台机器（见 §五 A9）。"谁都能自己注册"等于"谁都能拿到一个能在服务器上跑东西的账号"，所以默认不开放、需要时由管理员显式打开。
 
 ### 6.2 部署配置（在 `application.yml`，不该给管理员改）
 
@@ -1238,6 +1488,8 @@ POST /api/sessions/{id}/messages
 | `loom.model.base-urls` | 内置 4 个（OPENAI / DEEPSEEK / QWEN / ANTHROPIC） | 按供应商兜底的 Base URL；模型自己填了 `base_url` 时以模型为准 |
 | `LOOM_DEMO_SEED` / `loom.demo-seed` | `true` | 用户表为空时创建演示管理员，**生产务必设 false** |
 | `SERVER_PORT` | `8080`（yml 里写死，可用环境变量覆盖） | 后端端口 |
+| `spring.datasource.hikari.maximum-pool-size` | `10` | 连接池上限。2 核机器上建议调到 5 —— 第 6 条连接只是在排队，不是并发 |
+| JVM 堆参数（`-Xmx` 等） | **一个都没设**（`scripts\run.ps1` 起的是裸 `java -jar`） | 不是 yml 项，但部署时最要紧：不设就是"物理内存的 1/4"。给好的取值见 [部署与容量](#部署与容量2-核-4g-够不够) |
 
 **为什么这样切**：`app_settings` 里的都是**业务参数**（额度/超时/上限），改了应该立刻生效、不该发版；yml 里的是**密钥与机器位置**（密钥、数据目录、git 路径、上游地址、数据源、演示账号），属于部署决策，给管理员改反而是风险。
 
@@ -1250,17 +1502,54 @@ POST /api/sessions/{id}/messages
 - 已发布站点由 Nginx 加 CSP / nosniff / Referrer-Policy，隐藏文件（`/.`）一律 403；私有预览额外加 `X-Robots-Tag: noindex`
 - 对象级鉴权一律"不是我的 → 404"，不泄漏资源是否存在（`SiteService.owned`、`UserModelService.requireOwned`）
 
-### 6.4 测试
+**外部 harness（`kind='cli'`）另有四条，约束的是"能不能把危险的东西交给进程"，而不是自己校验文件：**
+
+1. **命令只来自 `engines.command`，提示词永远不经过 shell**：命令按空白切 token（引号内保留空白）后直接交给 `ProcessBuilder`，没有 `sh -c` / `cmd /c` 拼接；用户输入只有两个去处 —— `stdin`，或命令里显式写了 `{prompt}` 的位置。命令里出现 `;` `|` `&` `$` `>` `<` 这类 shell 元字符，保存引擎时就被拒绝。
+2. **`.cmd` 外壳必须被绕过，因为 `cmd.exe` 会二次解析命令行**（实测记录见下）。平台改成解析 npm shim 里写明的真实目标，直接起 `node.exe <…>\bin.js`（或目标 `.exe`），参数交给 `CreateProcess`，任何 shell 解析都不存在。这就是 `{prompt}` **禁止配在解释器后面**的依据：只允许"能被 `CreateProcess` 直接启动的程序"，`.cmd` / `.bat` 只有在能解析出真实目标时才算数，`cmd` / `powershell` / `sh` / `wsl` 一律不行 —— 保存引擎时由 `HarnessCommand.validate` 拒绝，不靠管理员自觉。
+3. **站外写入靠三层命令约束 + 一次事后核查**：`--tools` 白名单（没有 Bash）、`--permission-mode dontAsk`（工作目录即边界）、`--strict-mcp-config`（堵 MCP 旁路）；跑完由 `OutsideChangeGuard` 比对项目根快照，越界即 `40013 HARNESS_OUTSIDE_WRITE`。**这是进程级约束，不是内核级隔离** —— 硬隔离只有容器，残余风险见 §五 A9。
+4. **受限设置文件不进产物目录**：`HarnessSandbox.writeSettings()` 写在**系统临时目录**，跑完立刻删除（异常路径靠 `deleteOnExit` 兜底）；路径里含 `&` `|` `<` `>` `^` `"` `%` `!` 时直接拒绝启动 —— 因为那条命令可能要经过 `.cmd` 外壳，赌不起。
+
+第 2 条的实测记录（提示词由 `ProcessBuilder` 以"单个参数"交给 `cmd.exe /d /c`）：
+
+| 提示词 | 实测结果 |
+|---|---|
+| `做一个首页 & 顺便 \| 加个 <导航> ^和 %PATH% 变量` | `&` `\|` `<` `>` 在双引号内确实是字面量，但 **`%PATH%` 被展开** |
+| `把标题改成 "你好"，然后收工` | 参数被 `"` 切断 |
+| `x" & > INJECTED.txt echo pwned & "` | **注入成功** —— `INJECTED.txt` 真的被创建，内容是 pwned |
+| 多行提示词 | 命令行在第一个换行处断掉，shim 根本没跑起来 |
+
+结论：**只要提示词经过 `cmd.exe`，就没有安全的转义方式**（`%` 在引号内也会展开，`"` 无法在引号内转义）。所以"仅对解释器类禁止、`.cmd` 放行"这条早期规则是错的 —— 现在的规则是：要么能解析出真实目标并绕过 `cmd.exe`，要么提示词只能走 stdin。
+
+### 6.4 错误码速查：本次新增的三条
+
+三个都刻意**不复用**相邻的码 —— 错误码在这里不只是分类，它决定了用户下一步该做什么。
+
+| 码 | 名称 | HTTP | 什么时候出现 | 为什么单开一个 |
+|---|---|---|---|---|
+| `40012` | `HARNESS_NOT_INSTALLED` | 400 | `kind='cli'` 但 `command` 的第一个 token 在 PATH 上解析不到；命令为空；或 `{prompt}` 配在了不能安全接收它的位置 | 和 `60001 KEY_NOT_CONFIGURED`（"没配 Key"）分开：用错码会让用户去设置页填 Key，而真正该做的是**装 harness** |
+| `40013` | `HARNESS_OUTSIDE_WRITE` | **500** | harness 跑完，项目根快照与跑前不一致（改了站点目录之外的文件） | 和 `40009 RUN_FAILED` 分开：那是"harness 自己失败了"，这是"harness 越界了"。用 500 是因为**用户没做错任何事**，错在服务器上的外部进程 |
+| `40014` | `REGISTRATION_CLOSED` | **403** | 设置项 `registration.enabled=false`（默认）时调 `POST /api/auth/register` | 不复用 `PARAM_INVALID` / `FORBIDDEN`：参数没错、也没越权，只是入口被平台关掉了。用 403 而不是 404：接口存在、只是不开放，用户该找的是管理员 |
+
+### 6.5 测试
 
 ```powershell
 pwsh -File scripts\build.ps1        # 构建并跑全部单测（默认不跳过）
 pwsh -File scripts\build.ps1 -SkipTests
 ```
 
-单测覆盖各模块服务层与工程约束，可从测试类名反查：路径穿越与文件块解析/截断（`LlmAgentAdapterTest`）、产物校验（`ArtifactVerifierTest`）、分页口径（`PageQueryTest`、`CenterPagingTest`、`AdminDeploymentsTest`）、访问计数排除主人（`VisitOwnerExclusionTest`）、上下文窗口标签（`ContextWindowLabelTest`）、密钥加解密（`KeyCipherTest`）、目录种子只补缺（`CatalogServiceTest`、`CategoryServiceTest`）等。
+单测覆盖各模块服务层与工程约束，**当前 347 通过 / 1 skipped**（具体分模块数字容易过期，这里只给总数；`skipped` 的那条是 Windows 下的符号链接用例）。可从测试类名反查：
+
+| 关注点 | 测试类 |
+|---|---|
+| 两种适配器与 harness 装配 | `LlmAgentAdapterTest`、`CliAgentAdapterTest`、`HarnessCommandTest`、`HarnessOutputParserTest`、`WorkspaceDiffTest`、`OutsideChangeGuardTest` |
+| 产物校验与部署 | `ArtifactVerifierTest`、`DeployServiceTest` |
+| 分页口径 | `PageQueryTest`、`CenterPagingTest`、`AdminDeploymentsTest` |
+| 注册开关 / 公开配置 | `AuthServiceRegisterTest`、`PublicConfigControllerTest` |
+| 其它 | `VisitOwnerExclusionTest`、`ContextWindowLabelTest`、`KeyCipherTest`、`CatalogServiceTest`、`CategoryServiceTest`、`AdminSettingsServiceTest` |
+
 Windows 上符号链接测试会跳过（普通用户无创建符号链接权限）。
 
-### 6.5 备份
+### 6.6 备份
 
 ```
 mysqldump -u root -p loom > loom.sql        # 记录类数据

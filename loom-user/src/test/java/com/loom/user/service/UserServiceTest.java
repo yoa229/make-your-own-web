@@ -125,6 +125,60 @@ class UserServiceTest {
         assertThat(updated.getInitial()).isEqualTo("周");
     }
 
+    // ------------------------------------------------------------ 改密码
+
+    /**
+     * 改密码的两件必做事项：<b>重新哈希</b>（旧哈希不能认新密码）与
+     * <b>会话版本 +1</b>（让其他会话失效）。这里同时断言"旧密码确实不能用了"，
+     * 因为"哈希变了"本身并不能证明它的语义。
+     */
+    @Test
+    @DisplayName("★ 改密码：重新哈希 + 会话版本 +1；旧密码失效、新密码可用")
+    void setPasswordRehashesAndBumpsSessionVersion() {
+        User user = service.create("lin@loom.local", "loom123456", "林知夏", null, 2);
+        String oldHash = user.getPasswordHash();
+        int oldVersion = user.getSessionVersion();
+
+        User updated = service.setPassword(user.getId(), "loom654321");
+
+        User stored = userMapper.selectById(user.getId());
+        assertThat(updated.getSessionVersion()).isEqualTo(oldVersion + 1);
+        assertThat(stored.getSessionVersion()).isEqualTo(oldVersion + 1);
+        // 新密码是新的 BCrypt 哈希：不是明文，也不等于旧哈希
+        assertThat(stored.getPasswordHash()).isNotEqualTo(oldHash)
+                .startsWith("$2")
+                .doesNotContain("loom654321");
+        assertThat(service.passwordMatches(stored, "loom123456")).isFalse();
+        assertThat(service.passwordMatches(stored, "loom654321")).isTrue();
+    }
+
+    @Test
+    @DisplayName("★ 没有密码哈希的账号永远匹配失败：'两边都空'不能被当成密码正确")
+    void passwordMatchesFailsWithoutHash() {
+        User user = service.create("lin@loom.local", "loom123456", "林知夏", null, 2);
+        user.setPasswordHash(null);
+
+        assertThat(service.passwordMatches(user, "loom123456")).isFalse();
+        assertThat(service.passwordMatches(user, "")).isFalse();
+        assertThat(service.passwordMatches(user, null)).isFalse();
+    }
+
+    @Test
+    @DisplayName("★ 长度在服务层再判一次：绕过 DTO 直接调也写不进 9 位密码")
+    void setPasswordRejectsTooShort() {
+        User user = service.create("lin@loom.local", "loom123456", "林知夏", null, 2);
+
+        assertThatThrownBy(() -> service.setPassword(user.getId(), "123456789"))
+                .isInstanceOf(BizException.class)
+                .extracting(e -> ((BizException) e).errorCode())
+                .isEqualTo(ErrorCode.PARAM_INVALID);
+
+        // 一个字节都没写：哈希与版本号都还是原样
+        User stored = userMapper.selectById(user.getId());
+        assertThat(stored.getPasswordHash()).isEqualTo(user.getPasswordHash());
+        assertThat(stored.getSessionVersion()).isZero();
+    }
+
     @Test
     @DisplayName("管理员角色可以显式指定")
     void canCreateAdmin() {

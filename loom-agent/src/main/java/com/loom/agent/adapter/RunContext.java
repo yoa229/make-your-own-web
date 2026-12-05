@@ -13,6 +13,8 @@ import java.util.function.BooleanSupplier;
  *
  * @param userId      发起运行的用户（用于解析他自己的 API Key）
  * @param siteId      站点 ID
+ * @param siteName    站点名（可为 null；cli 适配器拼提示词时带上，让 harness 知道自己在给谁干活）
+ * @param siteCategory 站点的气质分类（可为 null）
  * @param publicDir   AI 唯一被允许写入的目录
  * @param agent       本次使用的 Agent 定义
  * @param model       本次使用的模型定义
@@ -24,6 +26,8 @@ import java.util.function.BooleanSupplier;
 public record RunContext(
         String userId,
         String siteId,
+        String siteName,
+        String siteCategory,
         Path publicDir,
         AgentDef agent,
         ModelDef model,

@@ -6,6 +6,9 @@ import com.loom.common.settings.Setting;
 import com.loom.deploy.model.SiteDeploymentSummary;
 import com.loom.site.model.Site;
 import com.loom.user.model.User;
+import com.loom.user.service.UserService;
+import jakarta.validation.constraints.Email;
+import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
@@ -26,6 +29,52 @@ public final class AdminDtos {
 
     public record ReasonRequest(
             @Size(max = 200, message = "原因最长 200 字") String reason
+    ) {
+    }
+
+    /**
+     * 管理员手工建用户（{@code POST /api/admin/users}）。
+     *
+     * <p>自助注册关掉之后，这是<b>唯一</b>的开户入口，所以它的校验必须和自助注册
+     * 一模一样 —— 否则同一个平台会长出两套密码长度、两种昵称长度，
+     * 用户下次自己在设置页改资料时才发现规则不同。
+     * 密码规则直接照抄 {@code UserDtos.RegisterRequest}：<b>10-100 位</b>。
+     *
+     * @param nickname 昵称 / 显示名（{@code users.nickname}），必填
+     * @param siteLimit 站点数上限；<b>不传</b>就用设置项 {@code default-site-limit}
+     * @param admin     是否管理员；不传（{@code null}）就是普通用户 ——
+     *                  不写成 {@code boolean}，就是为了区分"没传"和"传了 false"
+     */
+    public record CreateUserRequest(
+            @Email(message = "邮箱格式不正确") @NotBlank(message = "邮箱不能为空") String email,
+            @NotBlank(message = "昵称不能为空")
+            @Size(max = 40, message = "昵称最长 40 字") String nickname,
+            @NotBlank(message = "密码不能为空")
+            @Size(min = UserService.MIN_PASSWORD_LENGTH, max = UserService.MAX_PASSWORD_LENGTH,
+                    message = "密码长度需在 10-100 之间") String password,
+            @Min(value = 0, message = "站点上限不能为负数") Integer siteLimit,
+            Boolean admin
+    ) {
+    }
+
+    /**
+     * 管理员重置某个用户的密码（{@code POST /api/admin/users/{id}/password}）。
+     *
+     * <p>body <b>只有新密码一项</b>：没有"原因"字段，是刻意的 ——
+     * 审计的理由由服务端写死（「管理员重置了密码」），管理员没有任何地方
+     * 能把密码抄进审计。想写明原因也别无入口，这是安全性与可审计性之间的取舍：
+     * 一条"重置了密码"的记录已经足够回答"这个号谁动过"。
+     *
+     * <p>长度规则与注册 / 建用户 / 自助改密码<b>同一套</b>（直接引用
+     * {@link UserService#MIN_PASSWORD_LENGTH} 与 {@link UserService#MAX_PASSWORD_LENGTH}）。
+     *
+     * @param newPassword 给目标用户设置的新密码；明文只在这一层出现一瞬，
+     *                    落库前经 BCrypt，<b>不回显、不落审计</b>
+     */
+    public record ResetPasswordRequest(
+            @NotBlank(message = "新密码不能为空")
+            @Size(min = UserService.MIN_PASSWORD_LENGTH, max = UserService.MAX_PASSWORD_LENGTH,
+                    message = "密码长度需在 10-100 之间") String newPassword
     ) {
     }
 

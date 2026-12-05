@@ -2,8 +2,8 @@ import { reactive, computed } from "vue";
 import { api, ApiError, clearCsrf } from "@/lib/api";
 import { pageQuery } from "@/lib/paging";
 import type {
-  Agent, CenterQuery, CenterResponse, DemoAccount, Meta, Model, ModelUsage, ProtocolDetail,
-  PublicAgent, PublicSite, Quota, Site, Session, SiteStatusMeta, Stats, User
+  Agent, CenterQuery, CenterResponse, EngineKind, Meta, Model, ModelUsage,
+  ProtocolDetail, PublicAgent, PublicSite, Quota, Site, Session, SiteStatusMeta, Stats, User
 } from "@/types";
 
 interface Toast {
@@ -56,7 +56,7 @@ const state = reactive({
    * `GET /api/meta`（未登录是 `GET /api/public/meta`）：静态元数据。
    *
    * 协议 / 站点状态 / 气质分类都是「取值全集」，一个会话内不会变，
-   * 所以启动时拉一次即可。它<b>不</b>含引擎、模型、演示账号 —— 那些各有各的接口。
+   * 所以启动时拉一次即可。它<b>不</b>含引擎与模型 —— 那些各有各的接口。
    */
   meta: null as Meta | null,
   /** `/api/meta` 是否已经拉到过 */
@@ -77,9 +77,16 @@ const state = reactive({
   /** `GET /api/models`：模型目录 = 平台模型 + 我自己添加的模型 */
   models: [] as Model[],
   modelsLoaded: false,
-  /** `GET /api/public/demo`：演示账号（未登录页用；后端没开 demo-seed 时为 null） */
-  demoAccount: null as DemoAccount | null,
-  demoLoaded: false,
+  /**
+   * `GET /api/public/config`：平台开关（目前只有「自助注册」一项）。
+   *
+   * <p>初值 {@code false} 是<b>安全的那一侧</b>：还没拉到 / 请求失败时宁可藏掉注册入口，
+   * 也不能因为一次网络失败就把"谁都能注册"放出来。
+   * 真实值来自后端设置项 {@code registration.enabled}（默认关闭）。
+   */
+  registrationEnabled: false,
+  /** `/api/public/config` 是否已经拉到过 */
+  registrationConfigLoaded: false,
   /** `GET /api/public/center`：公开站点（首页精选用第 0 页） */
   publicSites: [] as PublicSite[],
   /** `GET /api/public/center`：公开站点数与今日运行数 */
@@ -223,8 +230,13 @@ export const app = {
   protocolDetails: computed<ProtocolDetail[]>(() => state.meta?.protocolDetails ?? []),
   /** 站点状态的文案与配色语义 */
   statuses: computed<SiteStatusMeta[]>(() => state.meta?.statuses ?? []),
-  /** 演示账号；后端没开 `loom.demo-seed` 时为 null */
-  demoAccount: computed(() => state.demoAccount),
+  /**
+   * 自助注册是否开放（后端设置项 `registration.enabled`，默认关闭）。
+   *
+   * <p>登录页据此二选一：开放 → 显示注册入口；关闭 → 只留一行「请联系管理员」。
+   * 没拉到（或接口挂了）时是 `false`：**关着**是安全的一侧。
+   */
+  registrationEnabled: computed(() => state.registrationEnabled),
 
   /** 站点位置配额（token 额度不在这里，见 `usage`） */
   quotaPercent: computed(() => {
@@ -488,22 +500,27 @@ export const app = {
   },
 
   /**
-   * `GET /api/public/demo`：演示账号（不需要登录）。
+   * `GET /api/public/config`：平台开关（免登录可读）。
    *
-   * <p>只有登录页要它 —— 未登录的落地页/中心不需要，所以<b>不</b>放进 `loadPublic()`。
-   * 后端没开 `loom.demo-seed` 时是 null，登录页据此隐藏入口。
+   * <p>只回答"自助注册开没开"。为什么要一个接口而不是写死在前端：
+   * 这个开关是<b>临时</b>的 —— 管理员在后台打开 `registration.enabled`，
+   * 登录页下一次进来就该重新出现注册入口，不需要改前端、也不需要发版。
+   *
+   * <p>失败只 warn，并且<b>不</b>打"已加载"标志：拿不到就保持关闭状态，
+   * 下一次进页面还会再试。
    */
-  async loadDemo(force = false): Promise<DemoAccount | null> {
-    if (state.demoLoaded && !force) return state.demoAccount;
-    return singleFlight("demo", async () => {
+  async loadPublicConfig(force = false): Promise<boolean> {
+    if (state.registrationConfigLoaded && !force) return state.registrationEnabled;
+    return singleFlight("publicConfig", async () => {
       try {
-        const data = await api<DemoAccount | null>("/api/public/demo");
-        state.demoAccount = data ?? null;
-        state.demoLoaded = true;
+        const data = await api<{ registrationEnabled?: boolean }>("/api/public/config");
+        // 只有明确的 true 才算开：字段缺失 / null 一律按关闭处理
+        state.registrationEnabled = data?.registrationEnabled === true;
+        state.registrationConfigLoaded = true;
       } catch (e) {
-        console.warn("demo account unavailable", e);
+        console.warn("public config unavailable", e);
       }
-      return state.demoAccount;
+      return state.registrationEnabled;
     });
   },
 
@@ -580,17 +597,11 @@ export const app = {
   /**
    * 未登录需要的公开数据：静态元数据 + 公开站点（并行）。
    *
-   * <p>演示账号不在这里 —— 它只有登录页要，见 `loadDemo()`。
+   * <p>不碰 `GET /api/public/demo`：登录页已经不再展示任何一组种子凭据
+   * （那组账号是真实的管理员），所以前端没有任何一处需要那份数据。
    */
   async loadPublic(force = false) {
     await Promise.all([app.loadMeta(force), app.loadCenter(force)]);
-  },
-
-  /** 演示账号来自 `GET /api/public/demo`；后端没开 demo-seed 时没有账号可用 */
-  async demoLogin() {
-    const demo = state.demoAccount ?? (await app.loadDemo(true));
-    if (!demo) throw new Error("后端没有配置演示账号");
-    await app.login(demo.email, demo.password);
   },
 
   async login(email: string, password: string) {
@@ -600,6 +611,22 @@ export const app = {
     });
     clearCsrf();
     await app.init(true);
+  },
+
+  /**
+   * `POST /api/auth/password`：改<b>自己</b>的密码（要当前密码）。
+   *
+   * <p>改完<b>不用重新登录</b>：后端递增 `sessionVersion` 让其他设备上的会话立刻失效，
+   * 同时把新版本号写回当前这个会话 —— 所以这里刻意不调 `init(true)`：
+   * 身份没变，为一次改密码再拉一遍 `/api/auth/me` 只是多一条请求。
+   *
+   * <p>失败原样抛 {@link ApiError}（「当前密码不正确」等文案由后端给，前端不改写）。
+   */
+  async changePassword(currentPassword: string, newPassword: string) {
+    await api("/api/auth/password", {
+      method: "POST",
+      body: JSON.stringify({ currentPassword, newPassword })
+    });
   },
 
   async register(email: string, password: string, name: string) {
@@ -703,6 +730,23 @@ export const app = {
     return state.models.filter(
       (m) => m.enabled && (m.protocols ?? []).some((p) => engineProtocols.has(p))
     );
+  },
+
+  /**
+   * 这个引擎能不能真的跑起来。
+   *
+   * <p>`kind='cli'` 的引擎只有命令解析得到才算可用（后端 `available`）；
+   * 解析不到时它是「未安装」，界面上要置灰 —— 让用户点了再看到报错是误导。
+   */
+  isEngineAvailable(agent: Agent | null | undefined): boolean {
+    if (!agent) return false;
+    // 老后端的响应里没有 available 字段：按"可用"处理，不要凭空禁掉整个目录
+    return agent.available !== false;
+  },
+
+  /** 引擎类型的展示文案 */
+  engineKindLabel(kind?: EngineKind | null): string {
+    return kind === "cli" ? "真 Harness" : "API 直连";
   },
 
   /** 协议 id → 展示名（如 OPENAI → "OpenAI 兼容"）；查不到就把 id 原样返回 */

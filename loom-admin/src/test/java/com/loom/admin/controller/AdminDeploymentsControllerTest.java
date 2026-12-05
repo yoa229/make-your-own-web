@@ -159,7 +159,7 @@ class AdminDeploymentsControllerTest {
         private PageQuery lastQuery;
 
         RecordingAdmin() {
-            super(null, null, null, null, null, null, null);
+            super(null, null, null, null, null, null, null, null);
         }
 
         @Override

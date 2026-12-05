@@ -5,6 +5,7 @@ import com.loom.admin.dto.CatalogAdminDtos;
 import com.loom.admin.model.AdminAuditLog;
 import com.loom.admin.repository.AuditLogMapper;
 import com.loom.agent.dto.AgentDtos;
+import com.loom.agent.adapter.HarnessCommand;
 import com.loom.agent.model.AgentDef;
 import com.loom.agent.model.ChatSession;
 import com.loom.agent.model.ModelDef;
@@ -92,8 +93,8 @@ public class AdminCatalogService {
      */
     public CatalogAdminDtos.CatalogView overview() {
         List<ModelDef> allModels = catalog.allModels();
-        List<AgentDtos.AgentView> engineViews = catalog.allAgents().stream()
-                .map(engine -> AgentDtos.AgentView.of(engine, compatibleModelIds(engine, allModels)))
+        List<CatalogAdminDtos.AdminEngineView> engineViews = catalog.allAgents().stream()
+                .map(engine -> CatalogAdminDtos.AdminEngineView.of(engine, compatibleModelIds(engine, allModels)))
                 .toList();
         List<AgentDtos.ModelView> modelViews = allModels.stream()
                 .map(AgentDtos.ModelView::of)
@@ -103,7 +104,7 @@ public class AdminCatalogService {
 
     // ------------------------------------------------------------ 引擎
 
-    public AgentDtos.AgentView createEngine(User actor, CatalogAdminDtos.EngineCreateRequest body) {
+    public CatalogAdminDtos.AdminEngineView createEngine(User actor, CatalogAdminDtos.EngineCreateRequest body) {
         String id = isBlank(body.id())
                 ? allocateEngineId(body.name())
                 : requireAvailableId(body.id(), "引擎", this::engineExists);
@@ -117,22 +118,28 @@ public class AdminCatalogService {
         engine.setAccent(isBlank(body.accent()) ? engine.getAccent() : body.accent().trim());
         engine.setProtocols(normalizeProtocols(body.protocols()));
         engine.setCapabilities(normalizeTags(body.capabilities()));
+        String kind = normalizeKind(body.kind());
+        String command = normalizeCommand(kind, body.command());
+        engine.setKind(kind);
+        engine.setCommand(command);
         engine.setEnabled(body.enabled() == null || body.enabled());
         engine.setSortOrder(catalog.nextEngineSortOrder());
 
         engines.insert(engine);
 
-        String reason = "新建引擎：提供方=" + label(engine.getVendor())
+        String reason = "新建引擎：类型=" + kind
+                + (command == null ? "" : "（命令=" + command + "）")
+                + "；提供方=" + label(engine.getVendor())
                 + "；协议=" + label(engine.getProtocols())
                 + "；能力=" + label(engine.getCapabilities())
                 + "；启用=" + label(engine.isEnabled());
         record(actor, AdminAuditLog.ACTION_CREATE_ENGINE, TARGET_ENGINE, engine.getId(), engine.getName(), reason);
         log.info("[admin] {} 新建引擎 {}（{}）", actor.getNickname(), engine.getId(), reason);
 
-        return AgentDtos.AgentView.of(engine, compatibleModelIds(engine));
+        return CatalogAdminDtos.AdminEngineView.of(engine, compatibleModelIds(engine));
     }
 
-    public AgentDtos.AgentView updateEngine(
+    public CatalogAdminDtos.AdminEngineView updateEngine(
             User actor, String id, CatalogAdminDtos.EngineUpdateRequest body
     ) {
         AgentDef engine = requireEngine(id);
@@ -180,6 +187,20 @@ public class AdminCatalogService {
             note(changes, "enabled", engine.isEnabled(), body.enabled());
             engine.setEnabled(body.enabled());
         }
+        // kind / command 要一起算：只改 kind 不传 command，也可能变成不合法（cli 必须有命令）
+        String nextKind = body.kind() == null ? normalizeKind(engine.getKind()) : normalizeKind(body.kind());
+        String nextCommand = body.command() == null
+                ? engine.getCommand()
+                : normalizeCommand(nextKind, body.command());
+        nextCommand = normalizeCommand(nextKind, nextCommand);
+        if (!Objects.equals(engine.getKind(), nextKind)) {
+            note(changes, "kind", engine.getKind(), nextKind);
+            engine.setKind(nextKind);
+        }
+        if (!Objects.equals(engine.getCommand(), nextCommand)) {
+            note(changes, "command", engine.getCommand(), nextCommand);
+            engine.setCommand(nextCommand);
+        }
 
         engines.updateById(engine);
 
@@ -198,7 +219,7 @@ public class AdminCatalogService {
         record(actor, AdminAuditLog.ACTION_UPDATE_ENGINE, TARGET_ENGINE, engine.getId(), engine.getName(), reason);
         log.info("[admin] {} 修改引擎 {}：{}", actor.getNickname(), engine.getId(), reason);
 
-        return AgentDtos.AgentView.of(engine, compatibleModelIds(engine));
+        return CatalogAdminDtos.AdminEngineView.of(engine, compatibleModelIds(engine));
     }
 
     /**
@@ -518,6 +539,55 @@ public class AdminCatalogService {
             throw new BizException(ErrorCode.PARAM_INVALID, what + "必须是正整数，0 表示清空");
         }
         return value == 0 ? null : value;
+    }
+
+    /**
+     * 引擎类型：只认 {@code llm} / {@code cli}，不传按 {@code llm}。
+     *
+     * <p>大小写与空白都容忍（管理员手填），但<b>不许</b>出现第三种值 ——
+     * 否则注册表按 kind 派发时会静默落到"直连模型"，一条真 harness 就变成了
+     * "悄悄花掉 Key 的钱"的路径。
+     */
+    private static String normalizeKind(String raw) {
+        if (isBlank(raw)) {
+            return AgentDef.KIND_LLM;
+        }
+        String kind = raw.trim().toLowerCase(Locale.ROOT);
+        if (!AgentDef.KIND_LLM.equals(kind) && !AgentDef.KIND_CLI.equals(kind)) {
+            throw new BizException(ErrorCode.PARAM_INVALID,
+                    "引擎类型只能是 " + AgentDef.KIND_LLM + "（直接调模型 API）或 "
+                            + AgentDef.KIND_CLI + "（启动外部 harness 进程），收到的是「" + raw.trim() + "」");
+        }
+        return kind;
+    }
+
+    /**
+     * 校验并规整启动命令。
+     *
+     * <ul>
+     *   <li>{@code kind='llm'}：命令没有意义，一律落成 null（避免留下一条"改了类型但命令还在"的脏数据）；</li>
+     *   <li>{@code kind='cli'}：<b>必填</b>，而且不能带 shell 元字符 ——
+     *       命令是直接交给 ProcessBuilder 的，写 {@code ;} / {@code |} 只会得到一句
+     *       "找不到可执行文件"，不如在保存时就拒绝。</li>
+     * </ul>
+     */
+    private static String normalizeCommand(String kind, String raw) {
+        if (!AgentDef.KIND_CLI.equals(kind)) {
+            return null;
+        }
+        if (isBlank(raw)) {
+            throw new BizException(ErrorCode.PARAM_INVALID,
+                    "引擎类型是「真 harness」（kind=cli）时必须填写启动命令，例如 "
+                            + "「dsh --profile headless {prompt}」或 "
+                            + "「claude -p --output-format stream-json --verbose --effort medium "
+                            + "--tools \"Read,Write,Edit,Glob,Grep\" --permission-mode dontAsk "
+                            + "--settings {settings}」——注意 {prompt} 不能放在 cmd / powershell / sh 后面");
+        }
+        String command = raw.trim();
+        HarnessCommand.validate(command).ifPresent(error -> {
+            throw new BizException(ErrorCode.PARAM_INVALID, error);
+        });
+        return command;
     }
 
     private static String requireText(String raw, String what) {

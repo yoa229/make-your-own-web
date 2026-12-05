@@ -10,7 +10,8 @@ import org.springframework.http.HttpStatus;
  *   <li>{@code 1xxxx} 通用 —— 参数、权限、路径、内部错误</li>
  *   <li>{@code 2xxxx} 用户 —— 注册登录、账号状态、会话失效</li>
  *   <li>{@code 3xxxx} 网站 —— 站点、配额、状态机</li>
- *   <li>{@code 4xxxx} Agent —— Agent/模型目录、会话、运行</li>
+ *   <li>{@code 4xxxx} Agent / 平台开关 —— Agent/模型目录、会话、运行、目录维护，
+ *       以及被管理员<b>关掉</b>的功能入口（如自助注册）</li>
  *   <li>{@code 5xxxx} 部署 —— 产物校验、发布</li>
  *   <li>{@code 6xxxx} 密钥与额度 —— API Key、平台免费 token 额度</li>
  * </ul>
@@ -31,6 +32,19 @@ public enum ErrorCode {
     ACCOUNT_SUSPENDED(20003, HttpStatus.FORBIDDEN, "账号已被暂停"),
     SESSION_REVOKED(20004, HttpStatus.UNAUTHORIZED, "登录状态已失效，请重新登录"),
     USER_NOT_FOUND(20005, HttpStatus.NOT_FOUND, "用户不存在"),
+
+    /**
+     * 改密码时"当前密码"填错了。
+     *
+     * <p><b>400 而不是 401</b>，这一点是刻意的：本项目里 401 的含义是
+     * 「没登录 / 会话已失效」—— 前端看到 401 会清掉 CSRF 缓存并把人送回登录页
+     * （见 {@code lib/api.ts}）。而当前密码填错恰恰说明这人<b>正登录着</b>，
+     * 用 401 会把他莫名其妙踢回登录页，也把一次"输错了"说成一次"会话没了"。
+     *
+     * <p>消息固定为「当前密码不正确」：不区分"用户不存在"之类的细节，
+     * 也就没有可利用的枚举信息（何况这个接口本来就要求已登录）。
+     */
+    CURRENT_PASSWORD_WRONG(20006, HttpStatus.BAD_REQUEST, "当前密码不正确"),
 
     // ---------------- 3xxxx 网站
     SITE_NOT_FOUND(30001, HttpStatus.NOT_FOUND, "站点不存在"),
@@ -76,6 +90,43 @@ public enum ErrorCode {
     // ---------------- 4xxxx 目录管理（管理员后台维护引擎 / 模型）
     CATALOG_ID_TAKEN(40010, HttpStatus.CONFLICT, "这个标识已被占用，请换一个"),
     CATALOG_IN_USE(40011, HttpStatus.CONFLICT, "仍被会话引用，确认后可用 force=true 强制删除"),
+
+    /**
+     * {@code kind='cli'} 的引擎在<b>这台机器上</b>找不到它的 harness 可执行文件。
+     *
+     * <p>刻意和 {@link #KEY_NOT_CONFIGURED} 分开：那个是"没配 Key"，这个是"没装程序"。
+     * 用错码会让用户去设置页填 Key —— 而真正该做的是装 harness（或让管理员改命令）。
+     * <b>不允许</b>降级成"直接调模型 API"：那会用一把 Key 悄悄跑出结果，
+     * 让用户以为 harness 装好了。
+     */
+    HARNESS_NOT_INSTALLED(40012, HttpStatus.BAD_REQUEST, "这个引擎的 harness 还没安装"),
+
+    /**
+     * 外部 harness 动了<b>站点目录之外</b>的文件。
+     *
+     * <p>和 {@link #RUN_FAILED} 分开：那个是"harness 自己失败了"，这个是
+     * "harness 越界了"。用错码会把一次安全事故说成一次普通的运行失败，
+     * 管理员就不会去查是哪个引擎、动的是哪些文件。
+     *
+     * <p>500 而不是 400：用户没有做错任何事 —— 错误在服务器上的外部进程。
+     */
+    HARNESS_OUTSIDE_WRITE(40013, HttpStatus.INTERNAL_SERVER_ERROR,
+            "外部 harness 修改了站点目录之外的文件"),
+
+    // ---------------- 4xxxx 平台开关（管理员关掉的功能入口）
+    /**
+     * 自助注册被管理员关掉了（设置项 {@code registration.enabled=false}，默认就是关）。
+     *
+     * <p>为什么<b>不</b>复用 {@link #FORBIDDEN} / {@link #PARAM_INVALID}：
+     * 调用方没有做错任何事 —— 参数没错、也没越权，只是这个入口被平台关掉了。
+     * 用 {@code PARAM_INVALID} 会让人去翻注册表单，而真正该做的是找管理员建账号。
+     * 消息里必须写清"谁能打开它、现在该做什么"，否则用户只会反复重试。
+     *
+     * <p>403 而不是 404：接口是存在的、只是不开放。404 会让前端以为是路径写错，
+     * 也会让人以为"以后也不会有了"。
+     */
+    REGISTRATION_CLOSED(40014, HttpStatus.FORBIDDEN,
+            "自助注册已关闭（管理员可以在平台设置里打开）。需要账号请联系管理员创建。"),
 
     // ---------------- 5xxxx 部署
     DEPLOY_FAILED(50001, HttpStatus.INTERNAL_SERVER_ERROR, "发布失败"),

@@ -1,6 +1,7 @@
 package com.loom.admin.dto;
 
 import com.loom.agent.dto.AgentDtos;
+import com.loom.agent.model.AgentDef;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
 
@@ -34,7 +35,10 @@ public final class CatalogAdminDtos {
     /**
      * 新建引擎。
      *
-     * @param id 不传就按 {@code name} 生成小写 slug（冲突自动追加序号）
+     * @param id      不传就按 {@code name} 生成小写 slug（冲突自动追加序号）
+     * @param kind    {@code llm}（直接调模型 API，默认）/ {@code cli}（启动外部 harness 进程）
+     * @param command 仅 {@code kind='cli'}：harness 启动命令，<b>kind=cli 时必填</b>。
+     *                它是管理员配置，不是用户输入；{@code {prompt}} 占位符见 {@code HarnessCommand}
      */
     public record EngineCreateRequest(
             @Size(max = 64, message = "标识最长 64 字符") String id,
@@ -46,11 +50,19 @@ public final class CatalogAdminDtos {
             @Size(max = 32, message = "强调色最长 32 字符") String accent,
             List<String> protocols,
             List<String> capabilities,
-            Boolean enabled
+            Boolean enabled,
+            String kind,
+            @Size(max = 500, message = "启动命令最长 500 字符") String command
     ) {
     }
 
-    /** 局部更新引擎；只改传了的字段 */
+    /**
+     * 局部更新引擎；只改传了的字段。
+     *
+     * <p>{@code kind} / {@code command} 不传 = 不改。校验是<b>合并之后</b>做的：
+     * 把 kind 从 {@code llm} 改成 {@code cli} 却没给 command，会被拒绝 ——
+     * 而不是存成一条"看起来是 harness、跑起来报没装"的记录。
+     */
     public record EngineUpdateRequest(
             @Size(max = 80, message = "名称最长 80 字") String name,
             @Size(max = 80, message = "提供方最长 80 字") String vendor,
@@ -59,7 +71,9 @@ public final class CatalogAdminDtos {
             @Size(max = 32, message = "强调色最长 32 字符") String accent,
             List<String> protocols,
             List<String> capabilities,
-            Boolean enabled
+            Boolean enabled,
+            String kind,
+            @Size(max = 500, message = "启动命令最长 500 字符") String command
     ) {
     }
 
@@ -118,6 +132,29 @@ public final class CatalogAdminDtos {
     // ------------------------------------------------------------ 响应
 
     /**
+     * 管理端看到的引擎：在 {@link AgentDtos.AgentView} 之上多一个 {@code command}。
+     *
+     * <p>为什么单开一个类型而不是给 {@code AgentView} 加字段：{@code GET /api/agents}
+     * 是<b>登录用户</b>都能调的，而 {@code command} 里有服务器上的可执行文件名与参数
+     * —— 那是"这台机器装了什么"，不属于用户数据。管理端要能看见并改它，
+     * 普通目录不该有它。公开接口（{@code /api/public/agents}）更是只有 {@code kind}。
+     */
+    public record AdminEngineView(
+            String id, String name, String vendor, String version, String description,
+            String accent, List<String> protocols, List<String> models,
+            List<String> capabilities, boolean enabled, String kind, boolean available,
+            String command
+    ) {
+        public static AdminEngineView of(AgentDef def, List<String> compatibleModels) {
+            AgentDtos.AgentView shared = AgentDtos.AgentView.of(def, compatibleModels);
+            return new AdminEngineView(shared.id(), shared.name(), shared.vendor(),
+                    shared.version(), shared.description(), shared.accent(), shared.protocols(),
+                    shared.models(), shared.capabilities(), shared.enabled(), shared.kind(),
+                    shared.available(), def.getCommand());
+        }
+    }
+
+    /**
      * 整份目录（含停用项）。
      *
      * @param engines   全部引擎；{@code models} 字段是该引擎按协议推导出的兼容模型 id（含停用的模型）
@@ -125,7 +162,7 @@ public final class CatalogAdminDtos {
      * @param protocols 平台支持的协议清单，供前端做下拉选项
      */
     public record CatalogView(
-            List<AgentDtos.AgentView> engines,
+            List<AdminEngineView> engines,
             List<AgentDtos.ModelView> models,
             List<String> protocols
     ) {

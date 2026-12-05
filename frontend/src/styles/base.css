@@ -155,6 +155,13 @@ h1, h2, h3, h4, p { margin: 0; }
   white-space: nowrap;
 }
 .mini-tag.muted { background: transparent; border: 1px solid var(--line); color: var(--muted); }
+/* 受限模式：这条 harness 命令下发了工具白名单/权限模式/平台受限设置（见 HarnessSandbox） */
+.mini-tag.sandboxed-tag {
+  background: color-mix(in srgb, var(--moss) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--moss) 40%, transparent);
+  color: var(--moss);
+  letter-spacing: .04em;
+}
 .mini-pill {
   display: inline-flex; align-items: center; gap: 6px;
   border: 1px solid var(--line);
@@ -558,6 +565,8 @@ h1, h2, h3, h4, p { margin: 0; }
 .agent-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 20px; }
 .agent-choice { border: 1px solid var(--line); background: var(--paper-2); border-radius: 12px; padding: 15px; display: flex; gap: 11px; text-align: left; position: relative; }
 .agent-choice.active { border-color: var(--ink); }
+/* harness 没装：可选但点不动，视觉上明确区分 */
+.agent-choice.disabled { opacity: 0.5; cursor: not-allowed; }
 .agent-mark { width: 34px; height: 34px; border-radius: 8px; background: var(--agent-accent); color: var(--ink); display: grid; place-items: center; font-family: var(--mono); font-size: 11px; flex: 0 0 auto; }
 .agent-choice b { display: block; font-size: 13px; }
 .agent-choice small { display: block; font-size: 9px; color: var(--muted); margin-top: 2px; }
@@ -781,6 +790,9 @@ h1, h2, h3, h4, p { margin: 0; }
 /* ---------- agents ---------- */
 .agent-cards { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
 .agent-card { border: 1px solid var(--line); border-radius: var(--radius); background: var(--paper-2); padding: 23px; display: flex; flex-direction: column; position: relative; overflow: hidden; }
+/* 引擎没装（kind=cli 但命令解析不到）：整卡置灰，按钮点不动 */
+.agent-card-disabled { opacity: 0.55; }
+.agent-card-disabled .agent-big-mark { filter: grayscale(1); }
 .agent-card::before { content: ""; position: absolute; width: 130px; height: 130px; border-radius: 50%; right: -45px; top: -55px; background: var(--agent-accent); opacity: .15; }
 .agent-card-top { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 20px; }
 .agent-big-mark { width: 50px; height: 50px; border-radius: 12px; background: var(--agent-accent); display: grid; place-items: center; font-family: var(--mono); font-size: 16px; color: var(--ink); }

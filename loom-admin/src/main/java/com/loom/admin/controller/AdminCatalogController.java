@@ -49,14 +49,14 @@ public class AdminCatalogController {
     // ------------------------------------------------------------ 引擎
 
     @PostMapping("/engines")
-    public ApiResponse<AgentDtos.AgentView> createEngine(
+    public ApiResponse<CatalogAdminDtos.AdminEngineView> createEngine(
             @Valid @RequestBody CatalogAdminDtos.EngineCreateRequest body
     ) {
         return ApiResponse.ok(catalog.createEngine(requireAdmin(), body));
     }
 
     @PatchMapping("/engines/{id}")
-    public ApiResponse<AgentDtos.AgentView> updateEngine(
+    public ApiResponse<CatalogAdminDtos.AdminEngineView> updateEngine(
             @PathVariable String id,
             @Valid @RequestBody CatalogAdminDtos.EngineUpdateRequest body
     ) {

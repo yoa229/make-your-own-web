@@ -34,6 +34,14 @@ export interface User {
 }
 
 /**
+ * 引擎类型。
+ *
+ * - `llm`：平台自己拼提示词、直接调模型 HTTP API（不用在服务器上装任何东西）；
+ * - `cli`：起一个外部 harness 进程（`dsh` / `claude` …），由它自己读写站点目录。
+ */
+export type EngineKind = "llm" | "cli";
+
+/**
  * 引擎（Agent）。不再挂「可用模型白名单」，改成声明支持的协议。
  *
  * <p>兼容性由协议推导：引擎的 `protocols` 与模型的 `protocols` 有交集就能搭配。
@@ -51,6 +59,28 @@ export interface Agent {
   models: string[];
   capabilities: string[];
   enabled: boolean;
+  /**
+   * 怎么执行：`cli` = 真 harness 进程，`llm` = 直接调模型 API。
+   *
+   * <p>只用于展示与文案（「真 Harness」/「API 直连」），**不**决定协议兼容性。
+   */
+  kind: EngineKind;
+  /**
+   * 这台机器上能不能用。`kind='cli'` 时表示后端能否解析到启动命令 ——
+   * 解析不到就是「未安装」，界面必须置灰，不能让用户点了才报错。
+   * `kind='llm'` 恒为 true（有没有配 Key 是另一回事，见 `Model.hasApiKey`）。
+   */
+  available: boolean;
+  /**
+   * 命令里有没有下发限制参数（工具白名单 / 权限模式 / 平台受限设置）。
+   *
+   * <p>为 true 时界面显示「受限模式」角标：这个引擎的 harness <b>被关住了</b>
+   * ——只给文件工具、站外写入直接拒绝。后端还会在跑完之后核查站点目录之外有没有被改动
+   * （设置项 `harness.outside-check`），两件事互相独立。
+   *
+   * <p>可选：老响应里没有这个字段时按 false 处理，界面就不贴角标（不编造"已关住"）。
+   */
+  sandboxed?: boolean;
 }
 
 /**
@@ -79,6 +109,12 @@ export interface PublicAgent {
   capabilities: string[];
   /** 公开列表里的引擎都是启用中的；后端若带上 enabled 也认 */
   enabled?: boolean;
+  /**
+   * 引擎类型。公开接口只给 `kind`，**永远不给 `command`** —— 那是服务器上的路径与命令。
+   */
+  kind?: EngineKind;
+  /** 命令里有没有下发限制参数（工具白名单 / 权限模式 / 平台受限设置）→ 界面显示「受限模式」 */
+  sandboxed?: boolean;
 }
 
 /**
@@ -198,13 +234,6 @@ export interface SiteStatusMeta {
   tone: string;
 }
 
-/** 演示账号（`GET /api/public/demo`）。后端没配 `loom.demo-seed` 时 `data` 为 null。 */
-export interface DemoAccount {
-  email: string;
-  password: string;
-  displayName: string;
-}
-
 /**
  * 静态元数据（登录：`GET /api/meta`；未登录：`GET /api/public/meta`）。
  *
@@ -228,9 +257,19 @@ export interface Meta {
 
 /** `GET /api/admin/catalog`：管理端视图，含停用项 */
 export interface AdminCatalog {
-  engines: Agent[];
+  engines: AdminAgent[];
   models: Model[];
   protocols: string[];
+}
+
+/**
+ * 管理端目录里的引擎：比普通目录多一个 `command`。
+ *
+ * <p>只有管理员能看到启动命令（服务器上装了什么、装在哪）；普通目录与公开接口都不下发。
+ */
+export interface AdminAgent extends Agent {
+  /** 仅 `kind='cli'` 有值；`llm` 恒为 null */
+  command: string | null;
 }
 
 /** 管理端新建 / 编辑引擎的请求体（`id` 由后端生成，`models` 是推导字段不收） */
@@ -243,6 +282,15 @@ export interface AgentInput {
   protocols: string[];
   capabilities: string[];
   enabled: boolean;
+  /** `cli` = 真 harness 进程；不传时后端按 `llm` 处理 */
+  kind?: EngineKind;
+  /**
+   * 仅 `kind='cli'` 有意义：harness 启动命令，**管理员配置**。
+   *
+   * <p>`kind='cli'` 时不填会被后端拒绝；命令里可以写 `{prompt}` 表示提示词作为单个参数传入，
+   * 不写就走 stdin。改成 `llm` 时后端会把这一列清空。
+   */
+  command?: string | null;
 }
 
 /**
@@ -477,6 +525,45 @@ export interface AdminUser {
   siteCount: number;
   sessionCount: number;
   createdAt: string;
+}
+
+/**
+ * 管理员手工建用户（`POST /api/admin/users`）的请求体。
+ *
+ * <p>自助注册关掉（设置项 `registration.enabled=false`，默认就是关）之后，
+ * 这是**唯一**的开户入口，所以它的规则与自助注册完全一致：
+ * 邮箱唯一、昵称必填、密码 10-100 位。
+ *
+ * <p>两个"不传就是默认"的字段刻意写成可选，而不是必填：
+ * - `siteLimit` 不传 → 后端用设置项 `default-site-limit`（**不要**在前端编一个数字）；
+ * - `admin` 不传 → 普通用户。
+ *
+ * <p>密码是**只写**字段：后端落库前做 BCrypt 哈希，响应里没有任何密码/哈希字段。
+ */
+export interface AdminUserCreate {
+  email: string;
+  nickname: string;
+  password: string;
+  /** 站点数上限；不传则用平台默认（`default-site-limit`） */
+  siteLimit?: number;
+  /** 是否管理员；不传就是普通用户 */
+  admin?: boolean;
+}
+
+/**
+ * 管理端的一项可调设置（`GET /api/admin/settings` 的元素）。
+ *
+ * <p>值一律是字符串，类型由 `valueType`（INT / LONG / BOOLEAN / STRING）说明 ——
+ * 这是后端的存法，前端按类型解释。
+ */
+export interface AdminSetting {
+  key: string;
+  value: string;
+  valueType: string;
+  description: string | null;
+  updatedAt: string | null;
+  /** 代码里登记的默认值（手工往表里加的未知键为 null） */
+  defaultValue: string | null;
 }
 
 /**

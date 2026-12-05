@@ -1,8 +1,11 @@
 package com.loom.agent.adapter;
 
+import com.loom.agent.model.AgentDef;
 import com.loom.agent.model.ModelDef;
 import com.loom.common.api.BizException;
 import com.loom.common.api.ErrorCode;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 import java.util.HashMap;
@@ -12,10 +15,13 @@ import java.util.Map;
 /**
  * 选择适配器。
  *
- * <p>优先级：
+ * <h3>先按 {@code kind} 分派，再谈其它</h3>
  * <ol>
- *   <li>目录里的 {@code agentId} 有专门实现 → 用它；</li>
- *   <li>否则若该模型自带 API Key → 用 {@link LlmAgentAdapter} 走真实大模型；</li>
+ *   <li>{@code kind='cli'} → {@link CliAgentAdapter}（起外部 harness 进程）。
+ *       <b>命令解析不到就直接失败</b>（{@link ErrorCode#HARNESS_NOT_INSTALLED}），
+ *       绝不回退到 LLM 适配器 —— 否则"harness 没装"会伪装成"跑成功了"；</li>
+ *   <li>{@code kind='llm'} → 先看有没有按 agent id 注册的专门实现，再看
+ *       {@link LlmAgentAdapter}（模型自带 Key 才可用）；</li>
  *   <li>再否则<b>直接失败</b>。</li>
  * </ol>
  *
@@ -25,19 +31,65 @@ import java.util.Map;
 @Component
 public class AgentAdapterRegistry {
 
+    private static final Logger log = LoggerFactory.getLogger(AgentAdapterRegistry.class);
+
     private final Map<String, AgentAdapter> byId = new HashMap<>();
     private final LlmAgentAdapter llm;
+    private final CliAgentAdapter cli;
 
-    public AgentAdapterRegistry(List<AgentAdapter> adapters, LlmAgentAdapter llm) {
+    public AgentAdapterRegistry(List<AgentAdapter> adapters, LlmAgentAdapter llm, CliAgentAdapter cli) {
         this.llm = llm;
+        this.cli = cli;
         for (AgentAdapter adapter : adapters) {
+            // 两个内置适配器按 kind 派发，不参与"按 agent id 认领"的映射：
+            // 否则某天有个引擎恰好叫 "cli"，它会被误认成 CLI 适配器
+            if (LlmAgentAdapter.ADAPTER_ID.equals(adapter.id())
+                    || CliAgentAdapter.ADAPTER_ID.equals(adapter.id())) {
+                continue;
+            }
             byId.put(adapter.id(), adapter);
         }
     }
 
     /**
-     * @throws BizException {@link ErrorCode#KEY_NOT_CONFIGURED} 当既没有专门适配器、
-     *                      模型也没配 API Key
+     * 按引擎类型选适配器。
+     *
+     * @throws BizException {@link ErrorCode#HARNESS_NOT_INSTALLED} 当 {@code kind='cli'}
+     *                      但命令解析不到；{@link ErrorCode#KEY_NOT_CONFIGURED}
+     *                      当 {@code kind='llm'} 但模型没配 API Key
+     */
+    public AgentAdapter resolve(AgentDef agent, ModelDef model, String userId) {
+        String agentId = agent == null ? null : agent.getId();
+
+        if (agent != null && AgentDef.KIND_CLI.equals(agent.getKind())) {
+            if (!cli.available(agent)) {
+                throw new BizException(ErrorCode.HARNESS_NOT_INSTALLED,
+                        "引擎「" + agent.getName() + "」的 harness 未安装：命令「"
+                                + firstToken(agent.getCommand()) + "」找不到。"
+                                + "请先安装它，或让管理员改这个引擎的命令");
+            }
+            log.info("[agent] 引擎 {} 是真 harness（kind=cli），使用 CliAgentAdapter", agentId);
+            return cli;
+        }
+
+        AgentAdapter explicit = byId.get(agentId);
+        if (explicit != null) {
+            return explicit;
+        }
+        if (model != null && llm.available(userId, model)) {
+            return llm;
+        }
+        throw new BizException(ErrorCode.KEY_NOT_CONFIGURED,
+                "模型「" + (model == null ? agentId : model.getName())
+                        + "」还没有配置 API Key，请在设置页填写");
+    }
+
+    /**
+     * 老签名（只有 agentId）。
+     *
+     * <p>仅供 {@code kind='llm'} 的调用方：没有 {@link AgentDef} 就判断不了 {@code kind}，
+     * 所以这条路径<b>永远不会</b>返回 CLI 适配器。运行链路请用
+     * {@link #resolve(AgentDef, ModelDef, String)}。
      */
     public AgentAdapter resolve(String agentId, ModelDef model, String userId) {
         AgentAdapter explicit = byId.get(agentId);
@@ -50,5 +102,11 @@ public class AgentAdapterRegistry {
         throw new BizException(ErrorCode.KEY_NOT_CONFIGURED,
                 "模型「" + (model == null ? agentId : model.getName())
                         + "」还没有配置 API Key，请在设置页填写");
+    }
+
+    /** 错误信息里显示第一个 token，别把整条命令（可能很长）糊到用户脸上 */
+    private static String firstToken(String command) {
+        List<String> tokens = HarnessCommand.tokenize(command);
+        return tokens.isEmpty() ? String.valueOf(command) : tokens.get(0);
     }
 }

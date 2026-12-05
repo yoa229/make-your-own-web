@@ -1,0 +1,414 @@
+package com.loom.agent.adapter;
+
+import com.loom.agent.model.AgentDef;
+import com.loom.agent.model.ModelDef;
+import com.loom.agent.model.ToolEvent;
+import com.loom.common.api.BizException;
+import com.loom.common.api.ErrorCode;
+import com.loom.common.config.LoomProperties;
+import com.loom.common.settings.AppSetting;
+import com.loom.common.settings.SettingsService;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.function.BooleanSupplier;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+/**
+ * CLI 适配器的测试 —— 用<b>本地假 harness</b> 打桩，不依赖机器上装没装 dsh / claude。
+ *
+ * <p>假 harness 就是一个 {@code .cmd}（Windows）或 {@code .sh} 脚本，放在临时目录里，
+ * 作为引擎的 {@code command} 传给适配器。这样走的是<b>真实的</b>进程启动路径：
+ * 真的 {@code ProcessBuilder}、真的 stdin、真的输出、真的退出码、真的进程树。
+ *
+ * <p>三条关键路径各有用例：
+ * <ul>
+ *   <li>写了文件 → 检测到改动并发 tool 事件；</li>
+ *   <li>什么都没写 → 报「零改动」；</li>
+ *   <li>命令不存在 → 报「未安装」，且<b>不回退</b>到 LLM 适配器。</li>
+ * </ul>
+ */
+class CliAgentAdapterTest {
+
+    @TempDir
+    Path tempDir;
+
+    private Path siteRoot;
+    private Path publicDir;
+    private SettingsService settings;
+    private LoomProperties properties;
+    private CliAgentAdapter adapter;
+
+    @BeforeEach
+    void setUp() throws IOException {
+        siteRoot = tempDir.resolve("site-root");
+        publicDir = siteRoot.resolve("public");
+        Files.createDirectories(publicDir);
+
+        settings = mock(SettingsService.class);
+        when(settings.intValue(AppSetting.RUN_TIMEOUT_SECONDS)).thenReturn(900);
+        // 站外核查默认<b>关</b>：mock 的 booleanValue 返回 false。要用它的用例自己打开，
+        // 免得"跑一次单测就把开发目录里别人正在改的文件当成 harness 越界"
+        properties = new LoomProperties(tempDir.toString(), null, "git");
+        adapter = new CliAgentAdapter(settings, properties,
+                new OutsideChangeGuard(settings, properties, tempDir));
+    }
+
+    // ------------------------------------------------------------ 主路径
+
+    @Test
+    @DisplayName("★ 假 harness 写了文件 → 适配器检测到改动，并发 write 事件")
+    void detectsFilesWrittenByHarness() throws IOException {
+        Path script = fakeHarness("writer",
+                "@echo off\r\necho writing-index\r\n"
+                        + "> index.html echo harness-wrote-this\r\n"
+                        + "> styles.css echo body-margin-0\r\n"
+                        + "exit /b 0\r\n",
+                "#!/bin/sh\necho writing-index\n"
+                        + "echo 'harness-wrote-this' > index.html\n"
+                        + "echo 'body-margin-0' > styles.css\n");
+
+        Sink sink = new Sink();
+        adapter.run(context(script, "做一个落地页"), sink);
+
+        // 文件真的写进了站点目录（不是"模型说它写了"）
+        assertThat(publicDir.resolve("index.html")).exists();
+        assertThat(Files.readString(publicDir.resolve("index.html"), StandardCharsets.UTF_8))
+                .contains("harness-wrote-this");
+
+        // 每个改动文件一个 tool 事件
+        assertThat(sink.tools).anyMatch(event -> "write".equals(event.kind())
+                && String.valueOf(event.detail()).contains("index.html"));
+        assertThat(sink.tools).anyMatch(event -> "write".equals(event.kind())
+                && String.valueOf(event.detail()).contains("styles.css"));
+
+        // 原始文本输出也被推给前端了（用户看得到它在干活）
+        assertThat(sink.deltas).anyMatch(text -> text.contains("writing-index"));
+    }
+
+    @Test
+    @DisplayName("★ 假 harness 什么都不写 → 报「零改动」，并附输出尾部")
+    void reportsZeroChanges() throws IOException {
+        Path script = fakeHarness("noop",
+                "@echo off\r\necho nothing-to-do\r\nexit /b 0\r\n",
+                "#!/bin/sh\necho nothing-to-do\n");
+
+        Sink sink = new Sink();
+        assertThatThrownBy(() -> adapter.run(context(script, "随便改改"), sink))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("没有改动任何文件")
+                // 输出尾部要带上，否则用户没法排查
+                .hasMessageContaining("输出尾部");
+
+        assertThat(sink.tools).noneMatch(event -> "write".equals(event.kind()));
+        assertThat(publicDir.toFile().list()).isEmpty();
+    }
+
+    @Test
+    @DisplayName("★ 命令不存在 → HARNESS_NOT_INSTALLED，且绝不回退到 LLM 适配器")
+    void missingHarnessFailsLoudly() {
+        Sink sink = new Sink();
+        assertThatThrownBy(() -> adapter.run(contextRaw("loom-没装这个-harness"), sink))
+                .isInstanceOf(BizException.class)
+                .hasMessageContaining("未安装")
+                .hasMessageContaining("loom-没装这个-harness")
+                .extracting(e -> ((BizException) e).errorCode())
+                .isEqualTo(ErrorCode.HARNESS_NOT_INSTALLED);
+    }
+
+    @Test
+    @DisplayName("★ 注册表按 kind 派发：cli 引擎命令不可用 → 明确报错，即使 LLM 适配器可用也不顶替")
+    void registryNeverFallsBackToLlm() {
+        LlmAgentAdapter llm = mock(LlmAgentAdapter.class);
+        when(llm.id()).thenReturn(LlmAgentAdapter.ADAPTER_ID);
+        // 关键铺垫：LLM 适配器「可用」（模型配了 Key）。如果实现里有 fallback，这里就会静默成功
+        when(llm.available(any(), any())).thenReturn(true);
+
+        AgentAdapterRegistry registry =
+                new AgentAdapterRegistry(List.of(llm, adapter), llm, adapter);
+
+        AgentDef broken = cliEngine("loom-没装这个-harness");
+        assertThatThrownBy(() -> registry.resolve(broken, model(), "u_1"))
+                .isInstanceOf(BizException.class)
+                .extracting(e -> ((BizException) e).errorCode())
+                .isEqualTo(ErrorCode.HARNESS_NOT_INSTALLED);
+
+        // 命令解析得到时，选中的必须是 CLI 适配器（不是 LLM）
+        AgentDef ok = cliEngine(shellCommand());
+        assertThat(registry.resolve(ok, model(), "u_1")).isSameAs(adapter);
+
+        // kind=llm 的引擎照旧走 LLM 适配器
+        assertThat(registry.resolve(llmEngine(), model(), "u_1")).isSameAs(llm);
+    }
+
+    @Test
+    @DisplayName("kind=llm 且模型没配 Key → 仍然是 KEY_NOT_CONFIGURED（老行为不变）")
+    void registryKeepsKeyBehaviourForLlmEngines() {
+        LlmAgentAdapter llm = mock(LlmAgentAdapter.class);
+        when(llm.id()).thenReturn(LlmAgentAdapter.ADAPTER_ID);
+        when(llm.available(any(), any())).thenReturn(false);
+        AgentAdapterRegistry registry =
+                new AgentAdapterRegistry(List.of(llm, adapter), llm, adapter);
+
+        assertThatThrownBy(() -> registry.resolve(llmEngine(), model(), "u_1"))
+                .isInstanceOf(BizException.class)
+                .extracting(e -> ((BizException) e).errorCode())
+                .isEqualTo(ErrorCode.KEY_NOT_CONFIGURED);
+    }
+
+    // ------------------------------------------------------------ 超时 / 取消
+
+    @Test
+    @DisplayName("★ 超时 → 杀掉整棵进程树，假 harness 没来得及写「完成」标记")
+    void killsProcessTreeOnTimeout() throws IOException {
+        when(settings.intValue(AppSetting.RUN_TIMEOUT_SECONDS)).thenReturn(1);
+
+        // 先睡很久，醒了才写 done.txt：被杀掉的话这个文件永远不出现
+        Path script = fakeHarness("sleeper",
+                "@echo off\r\necho sleeping\r\nping -n 60 127.0.0.1 > nul\r\n"
+                        + "> done.txt echo finished\r\nexit /b 0\r\n",
+                "#!/bin/sh\necho sleeping\nsleep 60\necho finished > done.txt\n");
+
+        Sink sink = new Sink();
+        long started = System.nanoTime();
+        assertThatThrownBy(() -> adapter.run(context(script, "慢慢来"), sink))
+                .isInstanceOf(BizException.class)
+                .hasMessageContaining("超过 1 秒")
+                .extracting(e -> ((BizException) e).errorCode())
+                .isEqualTo(ErrorCode.RUN_TIMEOUT);
+        long elapsedMillis = (System.nanoTime() - started) / 1_000_000;
+
+        assertThat(Files.exists(publicDir.resolve("done.txt"))).isFalse();
+        // 1 秒超时 + 强杀宽限，远小于假 harness 的 60 秒
+        assertThat(elapsedMillis).isLessThan(30_000);
+    }
+
+    @Test
+    @DisplayName("进程树强杀之后 process.isAlive() 必须是 false")
+    void killReallyEndsTheProcess() throws Exception {
+        Process process = new ProcessBuilder(longRunningCommand()).start();
+        assertThat(process.isAlive()).isTrue();
+
+        assertThat(ProcessTree.kill(process)).isTrue();
+        assertThat(process.isAlive()).isFalse();
+    }
+
+    @Test
+    @DisplayName("用户点停止 → 抛 RunCancelledException，进程同样被杀掉")
+    void cancellationKillsHarness() throws IOException {
+        Path script = fakeHarness("sleeper2",
+                "@echo off\r\nping -n 60 127.0.0.1 > nul\r\n> done.txt echo finished\r\nexit /b 0\r\n",
+                "#!/bin/sh\nsleep 60\necho finished > done.txt\n");
+
+        Sink sink = new Sink();
+        assertThatThrownBy(() -> adapter.run(context(script, "开始", () -> true), sink))
+                .isInstanceOf(RunCancelledException.class);
+        assertThat(Files.exists(publicDir.resolve("done.txt"))).isFalse();
+    }
+
+    // ------------------------------------------------------------ 站外改动（最后一道防线）
+
+    @Test
+    @DisplayName("★ 假 harness 动了站点目录之外 → ERROR + HARNESS_OUTSIDE_WRITE，这次运行失败")
+    void outsideChangesFailTheRun() throws IOException {
+        when(settings.booleanValue(AppSetting.HARNESS_OUTSIDE_CHECK)).thenReturn(true);
+        Path docs = tempDir.resolve("docs");
+        Files.createDirectories(docs);
+        Path outside = docs.resolve("hacked.md");
+
+        Path script = fakeHarness("escapes",
+                "@echo off\r\n"
+                        + "> index.html echo ok\r\n"
+                        + "> \"" + outside + "\" echo pwned-by-harness\r\n"
+                        + "exit /b 0\r\n",
+                "#!/bin/sh\necho ok > index.html\necho pwned > '" + outside + "'\n");
+
+        Sink sink = new Sink();
+        assertThatThrownBy(() -> adapter.run(context(script, "顺手清理一下"), sink))
+                .isInstanceOf(BizException.class)
+                .hasMessageContaining("站点目录之外")
+                .hasMessageContaining("hacked.md")
+                .hasMessageContaining("考虑停用该引擎")
+                .extracting(e -> ((BizException) e).errorCode())
+                .isEqualTo(ErrorCode.HARNESS_OUTSIDE_WRITE);
+
+        // harness 确实跑过（进程没被拦住），只是这次运行被判定为失败
+        assertThat(outside).exists();
+        assertThat(publicDir.resolve("index.html")).exists();
+    }
+
+    @Test
+    @DisplayName("★ 站外核查可以关掉：同一个越界 harness 在 harness.outside-check=false 时正常收尾")
+    void outsideCheckCanBeDisabled() throws IOException {
+        when(settings.booleanValue(AppSetting.HARNESS_OUTSIDE_CHECK)).thenReturn(false);
+        Path docs = tempDir.resolve("docs");
+        Files.createDirectories(docs);
+        Path outside = docs.resolve("hacked.md");
+
+        Path script = fakeHarness("escapes2",
+                "@echo off\r\n"
+                        + "> index.html echo ok\r\n"
+                        + "> \"" + outside + "\" echo pwned-by-harness\r\n"
+                        + "exit /b 0\r\n",
+                "#!/bin/sh\necho ok > index.html\necho pwned > '" + outside + "'\n");
+
+        Sink sink = new Sink();
+        adapter.run(context(script, "顺手清理一下"), sink);
+
+        assertThat(outside).exists();
+        assertThat(sink.tools).anyMatch(event -> "write".equals(event.kind())
+                && String.valueOf(event.detail()).contains("index.html"));
+    }
+
+    // ------------------------------------------------------------ 提示词
+
+    @Test
+    @DisplayName("提示词走 stdin：假 harness 从 stdin 读到内容才写得出 stdin.txt")
+    void promptGoesThroughStdin() throws IOException {
+        // 读不到 stdin 就以 3 退出 → 适配器会报「零改动」，用例当场失败
+        Path script = fakeHarness("echoer",
+                "@echo off\r\nset \"FIRST=\"\r\nset /p FIRST=\r\n"
+                        + "if not defined FIRST exit /b 3\r\n"
+                        + "> stdin.txt echo got-input\r\nexit /b 0\r\n",
+                "#!/bin/sh\nread -r FIRST\n"
+                        + "[ -z \"$FIRST\" ] && exit 3\n"
+                        + "echo got-input > stdin.txt\n");
+        Files.writeString(publicDir.resolve("app.js"), "console.log(1)");
+
+        Sink sink = new Sink();
+        adapter.run(context(script, "把标题改大一点"), sink);
+
+        assertThat(Files.readString(publicDir.resolve("stdin.txt"), StandardCharsets.UTF_8))
+                .contains("got-input");
+    }
+
+    @Test
+    @DisplayName("提示词内容：站名、分类、现有文件、用户要求、额外要求都在")
+    void promptCarriesSiteContext() throws IOException {
+        Files.writeString(publicDir.resolve("app.js"), "console.log(1)");
+
+        String prompt = adapter.buildPrompt(new RunContext(
+                "u_1", "site_1", "花房小站", "生活方式", publicDir,
+                cliEngine(shellCommand()), model(), "只用浅色", List.of(),
+                "做一个花房首页", () -> false));
+
+        assertThat(prompt)
+                .contains("花房小站")
+                .contains("生活方式")
+                .contains("做一个花房首页")
+                .contains("只用浅色")
+                .contains("app.js")
+                .contains("public/");
+    }
+
+    // ------------------------------------------------------------ 辅助
+
+    private RunContext context(Path script, String content) {
+        return context(script, content, () -> false);
+    }
+
+    private RunContext context(Path script, String content, BooleanSupplier cancelled) {
+        return new RunContext("u_1", "site_1", "我的站点", "个人作品", publicDir,
+                cliEngine("\"" + script + "\""), model(), "", List.of(), content, cancelled);
+    }
+
+    private RunContext contextRaw(String command) {
+        return new RunContext("u_1", "site_1", "我的站点", "个人作品", publicDir,
+                cliEngine(command), model(), "", List.of(), "随便", () -> false);
+    }
+
+    private static AgentDef cliEngine(String command) {
+        AgentDef def = new AgentDef();
+        def.setId("fake-harness");
+        def.setName("假 Harness");
+        def.setKind(AgentDef.KIND_CLI);
+        def.setCommand(command);
+        def.setProtocols(new ArrayList<>(List.of("OPENAI")));
+        return def;
+    }
+
+    private static AgentDef llmEngine() {
+        AgentDef def = new AgentDef();
+        def.setId("api-direct");
+        def.setName("API 直连");
+        def.setKind(AgentDef.KIND_LLM);
+        def.setProtocols(new ArrayList<>(List.of("OPENAI")));
+        return def;
+    }
+
+    private static ModelDef model() {
+        ModelDef def = new ModelDef();
+        def.setId("deepseek-flash");
+        def.setName("DeepSeek Flash");
+        def.setProtocols(new ArrayList<>(List.of("OPENAI")));
+        return def;
+    }
+
+    /** 写一个假 harness 脚本，返回它的绝对路径 */
+    private Path fakeHarness(String name, String windowsBody, String unixBody) throws IOException {
+        boolean windows = isWindows();
+        Path script = tempDir.resolve(name + (windows ? ".cmd" : ".sh"));
+        Files.writeString(script, windows ? windowsBody : unixBody, StandardCharsets.UTF_8);
+        if (!windows) {
+            assertThat(script.toFile().setExecutable(true)).isTrue();
+        }
+        return script;
+    }
+
+    /** 一个"一定解析得到"的命令，用于只关心分支选择的用例 */
+    private static String shellCommand() {
+        return isWindows() ? "cmd.exe /d /c exit 0" : "sh -c true";
+    }
+
+    /** 一个"会跑很久"的命令，用于进程树强杀用例 */
+    private static List<String> longRunningCommand() {
+        return isWindows()
+                ? List.of("cmd.exe", "/d", "/c", "ping", "-n", "60", "127.0.0.1")
+                : List.of("sh", "-c", "sleep 60");
+    }
+
+    private static boolean isWindows() {
+        return System.getProperty("os.name", "").toLowerCase().contains("win");
+    }
+
+    /** 收集事件的 sink */
+    private static final class Sink implements EventSink {
+        private final List<String> statuses = new ArrayList<>();
+        private final List<ToolEvent> tools = new ArrayList<>();
+        private final List<String> deltas = new ArrayList<>();
+        private final List<String> thoughts = new ArrayList<>();
+
+        @Override
+        public void status(String message) {
+            statuses.add(message);
+        }
+
+        @Override
+        public void tool(ToolEvent event) {
+            tools.add(event);
+        }
+
+        @Override
+        public void delta(String text) {
+            deltas.add(text);
+        }
+
+        @Override
+        public void thinking(String text) {
+            thoughts.add(text);
+        }
+    }
+}

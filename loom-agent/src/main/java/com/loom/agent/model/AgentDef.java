@@ -40,6 +40,12 @@ import java.util.List;
 @TableName(value = "engines", autoResultMap = true)
 public class AgentDef implements Identifiable {
 
+    /** 直接调模型 API 的引擎（{@code LlmAgentAdapter}） */
+    public static final String KIND_LLM = "llm";
+
+    /** 启动外部 harness 进程的引擎（{@code CliAgentAdapter}） */
+    public static final String KIND_CLI = "cli";
+
     /** 业务主键，例如 {@code dsh}；由管理员或种子提供，不用数据库自增 */
     @TableId(type = IdType.INPUT)
     private String id;
@@ -73,6 +79,30 @@ public class AgentDef implements Identifiable {
     /** 能力标签：long_task / tools / vision */
     @TableField(typeHandler = CommaListTypeHandler.class)
     private List<String> capabilities = new ArrayList<>();
+
+    /**
+     * 引擎类型 —— 决定用哪个 {@link com.loom.agent.adapter.AgentAdapter}。
+     *
+     * <ul>
+     *   <li>{@link #KIND_LLM}：平台自己拼提示词、直接调模型 HTTP API（{@code LlmAgentAdapter}）；</li>
+     *   <li>{@link #KIND_CLI}：起一个外部 harness 进程，由它自己读写站点目录（{@code CliAgentAdapter}）。</li>
+     * </ul>
+     *
+     * <p>这一列不是"协议标识"的同义词：{@code protocols} 决定<b>能不能</b>配某个模型，
+     * {@code kind} 决定<b>怎么执行</b>。两者必须分开，否则"DSH 是 OpenAI 协议"
+     * 这件事会被误解成"DSH 是直接调 API 的"。
+     */
+    private String kind = KIND_LLM;
+
+    /**
+     * harness 启动命令（仅 {@link #KIND_CLI}）。
+     *
+     * <p><b>只由管理员配置</b>：它从来不是用户输入的一部分，也不会被 shell 解释
+     * （见 {@code CliAgentAdapter} 的进程装配）。命令里可以写 {@code {prompt}} 占位符，
+     * 表示"把提示词作为单独一个参数传进去"；不写则提示词走 stdin。
+     */
+    @TableField(updateStrategy = FieldStrategy.ALWAYS)
+    private String command;
 
     private boolean enabled = true;
 

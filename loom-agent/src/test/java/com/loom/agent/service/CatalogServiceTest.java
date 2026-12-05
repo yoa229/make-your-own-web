@@ -51,12 +51,39 @@ class CatalogServiceTest {
     private UserService userService;
 
     @Test
-    @DisplayName("首次启动写入种子：2 个引擎、2 个平台模型")
+    @DisplayName("首次启动写入种子：2 个真 harness + 1 个直连 API 引擎、2 个平台模型")
     void seedsDefaults() {
         assertThat(catalog.agents()).extracting(AgentDef::getId)
-                .containsExactly("dsh", "claude-code");
+                .containsExactly("dsh", "claude-code", "api-direct");
         assertThat(catalog.platformModels()).extracting(ModelDef::getId)
                 .containsExactly("deepseek-flash", "deepseek-v4-pro");
+    }
+
+    @Test
+    @DisplayName("引擎自带执行方式：两个 harness 是 cli，直连 API 是 llm 且命令为空")
+    void enginesDeclareKind() {
+        AgentDef dsh = catalog.requireAgent("dsh");
+        assertThat(dsh.getKind()).isEqualTo(AgentDef.KIND_CLI);
+        // headless 只收位置参数（没有 stdin 通道），所以种子里必须带 {prompt}
+        assertThat(dsh.getCommand()).isEqualTo("dsh --profile headless {prompt}");
+
+        AgentDef claude = catalog.requireAgent("claude-code");
+        assertThat(claude.getKind()).isEqualTo(AgentDef.KIND_CLI);
+        // ★ 收紧后的形态：只给文件工具（没有 Bash）、不弹窗即拒绝、不加载用户级 MCP、
+        //   受限权限设置由平台每轮下发（{settings} = 平台生成的临时 JSON 的路径）
+        assertThat(claude.getCommand())
+                .contains("claude -p")
+                .contains("--output-format stream-json")
+                .contains("--tools \"Read,Write,Edit,Glob,Grep\"")
+                .contains("--permission-mode dontAsk")
+                .contains("--strict-mcp-config")
+                .contains("--settings {settings}")
+                .doesNotContain("acceptEdits")
+                .doesNotContain("bypassPermissions");
+
+        AgentDef direct = catalog.requireAgent("api-direct");
+        assertThat(direct.getKind()).isEqualTo(AgentDef.KIND_LLM);
+        assertThat(direct.getCommand()).isNull();
     }
 
     @Test
@@ -104,8 +131,9 @@ class CatalogServiceTest {
                 .containsExactly("deepseek-flash", "deepseek-v4-pro");
 
         // 反向：模型视角也能查到能驱动它的引擎
+        // （api-direct 同时声明两种协议，所以它也在列表里 —— 排序仍按 sort_order）
         assertThat(catalog.agentsFor("deepseek-v4-pro")).extracting(AgentDef::getId)
-                .containsExactly("dsh", "claude-code");
+                .containsExactly("dsh", "claude-code", "api-direct");
     }
 
     @Test
@@ -324,7 +352,7 @@ class CatalogServiceTest {
         catalog.agents();
         catalog.models();
 
-        assertThat(engineMapper.selectCount(null)).isEqualTo(2);
+        assertThat(engineMapper.selectCount(null)).isEqualTo(3);
         assertThat(modelMapper.selectCount(null)).isEqualTo(2);
         assertThat(engineMapper.selectById("dsh").getName()).isEqualTo("DSH");
         assertThat(engineMapper.selectById("dsh").getCapabilities())

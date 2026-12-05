@@ -1,6 +1,7 @@
 package com.loom.user.dto;
 
 import com.fasterxml.jackson.annotation.JsonAlias;
+import com.loom.user.service.UserService;
 import jakarta.validation.constraints.Email;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
@@ -21,9 +22,31 @@ public final class UserDtos {
     public record RegisterRequest(
             @Email(message = "邮箱格式不正确") @NotBlank(message = "邮箱不能为空") String email,
             @NotBlank(message = "密码不能为空")
-            @Size(min = 10, max = 100, message = "密码长度需在 10-100 之间") String password,
+            @Size(min = UserService.MIN_PASSWORD_LENGTH, max = UserService.MAX_PASSWORD_LENGTH,
+                    message = "密码长度需在 10-100 之间") String password,
             @JsonAlias("name")
             @NotBlank(message = "昵称不能为空") @Size(max = 40, message = "昵称最长 40 字") String nickname
+    ) {
+    }
+
+    /**
+     * 修改自己的密码（{@code POST /api/auth/password}）。
+     *
+     * <p>为什么<b>要填当前密码</b>：会话不足以证明"是本人要改密码" ——
+     * 一台没锁屏的浏览器、一个被顺手借走的标签页都能带上会话。
+     * 要求当前密码，就把"改密码"重新绑回"知道旧密码的人"。
+     *
+     * <p>长度规则与注册 / 管理员建用户<b>完全同一套</b>（直接引用
+     * {@link UserService#MIN_PASSWORD_LENGTH} / {@link UserService#MAX_PASSWORD_LENGTH}），
+     * 不在这里另写一份 10 和 100。
+     *
+     * @param newPassword 新密码；与当前密码相同时由 {@code AuthService} 拒绝（400）
+     */
+    public record ChangePasswordRequest(
+            @NotBlank(message = "当前密码不能为空") String currentPassword,
+            @NotBlank(message = "新密码不能为空")
+            @Size(min = UserService.MIN_PASSWORD_LENGTH, max = UserService.MAX_PASSWORD_LENGTH,
+                    message = "密码长度需在 10-100 之间") String newPassword
     ) {
     }
 

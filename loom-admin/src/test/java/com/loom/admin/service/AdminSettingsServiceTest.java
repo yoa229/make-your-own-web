@@ -32,7 +32,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * 可调业务参数（{@code app_settings}）的集成测试。
  *
  * <p>真实 Spring 上下文 + 真 MySQL（{@code loom_test}），{@code @Transactional} 让每个用例
- * 结束时回滚 —— 包括<b>补种</b>写进去的那 8 行，所以测试库跑完还是空的。
+ * 结束时回滚 —— 包括<b>补种</b>写进去的那 10 行，所以测试库跑完还是空的。
  *
  * <p>盯住五件事：
  * <ol>
@@ -78,8 +78,8 @@ class AdminSettingsServiceTest {
     // ------------------------------------------------------------ 种子
 
     @Test
-    @DisplayName("★ 8 项种子：键名、类型、默认值都对，模型输出上限默认 65536")
-    void seedsAllEightSettings() {
+    @DisplayName("★ 10 项种子：键名、类型、默认值都对，模型输出上限默认 65536，自助注册默认关闭")
+    void seedsAllSettings() {
         List<AdminDtos.SettingView> views = service.list();
 
         assertThat(views).extracting(AdminDtos.SettingView::key).containsExactly(
@@ -88,9 +88,13 @@ class AdminSettingsServiceTest {
                 "model.connect-timeout-seconds",
                 "free-token-quota",
                 "run-timeout-seconds",
+                // 外部 harness 的站外改动核查（默认开；开发时可关）
+                "harness.outside-check",
                 "max-site-files",
                 "max-site-size-mb",
-                "default-site-limit");
+                "default-site-limit",
+                // 自助注册开关（默认关：账号由管理员创建）
+                "registration.enabled");
 
         AdminDtos.SettingView output = views.get(0);
         assertThat(output.value()).isEqualTo("65536");
@@ -100,8 +104,15 @@ class AdminSettingsServiceTest {
         assertThat(output.updatedAt()).isNotBlank();
 
         assertThat(views).extracting(AdminDtos.SettingView::value).containsExactly(
-                "65536", "300", "15", "500000", "900", "1000", "50", "2");
+                "65536", "300", "15", "500000", "900", "true", "1000", "50", "2", "false");
         assertThat(views.get(3).valueType()).isEqualTo("LONG");
+
+        // 自助注册这一项：BOOLEAN、默认 false，而且说明里必须写清"关闭后账号由管理员创建"，
+        // 否则管理员在后台只会看到一个叫 registration.enabled 的开关，不知道该不该关
+        AdminDtos.SettingView registration = views.get(9);
+        assertThat(registration.valueType()).isEqualTo("BOOLEAN");
+        assertThat(registration.defaultValue()).isEqualTo("false");
+        assertThat(registration.description()).contains("管理员");
     }
 
     @Test
@@ -111,7 +122,7 @@ class AdminSettingsServiceTest {
         assertThat(settings.intValue(AppSetting.MAX_SITE_FILES)).isEqualTo(7);
 
         assertThat(settings.seedMissing())
-                .as("8 项都在库里，补种不该插入任何一行")
+                .as("10 项都在库里，补种不该插入任何一行")
                 .isZero();
         assertThat(settings.intValue(AppSetting.MAX_SITE_FILES)).isEqualTo(7);
 
@@ -157,7 +168,7 @@ class AdminSettingsServiceTest {
         // 失败之后库里那项仍是默认值：校验发生在落库之前
         assertThat(settings.intValue(AppSetting.MAX_SITE_FILES)).isEqualTo(1000);
 
-        // 8 项里没有 BOOLEAN，所以布尔校验直接在类型上验证（词表一样的两条分支）
+        // BOOLEAN 类型的词表（harness.outside-check / registration.enabled 两项都是它）
         assertThat(SettingType.BOOLEAN.normalize("k", "TRUE")).isEqualTo("true");
         assertThat(SettingType.BOOLEAN.normalize("k", "false")).isEqualTo("false");
         assertThatThrownBy(() -> SettingType.BOOLEAN.normalize("k", "maybe"))

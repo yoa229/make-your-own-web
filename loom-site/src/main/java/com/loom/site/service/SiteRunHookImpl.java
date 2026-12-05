@@ -83,4 +83,16 @@ public class SiteRunHookImpl implements SiteRunHook {
     public void onRunFailed(String siteId, String reason) {
         log.warn("[site] 站点 {} 的 Agent 运行失败: {}", siteId, reason);
     }
+
+    /**
+     * 站名 + 分类 —— {@code cli} 引擎拼提示词用。
+     *
+     * <p>只读、失败即 null：拿不到站点信息不该让一次运行跑不起来。
+     */
+    @Override
+    public SiteRunHook.SiteBrief siteBrief(String siteId) {
+        return siteService.findById(siteId)
+                .map(site -> new SiteRunHook.SiteBrief(site.getName(), site.getCategory()))
+                .orElse(null);
+    }
 }

@@ -1,7 +1,6 @@
 package com.loom.web;
 
 import com.loom.agent.service.Protocols;
-import com.loom.config.DemoAccountProperties;
 import com.loom.site.model.SiteStatus;
 
 import java.util.Arrays;
@@ -72,15 +71,14 @@ public final class MetaDtos {
     }
 
     /**
-     * 演示账号。
+     * 演示账号 —— <b>已删除</b>。
      *
-     * <p>只在 {@code loom.demo-seed=true} 时存在；关掉种子时公开演示接口返回 {@code null}，
-     * 登录页就<b>不显示</b>这个入口 —— 不编一组假凭据出来。
+     * <p>原来这里有个 {@code DemoAccountView(email, password, displayName)}，
+     * 通过 {@code GET /api/public/demo} 把<b>明文的管理员密码</b>发给任何未登录的调用方。
+     * 登录页不再展示它之后，这个形状就没有消费者了，于是连同接口一起删除：
+     * 凭据不该出现在任何未登录可访问的响应里。
+     *
+     * <p>首启管理员由 {@code LOOM_DEMO_EMAIL} / {@code LOOM_DEMO_PASSWORD} 指定，
+     * 登录后立刻在设置页改密码。
      */
-    public record DemoAccountView(String email, String password, String displayName) {
-
-        public static DemoAccountView of(DemoAccountProperties demo) {
-            return new DemoAccountView(demo.demoEmail(), demo.demoPassword(), demo.demoDisplayName());
-        }
-    }
 }

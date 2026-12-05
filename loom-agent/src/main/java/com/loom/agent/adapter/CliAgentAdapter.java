@@ -1,0 +1,557 @@
+package com.loom.agent.adapter;
+
+import com.loom.agent.model.AgentDef;
+import com.loom.agent.model.ChatMessage;
+import com.loom.agent.model.ToolEvent;
+import com.loom.common.api.BizException;
+import com.loom.common.api.ErrorCode;
+import com.loom.common.config.LoomProperties;
+import com.loom.common.settings.AppSetting;
+import com.loom.common.settings.SettingsService;
+import com.loom.common.util.IdGen;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Component;
+
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayDeque;
+import java.util.Deque;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+
+/**
+ * 真正的 harness 适配器：起一个外部进程，让它自己读写站点目录。
+ *
+ * <h3>它和 {@link LlmAgentAdapter} 的根本区别</h3>
+ * LLM 适配器是"平台拼提示词 → 模型回文本 → 平台解析文件块 → 平台落盘"，
+ * 文件是<b>平台</b>写的。这个适配器相反：平台只给一个工作目录，文件由
+ * harness（{@code dsh} / {@code claude} …）自己写，平台事后<b>检查</b>写了什么。
+ * 于是"模型说它写了"不再等于"文件真的变了" —— 这正是 {@link WorkspaceDiff} 存在的意义。
+ *
+ * <h3>进程装配</h3>
+ * <ul>
+ *   <li>工作目录 = 站点 {@code public/}，harness 直接往里写
+ *       （<b>注意</b>：cwd 只是"从哪儿开始"，<b>不是</b>沙箱 —— 沙箱靠下面两条）；</li>
+ *   <li>提示词 = 用户这句话 + 站名 / 分类 / 现有文件清单，<b>通过 stdin 传入</b>（或占位符参数，见 {@link HarnessCommand}）；</li>
+ *   <li>命令里写了 {@code {settings}} 时，平台每轮生成一份受限的 settings JSON
+ *       （{@link HarnessSandbox}）并把<b>路径</b>交给 harness：工具白名单 + {@code dontAsk}
+ *       = 不弹窗即拒绝，站外写入被 harness 自己挡掉；</li>
+ *   <li>{@code stderr} 合并进 {@code stdout}：harness 的报错往往写在 stderr，
+ *       而失败时用户最需要看到的恰恰是它；</li>
+ *   <li>命令只来自管理员配置的 {@code engines.command}，<b>绝不</b>由用户输入拼成。</li>
+ * </ul>
+ *
+ * <h3>收尾的四条判定</h3>
+ * <ol>
+ *   <li>超时（{@code run-timeout-seconds}）→ 杀掉<b>整棵进程树</b>，抛 {@link ErrorCode#RUN_TIMEOUT}；</li>
+ *   <li>用户点停止 → 同样杀树，抛 {@link RunCancelledException}；</li>
+ *   <li><b>站点目录之外被动过</b> → {@link OutsideChangeGuard} 记 ERROR 日志并抛
+ *       {@link ErrorCode#HARNESS_OUTSIDE_WRITE}。</li>
+ *   <li>正常结束但 {@code public/} <b>一个文件都没动</b> → 报错并附上输出尾部。
+ *       这条最重要：否则用户会看到"成功了"却什么都没变，然后去怀疑模型。</li>
+ * </ol>
+ */
+@Component
+public class CliAgentAdapter implements AgentAdapter {
+
+    private static final Logger log = LoggerFactory.getLogger(CliAgentAdapter.class);
+
+    /** 注册表按 {@code kind} 派发；这个 id 只用于日志与断言 */
+    public static final String ADAPTER_ID = "cli";
+
+    /** 失败时回贴多少字输出（够看清一行 EPERM / 登录提示，又不会把 SSE 撑爆） */
+    private static final int TAIL_CHARS = 3000;
+
+    /** 提示词里最多列多少个现有文件 */
+    private static final int MAX_LISTED_FILES = 40;
+
+    /** 提示词里最多带多少条历史 */
+    private static final int MAX_HISTORY = 6;
+
+    /** 进度心跳的间隔：harness 长时间不吭声时，让用户看到"还活着" */
+    private static final long HEARTBEAT_MILLIS = 2000;
+
+    private final SettingsService settings;
+    private final LoomProperties properties;
+    private final OutsideChangeGuard guard;
+    private final HarnessOutputParser parser = new HarnessOutputParser();
+
+    public CliAgentAdapter(SettingsService settings, LoomProperties properties, OutsideChangeGuard guard) {
+        this.settings = settings;
+        this.properties = properties;
+        this.guard = guard;
+    }
+
+    @Override
+    public String id() {
+        return ADAPTER_ID;
+    }
+
+    /** 命令解析得到才算"装了"；解析不到时界面置灰，运行时明确报错，绝不回退到 LLM 适配器 */
+    public boolean available(AgentDef agent) {
+        return agent != null && HarnessCommand.available(agent.getCommand());
+    }
+
+    @Override
+    public void run(RunContext context, EventSink sink) {
+        AgentDef agent = context.agent();
+        String command = agent == null ? null : agent.getCommand();
+        if (command == null || command.isBlank()) {
+            throw new BizException(ErrorCode.HARNESS_NOT_INSTALLED,
+                    "引擎「" + (agent == null ? "?" : agent.getName()) + "」没有配置 harness 启动命令，"
+                            + "请管理员在后台补上");
+        }
+        Path executable = HarnessCommand.executableToken(command);
+        if (executable == null) {
+            // 明确说清"没装"，并带上命令本身 —— 不要回退到直接调模型，那会变成一次
+            // 悄悄花掉 key 的钱、还假装是 harness 干的运行
+            throw new BizException(ErrorCode.HARNESS_NOT_INSTALLED,
+                    "引擎「" + agent.getName() + "」的 harness 未安装：命令「"
+                            + firstToken(command) + "」找不到。请先安装它，或让管理员改这个引擎的命令");
+        }
+
+        Path publicDir = context.publicDir();
+        Path siteRoot = publicDir.getParent() == null ? publicDir : publicDir.getParent();
+        try {
+            Files.createDirectories(publicDir);
+        } catch (IOException e) {
+            throw new IllegalStateException("无法创建站点目录: " + e.getMessage(), e);
+        }
+
+        String prompt = buildPrompt(context);
+        // 单次运行超时（app_settings 的 run-timeout-seconds）。下限 1 秒而不是 30 秒：
+        // 这个值就是"管理员允许这个 harness 跑多久"，短任务配一个短超时是合法的
+        long timeoutSeconds = Math.max(1, settings.intValue(AppSetting.RUN_TIMEOUT_SECONDS));
+
+        // 命令里写了 {settings} 就说明这个 harness 认 settings 文件：平台下发受限权限配置。
+        // 内容见 HarnessSandbox（工具禁用清单 + dontAsk），传的是<b>路径</b>不是 JSON 本身。
+        Path settingsFile = settingsFileFor(command, agent);
+
+        // 启动前后各拍一次快照：差集才是"这一轮"改的文件（之前几轮可能留着未提交的改动）
+        String gitExe = properties.gitExe();
+        WorkspaceDiff.Snapshot before = WorkspaceDiff.capture(siteRoot, publicDir, gitExe);
+        // 站外快照（最后一道防线）：项目根的 git 状态 / 源码树 mtime，见 OutsideChangeGuard
+        OutsideChangeGuard.Snapshot outsideBefore = guard.snapshot();
+        if (outsideBefore != null && outsideBefore.entries().isEmpty()) {
+            // 被监视的根上没有 .git、也没有那几个源码目录（例如服务的工作目录被改成了 "/"）：
+            // 这一轮"站外核查"其实等于没生效 —— 说出来，别让人以为防线还在
+            log.warn("[agent] 站外核查没找到可观察的对象（被监视的根 {} 上既没有 .git 也没有源码目录），"
+                    + "这一轮只有 harness 自己的权限在拦", guard.projectRoot());
+        }
+
+        sink.status("正在启动 " + agent.getName() + " harness");
+        log.info("[agent] 启动 harness：engine={} cwd={} command={} timeout={}s sandbox={}",
+                agent.getId(), publicDir, command, timeoutSeconds, settingsFile != null);
+        if (settingsFile != null) {
+            sink.tool(event("sandbox", "受限沙箱模式",
+                    "只给文件工具（无 Bash / 无网络）；站外写入由 harness 拒绝，平台跑完再核一遍",
+                    60));
+        }
+
+        ProcessBuilder builder;
+        try {
+            builder = HarnessCommand.processBuilder(command, prompt, settingsFile, publicDir);
+        } catch (RuntimeException e) {
+            throw new BizException(ErrorCode.HARNESS_NOT_INSTALLED,
+                    "引擎「" + agent.getName() + "」的 harness 启动失败：" + e.getMessage());
+        }
+
+        Process process;
+        try {
+            process = builder.start();
+        } catch (IOException e) {
+            throw new BizException(ErrorCode.HARNESS_NOT_INSTALLED,
+                    "引擎「" + agent.getName() + "」的 harness 无法启动（" + firstToken(command)
+                            + "）：" + e.getMessage());
+        }
+        log.info("[agent] harness 已启动 pid={}", process.pid());
+        sink.tool(event("run", "启动 harness", agent.getName() + " · pid " + process.pid(), 60));
+
+        AtomicBoolean timedOut = new AtomicBoolean(false);
+        AtomicReference<String> cancelReason = new AtomicReference<>();
+        Thread watchdog = watchdog(process, context, timeoutSeconds, timedOut, cancelReason);
+        watchdog.start();
+
+        Capture capture = new Capture(sink, context);
+        // stdin 交给虚拟线程：提示词可能比管道缓冲区大，而 harness 也可能在读完 stdin 之前
+        // 先往里写 —— 同一个线程先写完再读会有互相等死的可能
+        Thread stdinPump = Thread.ofVirtual().name("harness-stdin")
+                .start(() -> writePrompt(process, command, prompt));
+
+        int exit;
+        try {
+            try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    capture.line(line);
+                }
+            } catch (IOException e) {
+                log.debug("[agent] 读取 harness 输出中断: {}", e.getMessage());
+            }
+            exit = process.waitFor();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            ProcessTree.kill(process);
+            throw new RunCancelledException();
+        } catch (RuntimeException | Error e) {
+            // 读输出时被取消（RunCancelledException）或任何意外：先确保进程树没了再往上抛
+            ProcessTree.kill(process);
+            throw e;
+        } finally {
+            watchdog.interrupt();
+            stdinPump.interrupt();
+        }
+        log.info("[agent] harness 结束 pid={} exit={} timedOut={} cancelled={}",
+                process.pid(), exit, timedOut.get(), cancelReason.get() != null);
+        // 进程已经结束，受限设置文件可以立刻删掉（异常路径靠 deleteOnExit 兜底）
+        HarnessSandbox.delete(settingsFile);
+
+        if (timedOut.get()) {
+            throw new BizException(ErrorCode.RUN_TIMEOUT,
+                    "harness 运行超过 " + timeoutSeconds + " 秒，已终止整棵进程树。它的输出尾部：\n"
+                            + capture.tail());
+        }
+        if (cancelReason.get() != null) {
+            throw new RunCancelledException();
+        }
+
+        // 最后一道防线：这一轮有没有动到站点目录之外的东西
+        checkOutsideChanges(outsideBefore, agent);
+
+        WorkspaceDiff.Snapshot after = WorkspaceDiff.capture(siteRoot, publicDir, gitExe);
+        List<String> changed = WorkspaceDiff.changed(before, after);
+        if (changed.isEmpty()) {
+            // 注意：这里不能用 exit code 判断成败 —— harness 正常退出也可能什么都没写
+            throw new IllegalStateException("harness 运行结束但没有改动任何文件（退出码 " + exit
+                    + "），这次改动没有生效。它的输出尾部：\n" + capture.tail());
+        }
+
+        int written = 0;
+        for (String path : changed) {
+            boolean exists = WorkspaceDiff.exists(publicDir, path);
+            String detail = path + (exists ? " · " + size(publicDir.resolve(path)) + " 字节" : " · 已删除");
+            sink.tool(event("write", exists ? "harness 写入文件" : "harness 删除文件", detail, 180));
+            if (exists) {
+                written++;
+            }
+        }
+        sink.tool(event("check", "产物检查",
+                changed.size() + " 个文件的改动已确认（git / 目录快照比对）", 90));
+
+        String reply = capture.replyText();
+        if (reply.isBlank()) {
+            // harness 一句话都没说（有的只在文件里干活）：替它总结一句，用户才知道发生了什么
+            reply = "改好了，这一轮" + (written > 0 ? "写入 " + written + " 个文件" : "删除了文件")
+                    + "：\n" + String.join("\n", changed.stream().map(p -> "· " + p).toList())
+                    + "\n\n右侧预览已刷新；满意的话可以点右上角「发布」。";
+            sink.delta(reply);
+        }
+        if (exit != 0) {
+            // 有产物就保住：退出码非零可能是收尾步骤失败，而不是"什么都没做成"
+            String note = "\n\n（注意：harness 退出码是 " + exit + "，但它确实改动了文件，"
+                    + "所以这次改动被保留了；输出尾部供排查：\n" + capture.tail() + "）";
+            sink.delta(note);
+            reply += note;
+            log.warn("[agent] harness 退出码 {} 但产出了 {} 个文件的改动", exit, written);
+        }
+        log.info("[agent] CLI 适配器完成：engine={} 改动 {} 个文件 exit={}",
+                agent.getId(), changed.size(), exit);
+    }
+
+    // ------------------------------------------------------------ 站外防护
+
+    /**
+     * 生成这一轮交给 harness 的受限 settings 文件（命令里没有 {@code {settings}} 就是 null）。
+     *
+     * <p>写文件而不是把 JSON 塞进命令行：JSON 经 shell 转一手就会被改成
+     * {@code Invalid JSON provided to --settings}（实测）。传路径则与引号、空格全部无关。
+     */
+    private Path settingsFileFor(String command, AgentDef agent) {
+        if (!HarnessCommand.tokenize(command).contains(HarnessCommand.SETTINGS_PLACEHOLDER)) {
+            return null;
+        }
+        Path file;
+        try {
+            file = HarnessSandbox.writeSettings();
+        } catch (IOException e) {
+            throw new IllegalStateException("无法生成 harness 受限设置文件: " + e.getMessage(), e);
+        }
+        file.toFile().deleteOnExit();
+        if (!HarnessSandbox.commandLineSafe(file.toString())) {
+            // 临时目录路径里带 & % ! ^ " 时，这条命令要经过 .cmd 外壳（claude.cmd 就是），
+            // cmd.exe 会把路径重排 —— 与其赌，不如当场说清楚
+            HarnessSandbox.delete(file);
+            throw new BizException(ErrorCode.HARNESS_NOT_INSTALLED,
+                    "系统临时目录「" + file.getParent() + "」含有不能让 cmd.exe 原样传递的字符"
+                            + "（& % ! ^ \"），无法把受限设置文件的路径安全地交给引擎「"
+                            + agent.getName() + "」；请把临时目录换成一个普通路径");
+        }
+        log.info("[agent] 本轮受限设置：engine={} settings={}", agent.getId(), file);
+        return file;
+    }
+
+    /**
+     * 站点目录之外被改动 → ERROR 日志 + 这次运行失败。
+     *
+     * <p>这是<b>最后一道防线</b>：它不阻止（进程已经跑完了），但必须发现。
+     * 关掉 {@code harness.outside-check} 时 {@code before} 为 null，这里什么都不做。
+     */
+    private void checkOutsideChanges(OutsideChangeGuard.Snapshot before, AgentDef agent) {
+        if (before == null) {
+            return;
+        }
+        List<String> touched = guard.changed(before, guard.snapshot());
+        if (touched.isEmpty()) {
+            return;
+        }
+        log.error("[agent] ★ 外部 harness 修改了站点目录之外的文件：engine={} root={} files=[{}]",
+                agent.getId(), guard.projectRoot(), String.join(",", touched));
+        throw new BizException(ErrorCode.HARNESS_OUTSIDE_WRITE,
+                "外部 harness 修改了站点目录之外的文件：" + OutsideChangeGuard.describe(touched)
+                        + "。请检查并考虑停用该引擎；如果是你自己同时在改代码造成的误报，"
+                        + "可以把设置项 " + AppSetting.HARNESS_OUTSIDE_CHECK.key() + " 关掉");
+    }
+
+    // ------------------------------------------------------------ 提示词
+
+    /**
+     * 站名 / 分类 / 现有文件清单 + 用户这句话。
+     *
+     * <p><b>不做</b>文件块格式约束：harness 有它自己的工具（读文件、写文件），
+     * 平台不再要求它吐 {@code <<<FILE index.html>>>}。这正是两种引擎的分水岭。
+     */
+    String buildPrompt(RunContext context) {
+        StringBuilder prompt = new StringBuilder();
+        prompt.append("你在「织站」里为用户维护一个静态网站。\n");
+        prompt.append("当前工作目录就是这个站点的产物目录（public/），请直接在这里创建/修改文件。\n\n");
+
+        if (context.siteName() != null && !context.siteName().isBlank()) {
+            prompt.append("站点名：").append(context.siteName()).append('\n');
+        }
+        if (context.siteCategory() != null && !context.siteCategory().isBlank()) {
+            prompt.append("分类：").append(context.siteCategory()).append('\n');
+        }
+        prompt.append('\n');
+
+        List<String> existing = listFiles(context.publicDir());
+        if (existing.isEmpty()) {
+            prompt.append("当前站点还是空的，请从零开始。\n\n");
+        } else {
+            prompt.append("当前已有的文件：\n");
+            for (String file : existing) {
+                prompt.append("· ").append(file).append('\n');
+            }
+            prompt.append('\n');
+        }
+
+        if (context.systemPrompt() != null && !context.systemPrompt().isBlank()) {
+            prompt.append("额外要求：\n").append(context.systemPrompt()).append("\n\n");
+        }
+
+        List<ChatMessage> history = context.history();
+        if (history != null && !history.isEmpty()) {
+            prompt.append("之前聊过：\n");
+            int from = Math.max(0, history.size() - MAX_HISTORY);
+            for (ChatMessage message : history.subList(from, history.size())) {
+                String content = message.getContent() == null ? "" : message.getContent();
+                prompt.append(ChatMessage.ROLE_USER.equals(message.getRole()) ? "用户：" : "你：")
+                        .append(content.length() > 400 ? content.substring(0, 400) + "…" : content)
+                        .append('\n');
+            }
+            prompt.append('\n');
+        }
+
+        prompt.append("硬性约束：\n");
+        prompt.append("1. 只产出静态资源（HTML / CSS / JavaScript / SVG），不要服务端代码；\n");
+        prompt.append("2. 入口是 index.html，样式 styles.css，脚本 app.js，全部相对路径引用；\n");
+        prompt.append("3. 页面要响应式，360px 宽度下也成立；\n");
+        prompt.append("4. 只改这个目录里的文件。\n\n");
+
+        prompt.append("这次的要求：\n").append(context.userContent()).append('\n');
+        return prompt.toString();
+    }
+
+    private List<String> listFiles(Path publicDir) {
+        if (!Files.isDirectory(publicDir)) {
+            return List.of();
+        }
+        try (var walk = Files.walk(publicDir)) {
+            return walk.filter(Files::isRegularFile)
+                    .map(path -> publicDir.relativize(path).toString().replace('\\', '/'))
+                    .sorted()
+                    .limit(MAX_LISTED_FILES)
+                    .toList();
+        } catch (IOException e) {
+            log.warn("[agent] 列站点文件失败: {}", e.getMessage());
+            return List.of();
+        }
+    }
+
+    // ------------------------------------------------------------ 进程
+
+    /** 提示词进 stdin（默认）或作为参数（命令里写了 {@code {prompt}}），随后关闭 stdin */
+    private void writePrompt(Process process, String command, String prompt) {
+        boolean inline = HarnessCommand.supportsPromptArgument(command);
+        if (inline) {
+            return;
+        }
+        try (OutputStream stdin = process.getOutputStream()) {
+            stdin.write(prompt.getBytes(StandardCharsets.UTF_8));
+            stdin.flush();
+        } catch (IOException e) {
+            // harness 不读 stdin 就退出时这里必然断管：不是错误，输出会告诉我们真相
+            log.debug("[agent] 写入 harness stdin 失败: {}", e.getMessage());
+        }
+    }
+
+    /**
+     * 看门狗：超时或用户取消时杀掉整棵进程树。
+     *
+     * <p>为什么用轮询而不是 {@code process.waitFor(timeout)}：还要同时盯取消信号。
+     * 轮询间隔 200ms，对一个动辄几分钟的运行来说可以忽略。
+     */
+    private Thread watchdog(
+            Process process, RunContext context, long timeoutSeconds,
+            AtomicBoolean timedOut, AtomicReference<String> cancelReason
+    ) {
+        Thread thread = new Thread(() -> {
+            long deadline = System.nanoTime() + timeoutSeconds * 1_000_000_000L;
+            try {
+                while (process.isAlive()) {
+                    if (context.isCancelled()) {
+                        cancelReason.set("cancelled");
+                        ProcessTree.kill(process);
+                        return;
+                    }
+                    if (System.nanoTime() >= deadline) {
+                        timedOut.set(true);
+                        ProcessTree.kill(process);
+                        return;
+                    }
+                    Thread.sleep(200);
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }, "harness-watchdog");
+        thread.setDaemon(true);
+        return thread;
+    }
+
+    // ------------------------------------------------------------ 输出
+
+    /** 收 harness 的输出：一边推事件，一边留一份尾部给失败时回贴 */
+    private final class Capture implements HarnessOutputParser.Listener {
+
+        private final EventSink sink;
+        private final RunContext context;
+        private final StringBuilder reply = new StringBuilder();
+        private final Deque<String> tail = new ArrayDeque<>();
+        private int tailChars;
+        private long lastHeartbeat = System.currentTimeMillis();
+        private String currentFile;
+
+        private Capture(EventSink sink, RunContext context) {
+            this.sink = sink;
+            this.context = context;
+        }
+
+        private void line(String raw) {
+            remember(raw);
+            parser.line(raw, this);
+            heartbeat();
+            if (context.isCancelled()) {
+                // 单个耗时步骤的检查点：真正的终止由看门狗做
+                throw new RunCancelledException();
+            }
+        }
+
+        private void remember(String raw) {
+            if (raw == null || raw.isBlank()) {
+                return;
+            }
+            tail.addLast(raw);
+            tailChars += raw.length() + 1;
+            while (tailChars > TAIL_CHARS * 2 && !tail.isEmpty()) {
+                tailChars -= tail.removeFirst().length() + 1;
+            }
+        }
+
+        private void heartbeat() {
+            long now = System.currentTimeMillis();
+            if (now - lastHeartbeat < HEARTBEAT_MILLIS) {
+                return;
+            }
+            lastHeartbeat = now;
+            sink.status(currentFile == null
+                    ? "harness 正在运行"
+                    : "harness 正在处理 " + currentFile);
+        }
+
+        @Override
+        public void thinking(String text) {
+            sink.thinking(text);
+        }
+
+        @Override
+        public void text(String text) {
+            reply.append(text);
+            sink.delta(text);
+        }
+
+        @Override
+        public void tool(String kind, String title, String detail) {
+            if ("write".equals(kind) && detail != null && !detail.isBlank()) {
+                currentFile = detail;
+            }
+            sink.tool(new ToolEvent(IdGen.of("e"), kind, title, detail, "done", 60));
+        }
+
+        @Override
+        public void usage(int totalTokens) {
+            sink.usage(totalTokens);
+        }
+
+        private String replyText() {
+            return reply.toString().strip();
+        }
+
+        /** 给用户排查用的输出尾部（只保留最后 {@link #TAIL_CHARS} 字） */
+        private String tail() {
+            StringBuilder builder = new StringBuilder();
+            for (String line : tail) {
+                builder.append(line).append('\n');
+            }
+            String text = builder.toString();
+            return text.length() <= TAIL_CHARS
+                    ? text : "…（前略）\n" + text.substring(text.length() - TAIL_CHARS);
+        }
+    }
+
+    // ------------------------------------------------------------ 辅助
+
+    private static String firstToken(String command) {
+        List<String> tokens = HarnessCommand.tokenize(command);
+        return tokens.isEmpty() ? command : tokens.get(0);
+    }
+
+    private static String size(Path path) {
+        try {
+            return String.valueOf(Files.size(path));
+        } catch (IOException e) {
+            return "?";
+        }
+    }
+
+    private static ToolEvent event(String kind, String title, String detail, int duration) {
+        return new ToolEvent(IdGen.of("e"), kind, title, detail, "done", duration);
+    }
+}

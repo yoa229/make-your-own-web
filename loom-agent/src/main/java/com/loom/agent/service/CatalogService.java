@@ -368,27 +368,68 @@ public class CatalogService {
     }
 
     /**
-     * 内置引擎：只声明协议，不声明能带哪些模型。
+     * 内置引擎：声明协议 + 声明<b>怎么执行</b>（{@code kind}）。
      *
-     * <p>这里<b>只放真实存在的引擎</b>，而且协议各认一种：
+     * <p>这里<b>只放真实存在的引擎</b>：
      * <ul>
-     *   <li>{@code dsh} = DeepSeek Harness，只用 OpenAI 兼容协议；</li>
-     *   <li>{@code claude-code} = Claude Code，只用 Anthropic Messages 协议。</li>
+     *   <li>{@code dsh} = DeepSeek Harness，{@code kind=cli}，起
+     *       {@code dsh --profile headless {prompt}} 一次性执行。
+     *       headless 的<b>任务只收位置参数</b>（{@code argument("[task...]")}，
+     *       没有 stdin 通道，缺任务直接报 usage 错并退出 1），所以这里必须写 {@code {prompt}}。
+     *       {@code dsh} 在 Windows 上是个 {@code .cmd} 外壳，而 {@code {prompt}} 进 {@code cmd.exe}
+     *       就是命令注入（实测：提示词里一个 {@code "} 就能续上任意命令），
+     *       所以 {@link HarnessCommand} 会先解析外壳里的真实目标（{@code node …\bin.js}）
+     *       再直接启动，参数不经过任何 shell；</li>
+     *   <li>{@code claude-code} = Claude Code，{@code kind=cli}，起
+     *       {@code claude -p --output-format stream-json --verbose --tools "…" --permission-mode dontAsk}。
+     *       {@code -p/--print} 是非交互模式，{@code stream-json} 让适配器能解析出 tool 事件；
+     *       <b>四个限制杠杆</b>（都实测过）：
+     *       <ul>
+     *         <li>{@code --tools} 白名单只留 {@code Read,Write,Edit,Glob,Grep}
+     *             —— 没有 Bash，就没有 {@code whoami} / {@code rm}；</li>
+     *         <li>{@code --permission-mode dontAsk} 不弹窗，凡是需要授权的动作
+     *             <b>直接拒绝</b>（工作目录之外的读写、网络、任务派发都在此列）；</li>
+     *         <li>{@code --strict-mcp-config} 且不给 {@code --mcp-config}
+     *             → 用户级 MCP 服务器一个都不加载（否则一个 filesystem MCP 就能绕开上面两条）；</li>
+     *         <li>{@code --settings {settings}}：平台每轮生成受限权限 JSON，
+     *             把 {@code Bash} / {@code WebFetch} / {@code WebSearch} / {@code Task} 等写进
+     *             {@code permissions.deny}，作为白名单之外的第二把锁（见 {@code HarnessSandbox}）。</li>
+     *       </ul>
+     *       提示词走 stdin（不用 {@code {prompt}}）：提示词比命令行长得多，而且能顺带避开 cmd.exe；</li>
+     *   <li>{@code api-direct} = 平台自己调模型 API，{@code kind=llm}。
+     *       它<b>不需要</b>机器上装任何 harness —— 两个 CLI 引擎都不可用时，
+     *       用户仍然能建站；这也是"引擎可以换"这件事的兜底路径。</li>
      * </ul>
-     * 两个引擎的协议集合不同，正好验证"引擎声明协议、模型声明协议、交集即兼容"。
+     *
+     * <p>前两个引擎的 {@code command} 都是<b>管理员可改</b>的普通列：
+     * 机器上装的是哪个版本、装在哪，只有管理员知道。代码里的种子只提供一份能跑的默认值。
+     * <b>改小它很容易，改大它要想清楚</b>：把 {@code --tools} 换成 {@code default}、
+     * 或把 {@code dontAsk} 换成 {@code acceptEdits}，等于把整台机器交出去。
      */
     static List<AgentDef> defaultEngines() {
         return List.of(
-                engine(0, "dsh", "DSH", "DeepSeek Harness", "1.0",
-                        "长程任务、工具调用与稳定交付。适合从零把一个想法做成完整站点。",
+                cliEngine(0, "dsh", "DSH", "DeepSeek Harness", "1.0",
+                        "DeepSeek Harness 的一次性执行模式（headless profile）。"
+                                + "自带工具调用，直接在工作目录里读写站点文件。",
                         "#C9F06B",
                         List.of("OPENAI"),
-                        List.of("long_task", "tools", "vision")),
-                engine(1, "claude-code", "Claude Code", "Anthropic", "1.0",
-                        "Anthropic Messages 协议的编程 Agent，适合改代码与长上下文重构。",
+                        List.of("long_task", "tools", "vision"),
+                        "dsh --profile headless {prompt}"),
+                cliEngine(1, "claude-code", "Claude Code", "Anthropic", "1.0",
+                        "Claude Code 的非交互模式（stream-json 输出），只给文件工具、"
+                                + "不弹窗即拒绝站外写入。",
                         "#E8B27D",
                         List.of("ANTHROPIC"),
-                        List.of("long_task", "tools"))
+                        List.of("long_task", "tools"),
+                        "claude -p --output-format stream-json --verbose "
+                                + "--effort medium "
+                                + "--tools \"Read,Write,Edit,Glob,Grep\" --permission-mode dontAsk "
+                                + "--strict-mcp-config --settings {settings}"),
+                llmEngine(2, "api-direct", "API 直连", "Loom", "1.0",
+                        "平台自己拼提示词、直接调用模型 HTTP API，不需要在服务器上安装任何 harness。",
+                        "#8FB8FF",
+                        List.of("OPENAI", "ANTHROPIC"),
+                        List.of("long_task"))
         );
     }
 
@@ -436,6 +477,33 @@ public class CatalogService {
             int sortOrder, String id, String name, String vendor, String version, String description,
             String accent, List<String> protocols, List<String> capabilities
     ) {
+        return engine(sortOrder, id, name, vendor, version, description, accent,
+                protocols, capabilities, AgentDef.KIND_LLM, null);
+    }
+
+    /** 真 harness：起一个外部进程，命令由管理员维护 */
+    private static AgentDef cliEngine(
+            int sortOrder, String id, String name, String vendor, String version, String description,
+            String accent, List<String> protocols, List<String> capabilities, String command
+    ) {
+        return engine(sortOrder, id, name, vendor, version, description, accent,
+                protocols, capabilities, AgentDef.KIND_CLI, command);
+    }
+
+    /** 平台直接调模型 API */
+    private static AgentDef llmEngine(
+            int sortOrder, String id, String name, String vendor, String version, String description,
+            String accent, List<String> protocols, List<String> capabilities
+    ) {
+        return engine(sortOrder, id, name, vendor, version, description, accent,
+                protocols, capabilities, AgentDef.KIND_LLM, null);
+    }
+
+    private static AgentDef engine(
+            int sortOrder, String id, String name, String vendor, String version, String description,
+            String accent, List<String> protocols, List<String> capabilities,
+            String kind, String command
+    ) {
         AgentDef def = new AgentDef();
         def.setId(id);
         def.setName(name);
@@ -445,6 +513,8 @@ public class CatalogService {
         def.setAccent(accent);
         def.setProtocols(new ArrayList<>(protocols));
         def.setCapabilities(new ArrayList<>(capabilities));
+        def.setKind(kind);
+        def.setCommand(command);
         def.setEnabled(true);
         def.setSortOrder(sortOrder);
         return def;

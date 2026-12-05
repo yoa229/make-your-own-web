@@ -1,6 +1,7 @@
 package com.loom.agent.dto;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
+import com.loom.agent.adapter.HarnessCommand;
 import com.loom.agent.model.AgentDef;
 import com.loom.agent.model.ChatMessage;
 import com.loom.agent.model.ChatSession;
@@ -19,10 +20,22 @@ public final class AgentDtos {
 
     // ------------------------------------------------------------ 目录
 
+    /**
+     * 引擎的对外投影。
+     *
+     * @param kind      {@code llm} = 平台直接调模型 API；{@code cli} = 起外部 harness 进程
+     * @param available 这台机器上能不能用：{@code kind='cli'} 时表示命令能否解析到
+     *                  （界面据此置灰并提示"未安装"）；{@code kind='llm'} 恒为 true
+     *                  （"有没有配 Key"是<b>某个用户</b>的事，另由 {@code hasApiKey} 表达）
+     * @param sandboxed 命令里有没有下发限制参数（工具白名单 / 权限模式 / 平台受限设置）。
+     *                  界面据此显示"受限模式"角标；<b>它只是说明"管理员配了笼子"</b>，
+     *                  真正的越界由 {@code OutsideChangeGuard} 事后核查
+     */
     public record AgentView(
             String id, String name, String vendor, String version, String description,
             String accent, List<String> protocols, List<String> models,
-            List<String> capabilities, boolean enabled
+            List<String> capabilities, boolean enabled, String kind, boolean available,
+            boolean sandboxed
     ) {
         /**
          * @param models 该引擎能驱动的模型 id（由协议交集推导，不是配置项）
@@ -33,11 +46,30 @@ public final class AgentDtos {
                     def.getProtocols() == null ? List.of() : def.getProtocols(),
                     compatibleModels == null ? List.of() : compatibleModels,
                     def.getCapabilities() == null ? List.of() : def.getCapabilities(),
-                    def.isEnabled());
+                    def.isEnabled(), kindOf(def), availableOf(def), sandboxedOf(def));
         }
 
         public static AgentView of(AgentDef def) {
             return of(def, List.of());
+        }
+
+        /** 库里的 kind 可能为空（老数据 / 单测里手工构造的对象）→ 按"直连模型"处理 */
+        static String kindOf(AgentDef def) {
+            String kind = def.getKind();
+            return kind == null || kind.isBlank() ? AgentDef.KIND_LLM : kind;
+        }
+
+        /**
+         * {@code cli} 才需要机器上真的有那个命令；{@code llm} 是平台自己的能力，
+         * 恒为可用（"没配 Key"是用户级的问题，不该把一个引擎在目录里置灰）。
+         */
+        static boolean availableOf(AgentDef def) {
+            return !AgentDef.KIND_CLI.equals(kindOf(def)) || HarnessCommand.available(def.getCommand());
+        }
+
+        /** 命令里有没有下发限制参数（工具白名单 / 权限模式 / 平台受限设置） */
+        static boolean sandboxedOf(AgentDef def) {
+            return AgentDef.KIND_CLI.equals(kindOf(def)) && HarnessCommand.restricted(def.getCommand());
         }
     }
 
@@ -62,13 +94,15 @@ public final class AgentDtos {
     @JsonInclude(JsonInclude.Include.ALWAYS)
     public record PublicAgentView(
             String id, String name, String vendor, String version, String description,
-            String accent, List<String> protocols, List<String> capabilities
+            String accent, List<String> protocols, List<String> capabilities, String kind,
+            boolean sandboxed
     ) {
         public static PublicAgentView of(AgentDef def) {
             return new PublicAgentView(def.getId(), def.getName(), def.getVendor(),
                     def.getVersion(), def.getDescription(), def.getAccent(),
                     def.getProtocols() == null ? List.of() : List.copyOf(def.getProtocols()),
-                    def.getCapabilities() == null ? List.of() : List.copyOf(def.getCapabilities()));
+                    def.getCapabilities() == null ? List.of() : List.copyOf(def.getCapabilities()),
+                    AgentView.kindOf(def), AgentView.sandboxedOf(def));
         }
     }
 

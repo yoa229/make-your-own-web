@@ -65,6 +65,30 @@ public class AdminController {
         return ApiResponse.ok(admin.users(PageQuery.of(page, size)));
     }
 
+    /**
+     * 新建用户 —— 自助注册关闭（设置项 {@code registration.enabled=false}）时的
+     * <b>唯一</b>开户入口。
+     *
+     * <p>body {@code { email, nickname, password, siteLimit?, admin? }}：
+     * <ul>
+     *   <li>{@code siteLimit} 不传 → 用设置项 {@code default-site-limit}；</li>
+     *   <li>{@code admin} 不传 → 普通用户；</li>
+     *   <li>密码规则与自助注册完全一致（10-100 位），落库前经 BCrypt 哈希，
+     *       响应里<b>没有</b>密码字段（{@link AdminDtos.AdminUserView} 压根没有这一项）。</li>
+     * </ul>
+     *
+     * <p>返回 200 + 新建用户的 {@link AdminDtos.AdminUserView}：前端建完立刻把它
+     * 插进列表最合理，但当前页是分页的，所以前端选择重拉当前页（口径与列表一致）。
+     *
+     * @throws com.loom.common.api.BizException 邮箱已存在（409）/ 参数不合法（400）
+     */
+    @PostMapping("/users")
+    public ApiResponse<AdminDtos.AdminUserView> createUser(
+            @Valid @RequestBody AdminDtos.CreateUserRequest body
+    ) {
+        return ApiResponse.ok(admin.createUser(requireAdmin(), body));
+    }
+
     @PostMapping("/users/{id}/suspend")
     public ApiResponse<AdminDtos.ActionResultView> suspend(
             @PathVariable String id,
@@ -81,6 +105,31 @@ public class AdminController {
     ) {
         return ApiResponse.ok(admin.forceLogout(
                 requireAdmin(), id, body == null ? null : body.reason()));
+    }
+
+    /**
+     * 重置某个用户的密码：{@code {"newPassword": "..."}} → {@code {ok, message}}。
+     *
+     * <p>三件事一起发生：
+     * <ol>
+     *   <li>密码换成新的（BCrypt，明文<b>不回显、不进审计、不进日志</b>）；</li>
+     *   <li>该用户 {@code sessionVersion} +1 —— <b>所有会话立刻失效</b>，
+     *       他必须用新密码重新登录（密码换了而旧会话还活着，等于没换）；</li>
+     *   <li>落一条 {@code RESET_PASSWORD} 审计，原因固定为「管理员重置了密码」。</li>
+     * </ol>
+     *
+     * <p><b>不能重置自己</b>（400）：那会把自己也踢下线，而且少了"知道旧密码"这道证明；
+     * 改自己的密码请走 {@code POST /api/auth/password}（要求当前密码、保住当前会话）。
+     *
+     * @throws com.loom.common.api.BizException 目标不存在（404）/ 目标是自己（400）/
+     *                                           新密码长度不合规（400，Bean Validation）
+     */
+    @PostMapping("/users/{id}/password")
+    public ApiResponse<AdminDtos.ActionResultView> resetPassword(
+            @PathVariable String id,
+            @Valid @RequestBody AdminDtos.ResetPasswordRequest body
+    ) {
+        return ApiResponse.ok(admin.resetPassword(requireAdmin(), id, body.newPassword()));
     }
 
     @PostMapping("/sites/{id}/offline")

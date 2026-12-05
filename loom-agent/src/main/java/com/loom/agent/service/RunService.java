@@ -194,9 +194,13 @@ public class RunService {
             // 超了就抛 FREE_QUOTA_EXHAUSTED，适配器根本不会被调用 —— 一个文件都不会写。
             usage.ensureQuota(session.getOwnerId(), model, estimateTokens(history, content, ""));
 
-            AgentAdapter adapter = adapters.resolve(agent.getId(), model, session.getOwnerId());
+            AgentAdapter adapter = adapters.resolve(agent, model, session.getOwnerId());
+            SiteRunHook.SiteBrief brief = siteBrief(siteId);
             RunContext context = new RunContext(
-                    session.getOwnerId(), siteId, publicDir, agent, model,
+                    session.getOwnerId(), siteId,
+                    brief == null ? null : brief.name(),
+                    brief == null ? null : brief.category(),
+                    publicDir, agent, model,
                     session.getSystemPrompt(), history, content, active::isCancelled);
 
             log.info("[agent] 会话 {} 开始运行 agent={} model={} adapter={}",
@@ -277,8 +281,26 @@ public class RunService {
         }
     }
 
-    private Object notifySiteSucceeded(String sessionId, String siteId, int tokenDelta) {
+    /**
+     * 站点的名字与分类 —— {@code cli} 引擎要把它们写进 harness 的提示词里。
+     *
+     * <p>站点模块没装配、或这个站点查不到时返回 null：适配器只用 {@code siteId}，
+     * 不会因为"没有站名"就跑不了。
+     */
+    private SiteRunHook.SiteBrief siteBrief(String siteId) {
         SiteRunHook hook = siteHook.getIfAvailable();
+        if (hook == null) {
+            return null;
+        }
+        try {
+            return hook.siteBrief(siteId);
+        } catch (Exception e) {
+            log.warn("[agent] 读取站点信息失败 site={}: {}", siteId, e.getMessage());
+            return null;
+        }
+    }
+
+    private Object notifySiteSucceeded(String sessionId, String siteId, int tokenDelta) {        SiteRunHook hook = siteHook.getIfAvailable();
         if (hook == null) {
             return null;
         }
@@ -291,8 +313,7 @@ public class RunService {
         }
     }
 
-    private void notifySiteFailed(String siteId, String reason) {
-        SiteRunHook hook = siteHook.getIfAvailable();
+    private void notifySiteFailed(String siteId, String reason) {        SiteRunHook hook = siteHook.getIfAvailable();
         if (hook != null) {
             try {
                 hook.onRunFailed(siteId, reason);

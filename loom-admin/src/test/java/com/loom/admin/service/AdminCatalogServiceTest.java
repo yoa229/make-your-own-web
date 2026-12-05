@@ -89,13 +89,13 @@ class AdminCatalogServiceTest {
 
         CatalogAdminDtos.CatalogView view = service.overview();
 
-        assertThat(view.engines()).extracting(AgentDtos.AgentView::id)
-                .containsExactly("dsh", "claude-code");
+        assertThat(view.engines()).extracting(CatalogAdminDtos.AdminEngineView::id)
+                .containsExactly("dsh", "claude-code", "api-direct");
         assertThat(view.models()).extracting(AgentDtos.ModelView::id)
                 .containsExactly("deepseek-flash", "deepseek-v4-pro");
         assertThat(view.protocols()).containsExactly("OPENAI", "ANTHROPIC");
 
-        AgentDtos.AgentView dsh = engineView(view, "dsh");
+        CatalogAdminDtos.AdminEngineView dsh = engineView(view, "dsh");
         assertThat(dsh.enabled()).isFalse();
         // 兼容模型是按协议推导出来的，不是白名单；overview 连停用的模型一起算
         assertThat(dsh.models()).containsExactly("deepseek-flash", "deepseek-v4-pro");
@@ -108,9 +108,9 @@ class AdminCatalogServiceTest {
     @Test
     @DisplayName("新建引擎：id 按名称生成 slug，协议统一存大写，留审计")
     void createEngine() {
-        AgentDtos.AgentView view = service.createEngine(admin, new CatalogAdminDtos.EngineCreateRequest(
+        CatalogAdminDtos.AdminEngineView view = service.createEngine(admin, new CatalogAdminDtos.EngineCreateRequest(
                 null, "Local Runner", "Loom", "0.1", "本地跑的引擎", null,
-                List.of("openai", " Anthropic "), List.of("tools", "tools", "vision"), null));
+                List.of("openai", " Anthropic "), List.of("tools", "tools", "vision"), null, null, null));
 
         assertThat(view.id()).isEqualTo("local-runner");
         assertThat(view.name()).isEqualTo("Local Runner");
@@ -136,12 +136,12 @@ class AdminCatalogServiceTest {
     @Test
     @DisplayName("中文名生成不了 slug 时用 engine 兜底，重名自动追加序号")
     void createEngineFallsBackToEngineId() {
-        AgentDtos.AgentView first = service.createEngine(admin,
+        CatalogAdminDtos.AdminEngineView first = service.createEngine(admin,
                 new CatalogAdminDtos.EngineCreateRequest(null, "自研引擎", null, null, null, null,
-                        List.of("OPENAI"), null, null));
-        AgentDtos.AgentView second = service.createEngine(admin,
+                        List.of("OPENAI"), null, null, null, null));
+        CatalogAdminDtos.AdminEngineView second = service.createEngine(admin,
                 new CatalogAdminDtos.EngineCreateRequest(null, "另一个自研引擎", null, null, null, null,
-                        List.of("OPENAI"), null, null));
+                        List.of("OPENAI"), null, null, null, null));
 
         assertThat(first.id()).isEqualTo("engine");
         assertThat(second.id()).isEqualTo("engine-2");
@@ -222,7 +222,7 @@ class AdminCatalogServiceTest {
     void createWithDuplicateIdConflicts() {
         assertThatThrownBy(() -> service.createEngine(admin,
                 new CatalogAdminDtos.EngineCreateRequest("dsh", "山寨 DSH", null, null, null, null,
-                        List.of("OPENAI"), null, null)))
+                        List.of("OPENAI"), null, null, null, null)))
                 .isInstanceOf(BizException.class)
                 .hasMessageContaining("dsh")
                 .extracting(e -> ((BizException) e).errorCode())
@@ -248,7 +248,7 @@ class AdminCatalogServiceTest {
     void rejectUnknownProtocol() {
         assertThatThrownBy(() -> service.createEngine(admin,
                 new CatalogAdminDtos.EngineCreateRequest(null, "乱来引擎", null, null, null, null,
-                        List.of("GEMINI"), null, null)))
+                        List.of("GEMINI"), null, null, null, null)))
                 .isInstanceOf(BizException.class)
                 .hasMessageContaining("协议只能是 OPENAI / ANTHROPIC")
                 .extracting(e -> ((BizException) e).errorCode())
@@ -256,7 +256,7 @@ class AdminCatalogServiceTest {
 
         assertThatThrownBy(() -> service.createEngine(admin,
                 new CatalogAdminDtos.EngineCreateRequest(null, "空协议引擎", null, null, null, null,
-                        List.of(), null, null)))
+                        List.of(), null, null, null, null)))
                 .isInstanceOf(BizException.class)
                 .hasMessageContaining("至少要支持一个协议");
 
@@ -320,7 +320,7 @@ class AdminCatalogServiceTest {
     void rejectMalformedId() {
         assertThatThrownBy(() -> service.createEngine(admin,
                 new CatalogAdminDtos.EngineCreateRequest("Bad Id", "大写加空格", null, null, null, null,
-                        List.of("OPENAI"), null, null)))
+                        List.of("OPENAI"), null, null, null, null)))
                 .isInstanceOf(BizException.class)
                 .hasMessageContaining("标识");
         assertThat(engineMapper.selectById("Bad Id")).isNull();
@@ -425,7 +425,7 @@ class AdminCatalogServiceTest {
         session("s_old", "dsh", "deepseek-flash");
         session("s_other", "dsh", "deepseek-v4-pro");
 
-        AgentDtos.AgentView view = service.updateEngine(admin, "dsh",
+        CatalogAdminDtos.AdminEngineView view = service.updateEngine(admin, "dsh",
                 engineUpdate(null, null, null, null, null, List.of("ANTHROPIC"), null, null));
 
         assertThat(view.protocols()).containsExactly("ANTHROPIC");
@@ -547,7 +547,7 @@ class AdminCatalogServiceTest {
     @DisplayName("每个写操作都落一条审计，最新的在前")
     void everyWriteIsAudited() {
         service.createEngine(admin, new CatalogAdminDtos.EngineCreateRequest(
-                "audit-engine", "审计引擎", null, null, null, null, List.of("OPENAI"), null, null));
+                "audit-engine", "审计引擎", null, null, null, null, List.of("OPENAI"), null, null, null, null));
         service.updateEngine(admin, "audit-engine",
                 engineUpdate("审计引擎 2", null, null, null, null, null, null, null));
         service.createModel(admin, new CatalogAdminDtos.ModelCreateRequest(
@@ -575,15 +575,16 @@ class AdminCatalogServiceTest {
     @DisplayName("改动落库：重新读取仍在，且种子只补缺不覆盖")
     void changesSurviveReload() {
         service.createEngine(admin, new CatalogAdminDtos.EngineCreateRequest(
-                "persist-engine", "持久化引擎", null, null, null, null, List.of("OPENAI"), null, null));
+                "persist-engine", "持久化引擎", null, null, null, null, List.of("OPENAI"), null, null, null, null));
         service.updateEngine(admin, "dsh",
                 engineUpdate(null, null, null, null, null, null, null, false));
         service.createModel(admin, new CatalogAdminDtos.ModelCreateRequest(
                 "persist-model", "持久化模型", List.of("ANTHROPIC"), null, null, "OPENAI", null,
                 32000, null, null, null, null));
 
-        // 种子 2 条 + 新建 1 条；管理员停用的 dsh 不能被种子覆盖回来
-        assertThat(engineMapper.selectCount(null)).isEqualTo(3);
+        // 种子 3 条（dsh / claude-code / api-direct）+ 新建 1 条；
+        // 管理员停用的 dsh 不能被种子覆盖回来
+        assertThat(engineMapper.selectCount(null)).isEqualTo(4);
         assertThat(engine("persist-engine")).get()
                 .extracting(AgentDef::getName).isEqualTo("持久化引擎");
         assertThat(engine("dsh").orElseThrow().isEnabled()).isFalse();
@@ -593,6 +594,112 @@ class AdminCatalogServiceTest {
                 .extracting(ModelDef::getProtocols).isEqualTo(List.of("ANTHROPIC"));
     }
 
+    // ------------------------------------------------------------ 引擎类型（kind / command）
+
+    @Test
+    @DisplayName("★ kind=cli 但没填命令 → 拒绝（不然会存成一条「看起来是 harness、跑起来报没装」的记录）")
+    void cliEngineRequiresCommand() {
+        assertThatThrownBy(() -> service.createEngine(admin,
+                new CatalogAdminDtos.EngineCreateRequest(
+                        null, "没有命令的引擎", null, null, null, null,
+                        List.of("OPENAI"), null, null, "cli", null)))
+                .isInstanceOf(BizException.class)
+                .hasMessageContaining("必须填写启动命令")
+                .extracting(e -> ((BizException) e).errorCode())
+                .isEqualTo(ErrorCode.PARAM_INVALID);
+
+        // 空白也算没填
+        assertThatThrownBy(() -> service.createEngine(admin,
+                new CatalogAdminDtos.EngineCreateRequest(
+                        null, "空白命令的引擎", null, null, null, null,
+                        List.of("OPENAI"), null, null, "cli", "   ")))
+                .isInstanceOf(BizException.class)
+                .hasMessageContaining("必须填写启动命令");
+    }
+
+    @Test
+    @DisplayName("kind 只认 llm / cli：别的值一律拒绝（否则会被静默当成直连模型）")
+    void kindIsValidated() {
+        assertThatThrownBy(() -> service.createEngine(admin,
+                new CatalogAdminDtos.EngineCreateRequest(
+                        null, "乱来类型", null, null, null, null,
+                        List.of("OPENAI"), null, null, "harness", null)))
+                .isInstanceOf(BizException.class)
+                .hasMessageContaining("引擎类型只能是")
+                .extracting(e -> ((BizException) e).errorCode())
+                .isEqualTo(ErrorCode.PARAM_INVALID);
+    }
+
+    @Test
+    @DisplayName("kind=cli + 命令 → 落库并在目录里带回 kind / available")
+    void cliEngineRoundTrips() {
+        CatalogAdminDtos.AdminEngineView view = service.createEngine(admin,
+                new CatalogAdminDtos.EngineCreateRequest(
+                        "my-harness", "我的 Harness", null, null, null, null,
+                        List.of("OPENAI"), null, null, "CLI", "git --version"));
+
+        // 大小写被归一化
+        assertThat(view.kind()).isEqualTo(AgentDef.KIND_CLI);
+        // 命令解析得到 → 可用
+        assertThat(view.available()).isTrue();
+        // ★ 管理端能看到自己配的命令（普通目录与公开接口都没有这个字段）
+        assertThat(view.command()).isEqualTo("git --version");
+        assertThat(engineMapper.selectById("my-harness").getCommand())
+                .isEqualTo("git --version");
+
+        // 解析不到的命令：照样能存（管理员可能先配好、后装），但界面上必须是「不可用」
+        CatalogAdminDtos.AdminEngineView missing = service.createEngine(admin,
+                new CatalogAdminDtos.EngineCreateRequest(
+                        "ghost-harness", "没装的 Harness", null, null, null, null,
+                        List.of("OPENAI"), null, null, "cli", "loom-绝对没装-xyz --flag"));
+        assertThat(missing.available()).isFalse();
+    }
+
+    @Test
+    @DisplayName("kind=llm 时命令被清空；把 cli 改回 llm 会把命令一起清掉")
+    void switchingBackToLlmClearsCommand() {
+        service.createEngine(admin, new CatalogAdminDtos.EngineCreateRequest(
+                "switch-engine", "可切换引擎", null, null, null, null,
+                List.of("OPENAI"), null, null, "cli", "cmd.exe /d /c exit 0"));
+
+        CatalogAdminDtos.AdminEngineView view = service.updateEngine(admin, "switch-engine",
+                new CatalogAdminDtos.EngineUpdateRequest(
+                        null, null, null, null, null, null, null, null, "llm", null));
+
+        assertThat(view.kind()).isEqualTo(AgentDef.KIND_LLM);
+        assertThat(view.command()).isNull();
+        assertThat(engineMapper.selectById("switch-engine").getCommand()).isNull();
+        assertThat(view.available()).isTrue();
+    }
+
+    @Test
+    @DisplayName("★ 只把 kind 改成 cli 而不给命令 → 拒绝，不会存下半条脏数据")
+    void switchingToCliWithoutCommandIsRejected() {
+        service.createEngine(admin, new CatalogAdminDtos.EngineCreateRequest(
+                "plain-engine", "普通引擎", null, null, null, null,
+                List.of("OPENAI"), null, null, null, null));
+
+        assertThatThrownBy(() -> service.updateEngine(admin, "plain-engine",
+                new CatalogAdminDtos.EngineUpdateRequest(
+                        null, null, null, null, null, null, null, null, "cli", null)))
+                .isInstanceOf(BizException.class)
+                .hasMessageContaining("必须填写启动命令");
+
+        // 失败之后库里还是原来的样子
+        assertThat(engineMapper.selectById("plain-engine").getKind()).isEqualTo(AgentDef.KIND_LLM);
+    }
+
+    @Test
+    @DisplayName("命令里不许有 shell 元字符（命令是直接交给进程的）")
+    void commandRejectsShellMetacharacters() {
+        assertThatThrownBy(() -> service.createEngine(admin,
+                new CatalogAdminDtos.EngineCreateRequest(
+                        null, "注入引擎", null, null, null, null,
+                        List.of("OPENAI"), null, null, "cli", "dsh && whoami")))
+                .isInstanceOf(BizException.class)
+                .hasMessageContaining("shell 元字符");
+    }
+
     // ------------------------------------------------------------ 辅助
 
     private static CatalogAdminDtos.EngineUpdateRequest engineUpdate(
@@ -600,7 +707,7 @@ class AdminCatalogServiceTest {
             List<String> protocols, List<String> capabilities, Boolean enabled
     ) {
         return new CatalogAdminDtos.EngineUpdateRequest(
-                name, vendor, version, description, accent, protocols, capabilities, enabled);
+                name, vendor, version, description, accent, protocols, capabilities, enabled, null, null);
     }
 
     /** 与 DTO 字段一一对应，避免每处都写一长串 null */
@@ -613,7 +720,7 @@ class AdminCatalogServiceTest {
                 contextWindow, maxOutputTokens, supportsVision, note, enabled);
     }
 
-    private static AgentDtos.AgentView engineView(CatalogAdminDtos.CatalogView view, String id) {
+    private static CatalogAdminDtos.AdminEngineView engineView(CatalogAdminDtos.CatalogView view, String id) {
         return view.engines().stream()
                 .filter(engine -> id.equals(engine.id()))
                 .findFirst()

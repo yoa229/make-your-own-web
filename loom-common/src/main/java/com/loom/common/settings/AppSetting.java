@@ -42,6 +42,15 @@ public enum AppSetting {
     RUN_TIMEOUT_SECONDS("run-timeout-seconds", SettingType.INT, "900",
             "Agent 单次运行超时（秒）"),
 
+    /**
+     * 外部 harness（{@code kind=cli}）跑完之后，要不要核查"站点目录之外有没有被改动"。
+     *
+     * <p>默认开。关掉之后 {@code OutsideChangeGuard} 完全不做工：开发时同时在改站点和后端源码，
+     * 不关就会被自己绊到；生产环境没有理由关它。
+     */
+    HARNESS_OUTSIDE_CHECK("harness.outside-check", SettingType.BOOLEAN, "true",
+            "外部 harness 运行前后核查站点目录之外是否被改动（改动即报错并让本次运行失败）；开发时可关"),
+
     /** 单站点文件数上限 */
     MAX_SITE_FILES("max-site-files", SettingType.INT, "1000",
             "单站点产物的文件数上限"),
@@ -52,7 +61,22 @@ public enum AppSetting {
 
     /** 新用户默认站点数上限 */
     DEFAULT_SITE_LIMIT("default-site-limit", SettingType.INT, "2",
-            "新用户的默认站点数上限；已存在的用户以 users.site_limit 为准");
+            "新用户的默认站点数上限；已存在的用户以 users.site_limit 为准"),
+
+    /**
+     * 自助注册开关。<b>默认关闭</b>：账号由管理员在后台创建。
+     *
+     * <p>为什么默认关而不是默认开：这个平台会给登录用户起 Agent 进程，
+     * 一个不受限的 harness 能读写整台机器（见 {@code agents.command} 与
+     * {@code AgentDtos.AgentView#sandboxed}）。"谁都能自己注册"等于"谁都能拿到
+     * 一个能在服务器上跑东西的账号"，所以默认不开放、需要时由管理员显式打开。
+     *
+     * <p>关掉后 {@code POST /api/auth/register} 直接拒绝（{@code ErrorCode.REGISTRATION_CLOSED}），
+     * 管理员仍可用 {@code POST /api/admin/users} 建账号 —— 接口<b>不删</b>，
+     * 打开这一项就能立刻恢复自助注册，不需要重启、也不需要改代码。
+     */
+    REGISTRATION_ENABLED("registration.enabled", SettingType.BOOLEAN, "false",
+            "是否开放自助注册；关闭后不能自助注册，账号由管理员创建（管理员在后台新建用户）");
 
     private final String key;
     private final SettingType type;

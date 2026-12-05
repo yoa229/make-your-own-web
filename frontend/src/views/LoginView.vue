@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
-import { ArrowRight, Check, Cpu, KeyRound, Mail, Sparkles, Loader2 } from "lucide-vue-next";
+import { ArrowRight, Check, Cpu, KeyRound, Lock, Mail, Loader2 } from "lucide-vue-next";
 import { app } from "@/stores/app";
 import { ApiError } from "@/lib/api";
 
@@ -17,19 +17,31 @@ const magicLink = ref("");
 const sent = ref(false);
 
 /**
- * 登录页只用公开接口，只有两样：演示账号（`GET /api/public/demo`）与公开引擎
- * （`GET /api/public/agents`）。
+ * 登录页只用公开接口，只有两样：公开引擎（`GET /api/public/agents`）与平台开关
+ * （`GET /api/public/config`）。
  *
  * <p>没有为它拉整份目录 —— 引擎 / 模型是登录后的 `/api/agents`、`/api/models`，
  * 这一页只要引擎的<b>名字</b>，公开接口就够了。
+ *
+ * <p><b>刻意不读 `GET /api/public/demo`</b>：那个接口会把种子管理员的邮箱与密码
+ * 原样吐出来，摆在登录页上等于把后台凭据交给任何打开这一页的人。账号怎么来，
+ * 由平台开关（能不能自助注册）和「已有账号」这两种情形说清楚就够。
  */
 onMounted(() => {
-  void app.loadDemo();
   void app.loadPublicAgents();
+  void app.loadPublicConfig();
 });
 
-/** 演示账号来自 `GET /api/public/demo`；后端没配就是 null */
-const demo = computed(() => app.demoAccount.value);
+/**
+ * 自助注册是否开放：后端设置项 `registration.enabled`（<b>默认关闭</b>）。
+ *
+ * <p>关闭时这一页<b>不出现</b>注册入口，只留一行「需要账号请联系管理员」——
+ * 账号由管理员在后台手动创建。这不是写死的前端开关：管理员在后台打开这一项，
+ * 下一个进来的人就能重新看到注册表单（`GET /api/public/config`）。
+ * 拿不到这个接口时 {@link app.registrationEnabled} 是 `false`，即保持关闭。
+ */
+const canRegister = computed(() => app.registrationEnabled.value);
+
 /**
  * 公开引擎（`GET /api/public/agents`）：只含启用中的引擎，顺序按后端的来。
  *
@@ -40,13 +52,17 @@ const publicAgents = computed(() => app.publicAgents.value);
 const title = computed(() => mode.value === "login" ? "回来继续织。" : mode.value === "register" ? "开一个自己的位置。" : "用一封邮件进来。");
 const next = computed(() => String(route.query.next ?? "/"));
 
-/** 演示账号是异步到的：到了再把演示账号填进表单，不覆盖用户已经输入的内容 */
+/**
+ * 开关到位时不要在注册态里停留。
+ *
+ * <p>典型时序：用户点开注册页 → 管理员这时把开关关掉 → 下一个请求就注册不了了。
+ * 这时把 `mode` 拨回登录，而不是留一个"点提交必定失败"的表单（也不会留下脏的
+ * `name` / `password` 状态，切回去时它们已经随表单一起不再渲染）。
+ */
 watch(
-  demo,
-  (account) => {
-    if (!account) return;
-    if (!email.value) email.value = account.email;
-    if (!password.value) password.value = account.password;
+  canRegister,
+  (open) => {
+    if (!open && mode.value === "register") mode.value = "login";
   },
   { immediate: true }
 );
@@ -67,19 +83,6 @@ async function submit() {
     router.push(next.value);
   } catch (e) {
     error.value = e instanceof ApiError ? e.message : "出了点问题，请稍后再试";
-  } finally {
-    loading.value = false;
-  }
-}
-
-async function demoLogin() {
-  loading.value = true;
-  error.value = "";
-  try {
-    await app.demoLogin();
-    router.push("/");
-  } catch (e) {
-    error.value = e instanceof ApiError ? e.message : "演示账号暂时进不去";
   } finally {
     loading.value = false;
   }
@@ -113,16 +116,25 @@ async function demoLogin() {
       <div class="auth-form">
         <div class="auth-tabs">
           <button :class="{ active: mode === 'login' }" @click="mode = 'login'; error = ''">登录</button>
-          <button :class="{ active: mode === 'register' }" @click="mode = 'register'; error = ''">注册</button>
+          <!--
+            自助注册关闭时<b>整个</b>入口隐藏（不是置灰）：入口摆在那里，
+            用户就会一直点、一直失败。开关由后端设置项 registration.enabled 决定，
+            管理员打开后这一页下一次进来就会重新出现「注册」。
+          -->
+          <button v-if="canRegister" :class="{ active: mode === 'register' }" @click="mode = 'register'; error = ''">注册</button>
           <button :class="{ active: mode === 'magic' }" @click="mode = 'magic'; error = ''">魔法链接</button>
         </div>
 
         <div class="auth-head">
           <span class="eyebrow">{{ mode === 'login' ? 'WELCOME BACK' : mode === 'register' ? 'NEW ACCOUNT' : 'PASSWORDLESS' }}</span>
           <h2>{{ title }}</h2>
-          <p v-if="mode === 'login'">{{ demo ? "演示账号已经填好，也可以直接点下面的按钮进入。" : "还没有账号就先注册一个。" }}</p>
+          <p v-if="mode === 'login'">{{ canRegister ? "还没有账号就先注册一个。" : "账号由管理员创建。" }}</p>
           <p v-else-if="mode === 'register'">站点位置数量按账号配额分配。注册后可以在设置里看剩余位置。</p>
           <p v-else>我们会发一封一次性邮件。开发环境会直接给你链接，不发邮件。</p>
+          <!-- 自助注册关闭时唯一的一行说明：账号从哪来、该找谁 -->
+          <div v-if="!canRegister" class="hint" style="margin: -12px 0 20px">
+            <Lock :size="12" /> 自助注册已关闭，需要账号请联系管理员。
+          </div>
         </div>
 
         <!-- 引擎名来自公开接口 `GET /api/public/agents`；拿不到就整块不显示，不编引擎名 -->
@@ -160,20 +172,14 @@ async function demoLogin() {
           </div>
         </div>
 
-        <!-- 演示账号来自公开接口 `/api/public/demo`；后端没配时连入口都不出现 -->
-        <template v-if="demo">
-          <div class="auth-divider"><span>或者</span></div>
-          <button class="btn ghost lg full" :disabled="loading" @click="demoLogin">
-            <Sparkles :size="16" /> 用演示账号进入
-          </button>
-          <div class="auth-small">
-            <span>演示账号：{{ demo.displayName }} · {{ demo.email }} / {{ demo.password }}</span>
-            <RouterLink to="/center">先看网站中心 →</RouterLink>
-          </div>
-        </template>
-
-        <div v-else class="auth-small">
-          <span>还没有演示账号，注册一个就能开始。</span>
+        <!--
+          页脚：一行「先去看看」的出口。
+          这里原来还有一整块「一键进入 + 把邮箱和密码印在下面」的区块，已经整块删掉 ——
+          登录页不该把任何一组凭据摆在屏幕上。现在只剩这个链接，
+          一行文字 + 一个链接正好填满 .auth-small 的两栏（不会留下空白块）。
+        -->
+        <div class="auth-small">
+          <span>还没想好？先看看别人织的站。</span>
           <RouterLink to="/center">先看网站中心 →</RouterLink>
         </div>
       </div>

@@ -26,6 +26,17 @@ import java.util.Optional;
 @Service
 public class UserService {
 
+    /**
+     * 密码长度规则：<b>全平台唯一的一份</b>。
+     *
+     * <p>注册（{@code RegisterRequest}）、管理员建用户（{@code CreateUserRequest}）、
+     * 自己改密码（{@code ChangePasswordRequest}）、管理员重置密码
+     * （{@code ResetPasswordRequest}）四个入口的 {@code @Size} 都直接引用这两个常量 ——
+     * 以前 10/100 在两个 DTO 里各写了一遍，多一个改密码入口就多一份"可以试着改改看"的规则。
+     */
+    public static final int MIN_PASSWORD_LENGTH = 10;
+    public static final int MAX_PASSWORD_LENGTH = 100;
+
     /** 注入的是 Mapper，不是 Repository —— 全平台没有 Repository 层了 */
     private final UserMapper users;
 
@@ -143,6 +154,61 @@ public class UserService {
     /** 管理员：强制下线（只递增版本号，不动封禁状态） */
     public User bumpSessionVersion(String userId) {
         User user = requireById(userId);
+        user.setSessionVersion(user.getSessionVersion() + 1);
+        users.updateById(user);
+        return user;
+    }
+
+    // ------------------------------------------------------------ 密码
+
+    /**
+     * 明文密码是否与库里存的哈希匹配。
+     *
+     * <p><b>哈希为空的账号永远匹配失败</b>：只用魔法链接登录过的用户
+     * （{@link #create} 之外建出来的）{@code password_hash} 可能是空，
+     * 此时"两边都是空"绝不能被当成"密码正确"。
+     *
+     * <p>空明文同样直接 {@code false}：{@code BCryptPasswordEncoder} 对 null 会抛
+     * {@link IllegalArgumentException}，而"提交了空密码"是一件事先就能判定的事。
+     */
+    public boolean passwordMatches(User user, String rawPassword) {
+        if (user == null || rawPassword == null || rawPassword.isEmpty()) {
+            return false;
+        }
+        String hash = user.getPasswordHash();
+        if (hash == null || hash.isBlank()) {
+            return false;
+        }
+        return passwordEncoder.matches(rawPassword, hash);
+    }
+
+    /**
+     * 换密码：重新哈希 + <b>递增会话版本号</b>。
+     *
+     * <p>版本号 +1 是全平台"让现有登录失效"的<b>唯一</b>机制（封禁、强制下线都用它）：
+     * 每个 {@code /api/**} 请求都会拿 session 里的版本号与库里的比对
+     * （{@code SessionVersionFilter}），所以写库之后，该用户所有会话的下一个请求就是 401。
+     *
+     * <p>副作用是<b>调用方自己也可能被踢</b>。要保住当前会话，就在调用本方法之后
+     * 把返回的 {@code sessionVersion} 写回自己的 session —— 见
+     * {@code AuthService#changePassword}。管理员重置别人的密码时不需要这么做
+     * （把人踢下线正是目的）。
+     *
+     * <p>长度在本方法里再判一次（{@link #MIN_PASSWORD_LENGTH} /
+     * {@link #MAX_PASSWORD_LENGTH}）：Bean Validation 只保护 HTTP 入口，
+     * 服务层是第二条防线，别让"绕过 DTO 直接调 Service"变成一条改坏密码的路。
+     *
+     * @throws BizException {@link ErrorCode#PARAM_INVALID} 长度不合规
+     */
+    public User setPassword(String userId, String rawPassword) {
+        if (rawPassword == null
+                || rawPassword.length() < MIN_PASSWORD_LENGTH
+                || rawPassword.length() > MAX_PASSWORD_LENGTH) {
+            throw new BizException(ErrorCode.PARAM_INVALID,
+                    "密码长度需在 " + MIN_PASSWORD_LENGTH + "-" + MAX_PASSWORD_LENGTH + " 之间");
+        }
+        User user = requireById(userId);
+        user.setPasswordHash(passwordEncoder.encode(rawPassword));
         user.setSessionVersion(user.getSessionVersion() + 1);
         users.updateById(user);
         return user;

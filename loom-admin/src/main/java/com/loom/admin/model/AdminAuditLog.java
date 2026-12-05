@@ -28,8 +28,26 @@ public class AdminAuditLog implements Identifiable {
 
     /** 用户封禁 / 解封 */
     public static final String ACTION_SUSPEND_USER = "SUSPEND_USER";
+    /**
+     * 管理员手工建用户（自助注册关闭时的唯一开户入口）。
+     *
+     * <p>和 {@code SUSPEND_USER} 同类，都是"别人的账号被这个管理员创造/改变了"，
+     * 所以必须留痕：谁建的、建的是谁、给了什么角色与多大的站点上限。
+     */
+    public static final String ACTION_CREATE_USER = "CREATE_USER";
     /** 强制下线（吊销会话） */
     public static final String ACTION_FORCE_LOGOUT = "FORCE_LOGOUT";
+    /**
+     * 管理员重置了某个用户的密码（{@code POST /api/admin/users/{id}/password}）。
+     *
+     * <p>和 {@code SUSPEND_USER} / {@code FORCE_LOGOUT} 是同一类事情：管理员动了
+     * <b>别人的账号凭据</b>，必须留痕 —— 事后要能回答"这个号为什么突然能登了/登不上了"。
+     *
+     * <p><b>审计里不能出现密码</b>，哪怕是新密码的哈希：{@code reason} 由服务端写死成
+     * 「管理员重置了密码」，接口也不接受"原因"字段 —— 于是"密码被顺手打进 reason"
+     * 在类型层面就不可能发生（见 {@code AdminService#resetPassword}）。
+     */
+    public static final String ACTION_RESET_PASSWORD = "RESET_PASSWORD";
     /** 站点强制下线 */
     public static final String ACTION_OFFLINE_SITE = "OFFLINE_SITE";
     /** 同意站点的重新上线申请（重新发布） */

@@ -8,6 +8,8 @@ import com.loom.admin.repository.AuditLogMapper;
 import com.loom.agent.service.SessionService;
 import com.loom.common.api.PageQuery;
 import com.loom.common.api.PageResult;
+import com.loom.common.settings.AppSetting;
+import com.loom.common.settings.SettingsService;
 import com.loom.common.util.IdGen;
 import com.loom.deploy.model.SiteDeploymentSummary;
 import com.loom.deploy.service.DeployService;
@@ -15,6 +17,7 @@ import com.loom.site.dto.SiteDtos;
 import com.loom.site.model.Site;
 import com.loom.site.repository.SiteMapper;
 import com.loom.site.service.SiteService;
+import com.loom.user.model.Role;
 import com.loom.user.model.User;
 import com.loom.user.repository.UserMapper;
 import com.loom.user.service.UserService;
@@ -41,7 +44,7 @@ import java.util.stream.Collectors;
  * 站点/主人信息这里直接用 {@link SiteMapper} 读（见 {@link #aliveSites()}）。
  *
  * <h3>事务边界</h3>
- * 所有写操作都加了 {@link Transactional}（封禁、强制下线、站点下线、同意/驳回重新上线申请）：
+ * 所有写操作都加了 {@link Transactional}（建用户、封禁、强制下线、站点下线、同意/驳回重新上线申请）：
  * "改状态 + 记审计"要么都成、要么都不成 ——
  * 只落了状态没落审计，等于管理动作没有留痕，比不做还糟。
  */
@@ -56,6 +59,14 @@ public class AdminService {
     /** 同意重新上线时写进审计的原因（这个动作没有管理员填写的理由） */
     private static final String SITE_APPROVED_REASON = "同意重新上线申请";
 
+    /**
+     * 重置密码时写进审计的原因 —— <b>固定文案，不是管理员填的</b>。
+     *
+     * <p>这样审计里不可能出现密码明文：接口请求体里根本没有 reason 字段，
+     * 管理员的输入里唯一的东西就是新密码，而它只流向 {@code PasswordEncoder}。
+     */
+    private static final String RESET_PASSWORD_REASON = "管理员重置了密码";
+
     private final UserService users;
     private final UserMapper userMapper;
     private final SiteService siteService;
@@ -63,6 +74,8 @@ public class AdminService {
     private final SessionService sessions;
     private final DeployService deploy;
     private final AuditLogMapper audit;
+    /** 建用户时的默认站点上限（{@code default-site-limit}）从这里读，不在代码里写死 */
+    private final SettingsService settings;
 
     public AdminService(
             UserService users,
@@ -71,7 +84,8 @@ public class AdminService {
             SiteMapper siteMapper,
             SessionService sessions,
             DeployService deploy,
-            AuditLogMapper audit
+            AuditLogMapper audit,
+            SettingsService settings
     ) {
         this.users = users;
         this.userMapper = userMapper;
@@ -80,6 +94,7 @@ public class AdminService {
         this.sessions = sessions;
         this.deploy = deploy;
         this.audit = audit;
+        this.settings = settings;
     }
 
     // ------------------------------------------------------------ 概览
@@ -152,6 +167,87 @@ public class AdminService {
                 TARGET_USER, target.getId(), target.getEmail(), reason);
         log.info("[admin] {} 强制下线用户 {}，原因：{}", actor.getNickname(), target.getEmail(), reason);
         return new AdminDtos.ActionResultView(true, "已强制下线，该用户的下一个请求将失效");
+    }
+
+    /**
+     * 重置<b>别人</b>的密码 —— 用户忘了密码、平台又没有自助找回时的唯一出路。
+     *
+     * <h3>两件事绑在一起做</h3>
+     * <ol>
+     *   <li>{@link UserService#setPassword}：重哈希 + 递增 {@code sessionVersion}。
+     *       递增本身就是"把人踢下线"：该用户所有会话的下一个请求都会被
+     *       {@code SessionVersionFilter} 判 401，得用新密码重新登录。
+     *       这是<b>必须</b>的 —— 密码换了但旧会话还活着，等于没换；</li>
+     *   <li>{@code record(...)}：留一条 {@link AdminAuditLog#ACTION_RESET_PASSWORD}。
+     *       原因写死成 {@link #RESET_PASSWORD_REASON}，<b>审计里绝不出现密码</b>
+     *       （请求体里也没有 reason 字段可供滥用）。</li>
+     * </ol>
+     *
+     * <h3>为什么不允许重置自己</h3>
+     * 允许的话，管理员点一下就把自己<b>所有</b>会话踢下线（包括正在用的这个管理台），
+     * 然后还得拿新密码重新登录 —— 而且少了"知道旧密码"这道证明。
+     * 改自己的密码有更合适的入口：{@code POST /api/auth/password}，
+     * 它要求当前密码、并且<b>保住当前会话</b>。这里直接拒绝并指路。
+     *
+     * <p>语义上也不该允许：这条路径的定位是"管理员处置他人账号"，不是个人设置。
+     *
+     * @param newPassword 新密码明文；只在这一层出现一瞬，落库前经 BCrypt，
+     *                    <b>不回显、不进审计、不进日志</b>
+     * @throws com.loom.common.api.BizException 目标不存在（404）/ 目标是自己（400）
+     */
+    @Transactional
+    public AdminDtos.ActionResultView resetPassword(User actor, String userId, String newPassword) {
+        User target = users.requireById(userId);
+        if (Objects.equals(target.getId(), actor.getId())) {
+            throw new com.loom.common.api.BizException(
+                    com.loom.common.api.ErrorCode.PARAM_INVALID,
+                    "这是你自己的账号：请到设置页用「修改密码」，那里会保住当前会话");
+        }
+        users.setPassword(target.getId(), newPassword);
+        record(actor, AdminAuditLog.ACTION_RESET_PASSWORD, TARGET_USER,
+                target.getId(), target.getEmail(), RESET_PASSWORD_REASON);
+        log.info("[admin] {} 重置了 {} 的密码", actor.getNickname(), target.getEmail());
+        return new AdminDtos.ActionResultView(true, "密码已重置，该用户的登录状态已失效");
+    }
+
+    /**
+     * 管理员手工建用户 —— 自助注册关闭（{@code registration.enabled=false}）时的唯一开户入口。
+     *
+     * <h3>三件必须对齐自助注册的事</h3>
+     * <ol>
+     *   <li><b>密码</b>：走 {@link UserService#create} 同一个 {@code PasswordEncoder}（生产是
+     *       BCrypt 12），明文只在这一层出现一瞬，<b>不落库、不回显、不进审计</b>；
+     *   </li>
+     *   <li><b>站点上限</b>：不传就用设置项 {@code default-site-limit}，与自助注册读的是
+     *       同一项 —— 否则管理员建出来的账号会和用户自己注册的不一样；</li>
+     *   <li><b>邮箱唯一</b>：由 {@link UserService#create} 在同一个事务里查重，
+     *       撞了抛 {@link com.loom.common.api.ErrorCode#EMAIL_TAKEN}（409）。</li>
+     * </ol>
+     *
+     * <p>返回的是管理端用户视图（{@link AdminDtos.AdminUserView}）：它<b>没有</b>
+     * 密码字段，所以"绝不回显明文"是类型层面的事实，而不是靠人记得删。
+     *
+     * @param request 邮箱 / 昵称 / 密码 / 站点上限（可空）/ 是否管理员（可空）
+     */
+    @Transactional
+    public AdminDtos.AdminUserView createUser(User actor, AdminDtos.CreateUserRequest request) {
+        Role role = Boolean.TRUE.equals(request.admin()) ? Role.ADMIN : Role.USER;
+        int siteLimit = request.siteLimit() == null
+                ? settings.intValue(AppSetting.DEFAULT_SITE_LIMIT)
+                : request.siteLimit();
+
+        User created = users.create(
+                request.email(), request.password(), request.nickname(), role, siteLimit);
+
+        // 审计只记"角色 + 站点上限"这类管理信息；密码（哪怕是哈希）不属于审计内容
+        record(actor, AdminAuditLog.ACTION_CREATE_USER, TARGET_USER,
+                created.getId(), created.getEmail(),
+                "角色 " + role.name() + "，站点上限 " + siteLimit);
+        log.info("[admin] {} 新建用户 {}（{}，站点上限 {}）",
+                actor.getNickname(), created.getEmail(), role.name(), siteLimit);
+
+        // 新用户必然没有站点与会话，不用为两个恒为 0 的数字再查两次库
+        return AdminDtos.AdminUserView.of(created, 0, 0);
     }
 
     // ------------------------------------------------------------ 站点管理

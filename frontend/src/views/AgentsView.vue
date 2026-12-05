@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
-import { Sparkles, ArrowUpRight, Cpu, Eye, Plus } from "lucide-vue-next";
+import { Sparkles, ArrowUpRight, Cpu, Eye, Plus, AlertTriangle } from "lucide-vue-next";
 import { app } from "@/stores/app";
 import CreateSiteModal from "@/components/CreateSiteModal.vue";
 import type { Agent } from "@/types";
@@ -36,6 +36,36 @@ function modelsOf(agent: Agent) {
 function protocolClass(protocol: string) {
   return protocol.toLowerCase();
 }
+
+/** 不可用的引擎（命令解析不到）不能造站 —— 这里统一判断，模板里只读结果 */
+function usable(agent: Agent): boolean {
+  return agent.enabled && app.isEngineAvailable(agent);
+}
+
+/**
+ * 这个引擎是不是<b>不受平台沙箱限制</b>的 harness。
+ *
+ * <p>判据只有后端下发的 `sandboxed`：`kind='cli'` 的引擎如果命令里没有工具白名单 /
+ * 权限模式 / 平台受限设置，它就是一个普通的子进程 —— 能读写<b>整台机器</b>的文件，
+ * 不只是当前站点目录。`kind='llm'` 不在这里（平台自己发 HTTP 请求，没有进程可越界）。
+ *
+ * <p>为什么单独拿出来：这是平台里唯一一处"配置本身带着安全风险"的提示，
+ * 用户必须在使用前看到，而不是靠"没看到角标"去推断。
+ */
+function unrestricted(agent: Agent): boolean {
+  return agent.kind === "cli" && !agent.sandboxed;
+}
+
+/** 卡片右上角的状态：未安装 > 停用 > 在线 */
+function stateLabel(agent: Agent): string {
+  if (!app.isEngineAvailable(agent)) return "未安装";
+  return agent.enabled ? "在线" : "离线";
+}
+
+function stateClass(agent: Agent): string {
+  if (!app.isEngineAvailable(agent)) return "status-draft";
+  return agent.enabled ? "status-running" : "status-draft";
+}
 </script>
 
 <template>
@@ -54,14 +84,48 @@ function protocolClass(protocol: string) {
     </header>
 
     <div class="agent-cards">
-      <article v-for="agent in agents" :key="agent.id" class="agent-card" :style="{ '--agent-accent': agent.accent }">
+      <article
+        v-for="agent in agents"
+        :key="agent.id"
+        class="agent-card"
+        :class="{ 'agent-card-disabled': !usable(agent) }"
+        :style="{ '--agent-accent': agent.accent }"
+      >
         <div class="agent-card-top">
           <span class="agent-big-mark">{{ agent.name.slice(0, 1) }}</span>
-          <span class="status-pill" :class="agent.enabled ? 'status-running' : 'status-draft'"><i /> {{ agent.enabled ? "在线" : "离线" }}</span>
+          <span class="status-pill" :class="stateClass(agent)"><i /> {{ stateLabel(agent) }}</span>
         </div>
         <span class="eyebrow">{{ agent.vendor }} / V{{ agent.version }}</span>
         <h2>{{ agent.name }}</h2>
+        <!-- 引擎类型：真 harness（起外部进程）还是平台直连模型 API -->
+        <span class="mini-tag" :class="{ muted: agent.kind !== 'cli' }">{{ app.engineKindLabel(agent.kind) }}</span>
+        <!--
+          受限模式：命令里下发了工具白名单 / 权限模式 / 平台受限设置（sandboxed）。
+          只给文件工具、站外写入由 harness 直接拒绝；平台跑完还会核查站点目录之外有没有被改动。
+          后端没给这个字段时不显示 —— 不编造"已经关住了"。
+        -->
+        <span
+          v-if="agent.sandboxed"
+          class="mini-tag sandboxed-tag"
+          title="受限模式：只给文件工具（无 Bash / 无网络），站外写入直接拒绝；平台跑完还会核查站点目录之外是否被改动"
+        >受限模式</span>
+        <span
+          v-else-if="unrestricted(agent)"
+          class="mini-tag muted"
+          title="没有下发工具白名单 / 权限模式 / 平台受限设置：这个 harness 是一个普通子进程"
+        >不受沙箱限制</span>
         <p>{{ agent.description }}</p>
+        <!--
+          不受限的 harness 必须显式警告：它会以服务进程的身份跑在这台机器上，
+          能读到站点目录之外的一切（源码、配置、数据库口令、其他用户的数据）。
+          这里不禁用它 —— 该不该用是管理员/用户的决定，平台的责任是把风险说清楚。
+          用 div 而不是 p：`.agent-card > p` 是描述文字的弱化样式（muted / min-height），
+          而这条提示要显眼 —— 它是唯一一处"配置自带安全风险"的提示。
+        -->
+        <div v-if="unrestricted(agent)" class="form-error" style="display: flex; gap: 7px; align-items: flex-start">
+          <AlertTriangle :size="13" style="flex: 0 0 auto; margin-top: 2px" />
+          <span>该引擎不受平台沙箱限制，运行时可访问整台机器的文件。仅建议在容器内使用。</span>
+        </div>
         <div class="strength-row">
           <span v-for="p in agent.protocols" :key="p" class="protocol-pill" :class="protocolClass(p)">{{ app.protocolName(p) }}</span>
         </div>
@@ -76,7 +140,12 @@ function protocolClass(protocol: string) {
           </div>
           <div v-if="!modelsOf(agent).length" class="agent-model-row"><span class="muted">暂无可用模型</span></div>
         </div>
-        <button class="btn ghost full" @click="modal = true">用 {{ agent.name }} 造站 <ArrowUpRight :size="14" /></button>
+        <p v-if="!usable(agent)" class="muted small">
+          这个引擎的 harness 还没装在这台服务器上（{{ app.engineKindLabel(agent.kind) }}），暂时不能用来造站。
+        </p>
+        <button class="btn ghost full" :disabled="!usable(agent)" @click="modal = true">
+          {{ usable(agent) ? `用 ${agent.name} 造站` : "未安装" }} <ArrowUpRight :size="14" />
+        </button>
       </article>
     </div>
 
@@ -108,7 +177,10 @@ function protocolClass(protocol: string) {
 
     <aside class="agents-note">
       <Sparkles :size="18" />
-      <p>Agent 跑在独立工作区里，只能写当前站点。它看不到宿主文件、其他用户、Docker 或数据库。发布前还会过一遍安全检查。</p>
+      <p>
+        Agent 跑在自己的工作区里，正常情况下只写当前站点，看不到宿主文件、其他用户、Docker 或数据库。
+        标了「不受沙箱限制」的引擎是例外：它就是个能碰整台机器的进程，只建议放在容器里跑。
+      </p>
     </aside>
 
     <CreateSiteModal :open="modal" @close="modal = false" @created="modal = false" />

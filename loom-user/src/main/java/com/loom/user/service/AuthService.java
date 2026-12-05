@@ -69,9 +69,21 @@ public class AuthService {
 
     // ------------------------------------------------------------ 注册 / 登录
 
+    /**
+     * 自助注册。
+     *
+     * <p><b>先看开关</b>：{@code registration.enabled}（默认 {@code false}）关闭时直接拒绝，
+     * 账号一律由管理员通过 {@code POST /api/admin/users} 创建。接口<b>不删</b>——
+     * 打开这一项就能立刻恢复自助注册，前端也不需要换路径。
+     *
+     * @throws BizException {@link ErrorCode#REGISTRATION_CLOSED} 自助注册被管理员关掉了
+     */
     public UserDtos.UserView register(
             UserDtos.RegisterRequest request, HttpServletRequest http, HttpServletResponse response
     ) {
+        if (!settings.booleanValue(AppSetting.REGISTRATION_ENABLED)) {
+            throw new BizException(ErrorCode.REGISTRATION_CLOSED);
+        }
         // 站点上限来自可调设置项（app_settings 的 default-site-limit），不在代码里硬编码
         User user = users.create(request.email(), request.password(), request.nickname(),
                 Role.USER, settings.intValue(AppSetting.DEFAULT_SITE_LIMIT));
@@ -117,6 +129,53 @@ public class AuthService {
         if (session != null) {
             session.invalidate();
         }
+    }
+
+    // ------------------------------------------------------------ 改密码
+
+    /**
+     * 用户改<b>自己</b>的密码（{@code POST /api/auth/password}）。
+     *
+     * <p>顺序不能换，每一步挡的都是不同的事：
+     * <ol>
+     *   <li><b>先验当前密码</b>：光有会话不算本人 —— 一台没锁屏的电脑、
+     *       一个被借走的标签页都带着会话。不验旧密码就等于"谁坐下谁能改"。</li>
+     *   <li><b>再拒"新密码 == 当前密码"</b>：否则用户以为改了，实际旧密码照样能用，
+     *       而其他会话已经被踢下线 —— 一次"看起来成功了"的非操作。</li>
+     *   <li><b>最后才写库</b>（{@link UserService#setPassword}：重哈希 + 递增会话版本）。</li>
+     * </ol>
+     *
+     * <h3>为什么"踢别人但不踢自己"</h3>
+     * {@code sessionVersion + 1} 会让该用户<b>所有</b>会话在下一个请求时失效
+     * （{@code SessionVersionFilter} 拿 session 里的版本号与库里的比对）。
+     * 这正是"改了密码，别的设备必须掉线"要的效果，但当前这个会话不该被自己的操作踢掉：
+     * 所以紧接着把<b>新的</b>版本号写回当前 session。此后：
+     * <ul>
+     *   <li>当前会话：session 里是新值，库里也是新值 → 通过；</li>
+     *   <li>其他会话：session 里还是旧值，库里已经是新值 → 401，需要重新登录。</li>
+     * </ul>
+     * 不广播、不需要 Redis，下一个请求就见分晓。
+     *
+     * <p><b>不落 {@code audit_logs}</b>：那是管理员动作的账本（谁动了别人的账号）。
+     * 用户改自己的密码是同一条约定里的另一半 —— 按本模块的惯例记一行应用日志
+     * （{@code [user] ...}），不带任何密码内容。
+     *
+     * @throws BizException {@link ErrorCode#CURRENT_PASSWORD_WRONG} 当前密码不对
+     * @throws BizException {@link ErrorCode#PARAM_INVALID} 新旧密码相同
+     */
+    public void changePassword(UserDtos.ChangePasswordRequest body, HttpServletRequest http) {
+        User user = requireCurrent();
+        if (!users.passwordMatches(user, body.currentPassword())) {
+            throw new BizException(ErrorCode.CURRENT_PASSWORD_WRONG);
+        }
+        if (users.passwordMatches(user, body.newPassword())) {
+            throw new BizException(ErrorCode.PARAM_INVALID, "新密码不能与当前密码相同");
+        }
+        User updated = users.setPassword(user.getId(), body.newPassword());
+        // 只续自己：其他会话里存的还是旧版本号，它们的下一个请求会被判 401
+        http.getSession(true).setAttribute(
+                SessionVersionFilter.SESSION_VERSION_ATTR, updated.getSessionVersion());
+        log.info("[user] {} 修改了自己的密码，其他会话已失效", user.getEmail());
     }
 
     // ------------------------------------------------------------ 魔法链接

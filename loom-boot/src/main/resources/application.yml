@@ -60,12 +60,29 @@ loom:
   secret-key: ${LOOM_SECRET_KEY:}
   # 站点历史用的 git 可执行文件
   git-exe: ${LOOM_GIT_EXE:git}
-  # 首次启动（用户表为空）时创建演示管理员；生产环境务必设为 false
+  # ------------------------------------------------------------------ 首个管理员（生产必读）
+  # 这三项决定"第一次启动时创建谁"，而自助注册默认是关的 —— 所以它就是
+  # 生产环境里唯一能长出管理员的路径：
+  #   demo-seed     = true 时，仅在 users 表为空时创建下面这个账号（只执行一次）
+  #   demo-email    = 这个管理员的登录邮箱
+  #   demo-password = 它的初始密码（10-100 位）
+  #
+  # 生产首启的正确姿势是「换成自己的种子」，不是「关掉种子」：
+  #     LOOM_DEMO_SEED=true
+  #     LOOM_DEMO_EMAIL=you@your-domain.com
+  #     LOOM_DEMO_PASSWORD=<一个强密码>
+  # 然后【首次登录后立刻在设置页改掉密码】（POST /api/auth/password，改完其他会话失效）。
+  #
+  # ⚠ LOOM_DEMO_SEED=false 且库是空的 = 一个账号都没有 = 谁也不能登录
+  #   （后台进不去，连管理员建用户接口都调不了；前端也没有注册入口）。
+  #   那时只能手工往 users 表写一行，或把种子打开重启一次。
   demo-seed: ${LOOM_DEMO_SEED:true}
-  # 演示账号（前端从 /api/public/demo 读同一份，不需要再写一遍）
   demo-email: ${LOOM_DEMO_EMAIL:lin@loom.local}
   demo-password: ${LOOM_DEMO_PASSWORD:loom1234}
   demo-display-name: 林知夏
+  # 注意：GET /api/public/demo 会把这组邮箱+密码原样吐给未登录访客
+  # （前端已经不再消费它，登录页不再展示演示账号）。生产上请把种子密码当成
+  # 一次性口令 —— 首启登录后马上改掉，这个接口就没有价值了。
 
   # 模型接入
   # 每一把 Key 都跟模型走：models.api_key_cipher（平台模型由管理员在后台填）。

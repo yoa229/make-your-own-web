@@ -36,7 +36,28 @@ const categories = computed(() => app.categories.value);
 /** 可选引擎：`GET /api/agents` 只下发启用中的引擎 */
 const engines = computed(() => app.agents.value);
 
+/**
+ * 真正能选的引擎：`kind='cli'` 但命令解析不到（harness 没装）的不能选。
+ *
+ * <p>默认值也从这里挑 —— 否则会默认选中一个跑不起来的引擎，用户点「开始」才看到报错。
+ */
+const usableEngines = computed(() => engines.value.filter((a) => app.isEngineAvailable(a)));
+
 const selectedAgent = computed(() => engines.value.find((a) => a.id === form.agentId));
+
+/**
+ * 选中的引擎是不是<b>不受平台沙箱限制</b>的 harness。
+ *
+ * <p>判据只有后端下发的 `sandboxed`：`kind='cli'` 且命令里没有工具白名单 /
+ * 权限模式 / 平台受限设置时，它是一个普通子进程 —— 能碰整台机器的文件。
+ * `kind='llm'` 不在此列（平台自己发 HTTP 请求，没有进程可越界）。
+ *
+ * <p>放在这一步而不是只放在 Agent 工坊：真正"按下开始造站"发生在这里，
+ * 风险提示必须和这次选择出现在同一屏。
+ */
+const selectedEngineUnrestricted = computed(
+  () => selectedAgent.value?.kind === "cli" && !selectedAgent.value?.sandboxed
+);
 
 /**
  * 当前引擎能驱动的模型：引擎的 `protocols` 与模型的 `protocols` 有交集。
@@ -62,8 +83,8 @@ function syncChoices() {
   if (!categories.value.includes(form.category)) {
     form.category = categories.value[0] ?? "";
   }
-  if (!engines.value.some((a) => a.id === form.agentId)) {
-    form.agentId = engines.value[0]?.id ?? "";
+  if (!usableEngines.value.some((a) => a.id === form.agentId)) {
+    form.agentId = usableEngines.value[0]?.id ?? "";
   }
   pickDefaultModel();
 }
@@ -162,20 +183,35 @@ function goStudio() {
                   v-for="a in engines"
                   :key="a.id"
                   class="agent-choice"
-                  :class="{ active: form.agentId === a.id }"
+                  :class="{ active: form.agentId === a.id, disabled: !app.isEngineAvailable(a) }"
                   :style="{ '--agent-accent': a.accent }"
+                  :disabled="!app.isEngineAvailable(a)"
+                  :title="app.isEngineAvailable(a) ? '' : '这个 harness 还没装在这台服务器上'"
                   @click="form.agentId = a.id"
                 >
                   <span class="agent-mark">{{ a.name.slice(0, 1) }}</span>
                   <div>
                     <b>{{ a.name }}</b>
-                    <small>{{ a.vendor }} · {{ a.protocols.map((p) => app.protocolName(p)).join(" / ") || "—" }}</small>
+                    <small>
+                      {{ app.engineKindLabel(a.kind) }} · {{ a.vendor }} ·
+                      {{ a.protocols.map((p) => app.protocolName(p)).join(" / ") || "—" }}
+                    </small>
                     <p>{{ a.description }}</p>
+                    <small v-if="!app.isEngineAvailable(a)" class="muted">未安装 —— 选不了</small>
                   </div>
                   <Check v-if="form.agentId === a.id" :size="16" class="agent-check" />
                 </button>
               </div>
               <p v-if="!engines.length" class="manage-empty">目录里还没有启用的引擎，请联系管理员。</p>
+              <p v-else-if="!usableEngines.length" class="manage-empty">
+                目录里的引擎都没装在这台服务器上（harness 缺失），请联系管理员。
+              </p>
+              <!--
+                不受沙箱限制的 harness：选择它的这一刻就把风险说清楚（不禁用，用户自己决定）
+              -->
+              <p v-if="selectedEngineUnrestricted" class="form-error">
+                「{{ selectedAgent?.name }}」不受平台沙箱限制，运行时可访问整台机器的文件。仅建议在容器内使用。
+              </p>
               <div class="field">
                 <span>模型 · {{ selectedAgent?.name ?? "—" }}</span>
                 <div class="model-list">

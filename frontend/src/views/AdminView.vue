@@ -2,15 +2,15 @@
 import { computed, onMounted, reactive, ref } from "vue";
 import {
   Users, Globe2, MessageSquare, ShieldAlert, LogOut, Ban, Power, AlertTriangle, Boxes,
-  Pencil, Plus, Trash2, X, Loader2
+  Pencil, Plus, Trash2, X, Loader2, KeyRound
 } from "lucide-vue-next";
 import { app } from "@/stores/app";
 import { api, ApiError } from "@/lib/api";
 import { adoptPage, pageQuery, pagingState, reloadPage } from "@/lib/paging";
 import PagerBar from "@/components/PagerBar.vue";
 import type {
-  AdminCatalog, AdminOverview, AdminUser, Agent, AgentInput, AuditEntry, DeploymentEntry,
-  Model, ModelInput, PageResult, PendingRepublish, ProtocolDetail
+  AdminAgent, AdminCatalog, AdminOverview, AdminSetting, AdminUser, AdminUserCreate, Agent, AgentInput,
+  AuditEntry, DeploymentEntry, EngineKind, Model, ModelInput, PageResult, PendingRepublish, ProtocolDetail
 } from "@/types";
 
 /*
@@ -70,7 +70,8 @@ async function load() {
   try {
     await loadOverview();
     await Promise.all([
-      loadUsers(), loadAudit(), loadDeployments(), loadCatalog(), loadPendingRepublish()
+      loadUsers(), loadAudit(), loadDeployments(), loadCatalog(), loadPendingRepublish(),
+      loadRegistrationFlag()
     ]);
   } finally {
     loading.value = false;
@@ -228,6 +229,207 @@ async function suspend(user: { id: string; suspended: boolean }) {
   } finally { busy.value = ""; }
 }
 
+// ------------------------------------------------------------ 重置密码
+
+/**
+ * 管理员重置<b>别人</b>的密码（`POST /api/admin/users/{id}/password`）。
+ *
+ * <p>这是"用户忘了密码、平台又没有自助找回"时唯一的路：密码一换，
+ * 该用户<b>所有</b>会话立刻失效（后端递增 sessionVersion），他得用新密码重新登录。
+ *
+ * <p>刻意不用 {@link askReason}（{@code window.prompt}）：那个对话框会把密码
+ * <b>明文回显</b>在一个系统级窗口里，长得就像在让人截图。这里用页面内的弹窗，
+ * 输入框是 {@code type="password"}，原因也不让管理员填 —— 后端把审计理由
+ * 写死成「管理员重置了密码」，于是密码不可能被顺手打进 reason。
+ *
+ * <p>自己那一行不给点：重置自己会把自己也踢下线（包括正在用的这一台），
+ * 后端同样会拒绝；改自己的密码请走设置页的「修改密码」。
+ */
+const resetTarget = ref<AdminUser | null>(null);
+const resetSecret = ref("");
+const resetSaving = ref(false);
+const resetError = ref("");
+
+function openReset(user: AdminUser) {
+  resetTarget.value = user;
+  resetSecret.value = "";
+  resetError.value = "";
+}
+
+function closeReset() {
+  resetTarget.value = null;
+  resetSecret.value = "";
+  resetError.value = "";
+}
+
+async function saveResetPassword() {
+  const target = resetTarget.value;
+  if (!target || resetSaving.value) return;
+  if (resetSecret.value.length < 10) {
+    resetError.value = "密码至少 10 位（后端规则 10-100 位）。";
+    return;
+  }
+  resetSaving.value = true;
+  resetError.value = "";
+  try {
+    await api(`/api/admin/users/${target.id}/password`, {
+      method: "POST",
+      body: JSON.stringify({ newPassword: resetSecret.value })
+    });
+    app.notify(`已重置 ${target.email} 的密码，该用户的登录状态已失效。`, "success");
+    closeReset();
+    // 只重拉"被这次动作改到"的两块：用户表当前页（会话数会变）+ 审计（多了一条）
+    await Promise.all([reloadPage(usersPaging, loadUsers), loadAudit()]);
+  } catch (e) {
+    resetError.value = e instanceof ApiError ? e.message : "重置失败，请稍后再试";
+  } finally {
+    resetSaving.value = false;
+  }
+}
+
+// ------------------------------------------------------------ 自助注册开关
+
+/** 设置项的键名（后端 `AppSetting.REGISTRATION_ENABLED`，默认 false） */
+const REGISTRATION_KEY = "registration.enabled";
+
+/**
+ * `registration.enabled` 的当前值；`null` = 还没拉到（按钮置灰、不猜一个状态出来）。
+ *
+ * <p>值是唯一事实来源：读 `GET /api/admin/settings`，写 `PATCH /api/admin/settings/{key}`。
+ * 改完立刻生效 —— 登录页的注册入口读的是 `/api/public/config`，同一次请求就变。
+ */
+const registrationOpen = ref<boolean | null>(null);
+const registrationSaving = ref(false);
+
+async function loadRegistrationFlag() {
+  try {
+    const rows = await api<AdminSetting[]>("/api/admin/settings");
+    const row = rows.find((item) => item.key === REGISTRATION_KEY);
+    registrationOpen.value = row ? row.value === "true" : null;
+  } catch (e) {
+    app.notify(e instanceof ApiError ? e.message : "设置项加载失败", "error");
+  }
+}
+
+/**
+ * 一键开关自助注册。
+ *
+ * <p>为什么这个开关长在「所有人」这块：它决定"账号从哪来"。
+ * 打开 = 登录页出现注册入口；关闭 = 只能由管理员在这里新建用户。
+ */
+async function toggleRegistration() {
+  const current = registrationOpen.value;
+  if (registrationSaving.value || current === null) return;
+  const next = !current;
+  registrationSaving.value = true;
+  try {
+    const saved = await api<AdminSetting>(`/api/admin/settings/${REGISTRATION_KEY}`, {
+      method: "PATCH",
+      body: JSON.stringify({ value: String(next) })
+    });
+    registrationOpen.value = saved.value === "true";
+    app.notify(
+      next ? "已开放自助注册：登录页会出现注册入口。" : "已关闭自助注册：账号改为由管理员创建。",
+      "success"
+    );
+    // 改设置会落一条审计（UPDATE_SETTING），顺手把审计表刷新
+    await loadAudit();
+  } catch (e) {
+    app.notify(e instanceof ApiError ? e.message : "设置没改成", "error");
+  } finally {
+    registrationSaving.value = false;
+  }
+}
+
+// ------------------------------------------------------------ 新建用户
+
+/**
+ * 管理员手工建用户（`POST /api/admin/users`）。
+ *
+ * <p>为什么要有这个表单：自助注册是<b>默认关闭</b>的（设置项
+ * `registration.enabled`），关了之后管理台就是唯一的开户入口。
+ * 所以这里的字段与规则必须和自助注册一致：邮箱（唯一）、昵称（必填）、
+ * 密码（10-100 位，后端用 BCrypt 哈希落库，<b>不会</b>回显）。
+ */
+const userOpen = ref(false);
+const userSaving = ref(false);
+const userForm = reactive({
+  email: "",
+  nickname: "",
+  password: "",
+  /** 站点上限：留空 = 用平台默认（设置项 `default-site-limit`），不在前端编一个数字 */
+  siteLimit: "" as string | number,
+  /** 是否管理员：默认普通用户 */
+  admin: false
+});
+
+function openUser() {
+  // 每次都从干净状态开始：上一次建完的邮箱/密码不能残留在表单里
+  userForm.email = "";
+  userForm.nickname = "";
+  userForm.password = "";
+  userForm.siteLimit = "";
+  userForm.admin = false;
+  userOpen.value = true;
+}
+
+/**
+ * 「站点上限」输入框 → 请求字段。
+ *
+ * <p>留空返回 `null`（= 不传，后端用 `default-site-limit`）。参数类型写成
+ * `string | number`：`<input type="number">` 配 v-model 时 Vue 会把值转成 number，
+ * 再调 `.trim()` 会抛 TypeError（同 `tokensForSave` 那个坑）。
+ */
+function siteLimitForSave(value: string | number | null | undefined): number | null {
+  const trimmed = String(value ?? "").trim();
+  if (!trimmed) return null;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed < 0) return null;
+  return Math.round(parsed);
+}
+
+async function saveUser() {
+  // 任何"点了没反应"都要给原因：静默 return 是最难排查的失败
+  if (userSaving.value) return;
+  const email = userForm.email.trim();
+  const nickname = userForm.nickname.trim();
+  const password = userForm.password;
+  if (!email) {
+    app.notify("邮箱不能为空。", "error");
+    return;
+  }
+  if (!nickname) {
+    app.notify("昵称不能为空。", "error");
+    return;
+  }
+  // 与后端（以及自助注册）保持同一条规则：10-100 位
+  if (password.length < 10) {
+    app.notify("密码至少 10 位。", "error");
+    return;
+  }
+  const body: AdminUserCreate = { email, nickname, password, admin: userForm.admin };
+  const siteLimit = siteLimitForSave(userForm.siteLimit);
+  // 留空就不传：让后端用 default-site-limit，而不是在这里编一个数
+  if (siteLimit != null) body.siteLimit = siteLimit;
+
+  userSaving.value = true;
+  try {
+    const created = await api<AdminUser>("/api/admin/users", {
+      method: "POST",
+      body: JSON.stringify(body)
+    });
+    userOpen.value = false;
+    app.notify(`已创建用户 ${created.nickname || created.email}。`, "success");
+    // 用户表多了一行（当前页 + 总数都对不上了）、审计多了一条、概览的「用户」数也变了
+    await Promise.all([reloadPage(usersPaging, loadUsers), loadAudit(), loadOverview()]);
+  } catch (e) {
+    // 邮箱已存在是 409，消息直接说清楚了；原样显示，别改写成"操作失败"
+    app.notify(e instanceof ApiError ? e.message : "创建失败", "error");
+  } finally {
+    userSaving.value = false;
+  }
+}
+
 async function offline(siteId: string) {
   const reason = askReason("强制下线站点");
   if (!reason) return;
@@ -329,7 +531,7 @@ const DEFAULT_ACCENT = "#C9F06B";
 
 const engineOpen = ref(false);
 const engineSaving = ref(false);
-const engineEditing = ref<Agent | null>(null);
+const engineEditing = ref<AdminAgent | null>(null);
 const engineForm = reactive({
   name: "",
   vendor: "",
@@ -338,10 +540,14 @@ const engineForm = reactive({
   accent: DEFAULT_ACCENT,
   protocols: [] as string[],
   capabilities: "",
-  enabled: true
+  enabled: true,
+  /** llm = 直接调模型 API；cli = 起外部 harness 进程 */
+  kind: "llm" as EngineKind,
+  /** 仅 kind='cli'：harness 启动命令（管理员配置，不来自用户输入） */
+  command: ""
 });
 
-function openEngine(agent: Agent | null) {
+function openEngine(agent: AdminAgent | null) {
   engineEditing.value = agent;
   engineForm.name = agent?.name ?? "";
   engineForm.vendor = agent?.vendor ?? "";
@@ -351,6 +557,9 @@ function openEngine(agent: Agent | null) {
   engineForm.protocols = [...(agent?.protocols ?? [])];
   engineForm.capabilities = (agent?.capabilities ?? []).join(", ");
   engineForm.enabled = agent?.enabled ?? true;
+  engineForm.kind = agent?.kind ?? "llm";
+  // 只有管理端目录下发 command；普通目录与公开接口都没有它
+  engineForm.command = agent?.command ?? "";
   engineOpen.value = true;
 }
 
@@ -380,6 +589,11 @@ async function saveEngine() {
     app.notify("至少选一个协议。", "error");
     return;
   }
+  // 真 harness 必须给启动命令；后端也会拦，但前端先说清楚，省一次无用请求
+  if (engineForm.kind === "cli" && !engineForm.command.trim()) {
+    app.notify("真 Harness 必须填写启动命令。", "error");
+    return;
+  }
   const body: AgentInput = {
     name: engineForm.name.trim(),
     vendor: engineForm.vendor.trim(),
@@ -388,7 +602,10 @@ async function saveEngine() {
     accent: engineForm.accent,
     protocols: [...engineForm.protocols],
     capabilities: splitTags(engineForm.capabilities),
-    enabled: engineForm.enabled
+    enabled: engineForm.enabled,
+    kind: engineForm.kind,
+    // kind=llm 时不发命令：后端会把这一列清空
+    command: engineForm.kind === "cli" ? engineForm.command.trim() : null
   };
   engineSaving.value = true;
   try {
@@ -683,14 +900,18 @@ function deploySize(d: DeploymentEntry): string {
         停用后不会出现在造站弹窗与 Agent 工坊。
       </p>
       <div class="admin-table">
-        <div class="admin-row admin-head-row"><span>引擎</span><span>协议</span><span>能力</span><span>模型</span><span>状态</span><span>操作</span></div>
+        <div class="admin-row admin-head-row"><span>引擎</span><span>协议</span><span>类型</span><span>模型</span><span>状态</span><span>操作</span></div>
         <div v-for="e in engines" :key="e.id" class="admin-row">
           <div class="admin-user">
             <span class="avatar avatar-sm" :style="{ background: e.accent }">{{ e.name.slice(0, 1) }}</span>
             <div><b>{{ e.name }}</b><small>{{ e.id }} · {{ e.vendor }} · v{{ e.version }}</small></div>
           </div>
           <span class="mono">{{ e.protocols.map((p) => app.protocolName(p)).join(" / ") || "—" }}</span>
-          <span class="muted">{{ e.capabilities.join(" · ") || "—" }}</span>
+          <!-- 类型 + 是否装得上：cli 引擎的命令解析不到时标「未安装」 -->
+          <span>
+            <span class="mini-tag" :class="{ muted: e.kind !== 'cli' }">{{ app.engineKindLabel(e.kind) }}</span>
+            <span v-if="!e.available" class="mini-tag muted">未安装</span>
+          </span>
           <span class="mono">{{ e.models.length }}</span>
           <span class="status-pill" :class="e.enabled ? 'status-running' : 'status-draft'"><i /> {{ e.enabled ? "启用" : "停用" }}</span>
           <div class="admin-actions">
@@ -817,8 +1038,36 @@ function deploySize(d: DeploymentEntry): string {
           <span class="eyebrow">USERS · 共 {{ usersPaging.total }} 位</span>
           <h2>所有人</h2>
         </div>
-        <span class="muted small">强制下线会吊销登录会话；暂停会阻止新的运行。今天有 {{ data?.activeToday ?? 0 }} 位活跃用户。</span>
+        <div style="display: flex; align-items: center; gap: 14px; flex-wrap: wrap">
+          <span class="muted small">强制下线会吊销登录会话；暂停会阻止新的运行；重置密码同样会吊销会话。今天有 {{ data?.activeToday ?? 0 }} 位活跃用户。</span>
+          <!-- 自助注册默认关闭：账号由管理员在这里建 -->
+          <button class="btn ghost sm" @click="openUser"><Plus :size="13" /> 新建用户</button>
+        </div>
       </div>
+      <!-- 自助注册开关：决定"账号从哪来"，所以就在「所有人」这块顶上 -->
+      <div class="toggle-row">
+        <span>
+          <b>开放自助注册</b>
+          <small>
+            {{ registrationOpen === null
+              ? "正在读取设置项…"
+              : registrationOpen
+                ? "当前开放：登录页会出现注册入口，任何人都能自己注册。"
+                : "当前关闭：默认状态，登录页没有注册入口，账号只能由管理员在这里创建。" }}
+          </small>
+        </span>
+        <button
+          class="switch"
+          :class="{ on: registrationOpen === true }"
+          :disabled="registrationSaving || registrationOpen === null"
+          title="改完立刻生效：登录页的注册入口读的是同一个设置项"
+          @click.prevent="toggleRegistration"
+        ><i /></button>
+      </div>
+      <p class="settings-note">
+        自助注册关闭时，账号只能在这里创建（密码由管理员设定，落库即哈希，之后不再显示）。
+        站点上限留空就用平台默认值；勾选「管理员」会得到一个能和这里看见同样东西的账号，请谨慎。
+      </p>
       <div class="admin-table">
         <div class="admin-row admin-head-row"><span>用户</span><span>角色</span><span>站点</span><span>会话</span><span>状态</span><span>操作</span></div>
         <div v-for="u in users" :key="u.id" class="admin-row">
@@ -830,6 +1079,13 @@ function deploySize(d: DeploymentEntry): string {
           <div class="admin-actions">
             <button class="icon-button" title="强制下线" :disabled="busy === u.id" @click="forceLogout(u.id)"><LogOut :size="14" /></button>
             <button class="icon-button" :title="u.suspended ? '恢复账号' : '暂停账号'" :disabled="busy === u.id" @click="suspend(u)"><Ban :size="14" /></button>
+            <!-- 自己那一行不给重置：会把自己也踢下线，改自己的密码走设置页 -->
+            <button
+              class="icon-button"
+              :title="u.id === app.state.user?.id ? '改自己的密码请到设置页' : '重置密码'"
+              :disabled="u.id === app.state.user?.id"
+              @click="openReset(u)"
+            ><KeyRound :size="14" /></button>
           </div>
         </div>
         <div v-if="!users.length" class="manage-empty">还没有用户。</div>
@@ -924,7 +1180,7 @@ function deploySize(d: DeploymentEntry): string {
       />
     </section>
 
-    <aside class="admin-note"><AlertTriangle :size="17" /> 所有写操作（暂停、强制下线、站点下线、目录改动）都会落审计记录，包含原因与操作人。</aside>
+    <aside class="admin-note"><AlertTriangle :size="17" /> 所有写操作（新建用户、暂停、强制下线、站点下线、目录与开关改动）都会落审计记录，包含原因与操作人。</aside>
 
     <Teleport to="body">
       <div v-if="engineOpen" class="modal-backdrop" @mousedown.self="engineOpen = false">
@@ -969,6 +1225,43 @@ function deploySize(d: DeploymentEntry): string {
                 <span v-if="!protocolOptions.length" class="muted small">正在读取协议…</span>
               </div>
             </div>
+            <div class="field">
+              <span>执行方式</span>
+              <div class="chip-row">
+                <button
+                  class="chip"
+                  :class="{ active: engineForm.kind === 'llm' }"
+                  @click="engineForm.kind = 'llm'"
+                >API 直连</button>
+                <button
+                  class="chip"
+                  :class="{ active: engineForm.kind === 'cli' }"
+                  @click="engineForm.kind = 'cli'"
+                >真 Harness</button>
+              </div>
+              <small class="muted">
+                {{ engineForm.kind === "cli"
+                  ? "平台会起一个外部进程，由它自己读写站点目录（需要在这台服务器上装好）。"
+                  : "平台自己拼提示词、直接调用模型 HTTP API，不需要在服务器上装任何东西。" }}
+              </small>
+            </div>
+            <label v-if="engineForm.kind === 'cli'" class="field">
+              <span>harness 启动命令</span>
+              <input
+                v-model="engineForm.command"
+                maxlength="500"
+                spellcheck="false"
+                placeholder="例如：dsh --profile headless"
+              />
+              <small class="muted">
+                命令直接交给进程执行，<b>不</b>经过 shell —— 不要写 <code>;</code> <code>|</code> <code>&amp;&amp;</code>。
+                用户提示词默认从 stdin 传入；命令里写 <code>{prompt}</code> 则作为单个参数传入
+                （仅限可直接执行的程序，<code>.cmd</code> / <code>cmd.exe</code> 不行）。
+              </small>
+              <small v-if="engineEditing && !engineEditing.available" class="muted">
+                当前状态：<b>未安装</b> —— 这台服务器上解析不到这条命令，用户暂时用不了这个引擎。
+              </small>
+            </label>
             <label class="field">
               <span>能力（逗号分隔）</span>
               <input v-model="engineForm.capabilities" maxlength="200" placeholder="例如：long_task, tools, vision" />
@@ -1066,6 +1359,92 @@ function deploySize(d: DeploymentEntry): string {
               <Loader2 v-if="modelSaving" :size="13" class="spin" />{{ modelSaving ? "正在保存…" : "保存模型" }}
             </button>
             <button class="btn ghost sm" :disabled="modelSaving" @click="modelOpen = false">取消</button>
+          </div>
+        </section>
+      </div>
+    </Teleport>
+
+    <!--
+      新建用户：自助注册关闭（registration.enabled=false，默认）时的唯一开户入口。
+      密码是"只写"字段 —— 建完就没了，后端只存 BCrypt 哈希，任何接口都不会回显。
+    -->
+    <Teleport to="body">
+      <div v-if="userOpen" class="modal-backdrop" @mousedown.self="userOpen = false">
+        <section class="create-modal" role="dialog" aria-modal="true" aria-label="新建用户">
+          <button class="modal-x icon-button" aria-label="关闭" @click="userOpen = false"><X :size="18" /></button>
+          <div class="modal-head">
+            <span class="eyebrow">NEW USER</span>
+            <h2>新建用户</h2>
+            <p>账号由管理员创建，密码至少 10 位。建好后把邮箱与密码线下交给本人，让他自己在设置里改。</p>
+          </div>
+          <div class="modal-body">
+            <label class="field">
+              <span>邮箱（登录名）</span>
+              <input v-model="userForm.email" type="email" autocomplete="off" maxlength="120" placeholder="例如：lin@loom.local" />
+            </label>
+            <label class="field">
+              <span>昵称</span>
+              <input v-model="userForm.nickname" maxlength="40" placeholder="例如：林知夏" />
+            </label>
+            <label class="field">
+              <span>密码（10-100 位，创建后不再显示）</span>
+              <input v-model="userForm.password" type="password" autocomplete="new-password" minlength="10" maxlength="100" placeholder="至少 10 位" />
+            </label>
+            <label class="field">
+              <span>站点上限（留空则用平台默认值）</span>
+              <input v-model="userForm.siteLimit" type="number" min="0" step="1" placeholder="留空 = 用 default-site-limit" />
+            </label>
+            <label class="toggle-row">
+              <span><b>管理员</b><small>能看到并操作这个管理台的全部内容；默认是普通用户</small></span>
+              <button class="switch" :class="{ on: userForm.admin }" @click.prevent="userForm.admin = !userForm.admin"><i /></button>
+            </label>
+          </div>
+          <div class="modal-actions">
+            <button class="btn primary sm" :disabled="userSaving || !userForm.email.trim() || !userForm.nickname.trim()" @click="saveUser">
+              <Loader2 v-if="userSaving" :size="13" class="spin" />{{ userSaving ? "正在创建…" : "创建用户" }}
+            </button>
+            <button class="btn ghost sm" :disabled="userSaving" @click="userOpen = false">取消</button>
+          </div>
+        </section>
+      </div>
+    </Teleport>
+
+    <!--
+      重置密码：管理员替别人换一个新密码（对方忘了密码、平台又没有自助找回时的唯一出路）。
+      输入框是 type=password，且刻意不用 window.prompt —— 那个会把明文回显在屏幕上。
+      提交后后端递增 sessionVersion，对方所有会话立刻失效；审计里只写「管理员重置了密码」。
+    -->
+    <Teleport to="body">
+      <div v-if="resetTarget" class="modal-backdrop" @mousedown.self="closeReset">
+        <section class="create-modal" role="dialog" aria-modal="true" aria-label="重置密码">
+          <button class="modal-x icon-button" aria-label="关闭" @click="closeReset"><X :size="18" /></button>
+          <div class="modal-head">
+            <span class="eyebrow">RESET PASSWORD</span>
+            <h2>重置「{{ resetTarget.nickname }}」的密码</h2>
+            <p>
+              {{ resetTarget.email }} 现有的登录会立刻失效，他需要用这个新密码重新登录。
+              密码不会回显，也不会写进审计：换完把它线下交给本人，让他登录后自己再改一次。
+            </p>
+          </div>
+          <div class="modal-body">
+            <label class="field">
+              <span>新密码（10-100 位，提交后不再显示）</span>
+              <input
+                v-model="resetSecret"
+                type="password"
+                autocomplete="new-password"
+                minlength="10"
+                maxlength="100"
+                placeholder="至少 10 位"
+              />
+            </label>
+            <p v-if="resetError" class="form-error">{{ resetError }}</p>
+          </div>
+          <div class="modal-actions">
+            <button class="btn primary sm" :disabled="resetSaving || resetSecret.length < 10" @click="saveResetPassword">
+              <Loader2 v-if="resetSaving" :size="13" class="spin" />{{ resetSaving ? "正在重置…" : "重置密码" }}
+            </button>
+            <button class="btn ghost sm" :disabled="resetSaving" @click="closeReset">取消</button>
           </div>
         </section>
       </div>

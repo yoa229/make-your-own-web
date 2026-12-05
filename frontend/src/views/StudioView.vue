@@ -61,6 +61,16 @@ const previewSrc = computed(() => site.value ? `${site.value.previewUrl}?v=${pre
 const sessions = computed(() => app.sessions.value);
 const contextPct = computed(() => session.value?.contextUsed ?? 0);
 const agentName = computed(() => app.agentName(session.value?.agentId));
+/**
+ * 这一轮用的引擎。
+ *
+ * <p>`kind='cli'` 且 harness 没装时它是<b>不可用的</b>：铸造台不该假装能发消息，
+ * 否则用户点发送只会收到一句"未安装"的服务端报错。
+ */
+const currentAgent = computed(() =>
+  app.agents.value.find((a) => a.id === session.value?.agentId) ?? null
+);
+const agentUnavailable = computed(() => !!currentAgent.value && !app.isEngineAvailable(currentAgent.value));
 const modelName = computed(() => app.modelName(session.value?.modelId));
 /**
  * 还没有任何产物：建站时后端不生成初始页面，`public/` 是空的，
@@ -452,15 +462,25 @@ function toolIcon(kind: string) {
           />
           <div class="composer-foot">
             <div class="composer-meta">
-              <span class="mini-pill"><span class="agent-dot" :style="{ background: app.agents.value.find(a => a.id === session?.agentId)?.accent }" /> {{ agentName }}</span>
+              <span class="mini-pill"><span class="agent-dot" :style="{ background: currentAgent?.accent }" /> {{ agentName }}</span>
+              <span class="mini-pill muted">{{ app.engineKindLabel(currentAgent?.kind) }}</span>
               <span class="mini-pill muted">{{ modelName }}</span>
               <span class="mini-pill muted">Ctrl + Enter 发送</span>
             </div>
-            <button class="send-button" :disabled="!input.trim() || sending" aria-label="发送" @click="send()">
+            <button
+              class="send-button"
+              :disabled="!input.trim() || sending || agentUnavailable"
+              :title="agentUnavailable ? '这个引擎的 harness 没装在这台服务器上' : ''"
+              aria-label="发送"
+              @click="send()"
+            >
               <Loader2 v-if="sending" :size="17" class="spin" />
               <Send v-else :size="17" />
             </button>
           </div>
+          <p v-if="agentUnavailable" class="muted small">
+            引擎「{{ agentName }}」的 harness 还没装在这台服务器上，这一轮发不出去。请联系管理员安装，或换一个引擎。
+          </p>
         </div>
       </section>
 

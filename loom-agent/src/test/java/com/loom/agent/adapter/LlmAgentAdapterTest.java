@@ -126,7 +126,7 @@ class LlmAgentAdapterTest {
     }
 
     private RunContext context(String userContent) {
-        return new RunContext("u_1", "site_1", publicDir, agent, model, "",
+        return new RunContext("u_1", "site_1", "我的站点", "个人作品", publicDir, agent, model, "",
                 List.of(), userContent, () -> false);
     }
 

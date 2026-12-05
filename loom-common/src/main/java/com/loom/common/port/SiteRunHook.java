@@ -24,4 +24,24 @@ public interface SiteRunHook {
     default void onRunFailed(String siteId, String reason) {
         // 默认什么都不做
     }
+
+    /**
+     * 站点的展示信息 —— 让 Agent 知道"自己在给谁干活"。
+     *
+     * <p>{@code cli} 引擎把站名与分类写进 harness 的提示词里（{@code LlmAgentAdapter}
+     * 用的是自己那套文件块协议，不需要）。这是一条<b>只读</b>的旁路：
+     * 站点模块没装配时返回 null，适配器就只用 {@code siteId}。
+     *
+     * <p>默认实现返回 null：历史实现（以及只看站点的调用方）不需要改动。
+     */
+    default SiteBrief siteBrief(String siteId) {
+        return null;
+    }
+
+    /**
+     * @param name     站点名
+     * @param category 气质分类（可能为空）
+     */
+    record SiteBrief(String name, String category) {
+    }
 }

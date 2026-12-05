@@ -63,11 +63,21 @@ public class SecurityConfig {
                 .csrf(csrf -> csrf
                         .csrfTokenRepository(CookieCsrfTokenRepository.withHttpOnlyFalse())
                         .csrfTokenRequestHandler(csrfHandler)
-                        // 登录类接口在拿到 token 之前就要能调，故豁免
+                        // 登录类接口在拿到 token 之前就要能调，故豁免 —— 但<b>逐个列出</b>，
+                        // 不写 /api/auth/**：那个通配符会把 POST /api/auth/password
+                        // （改已登录账号的凭据）也一起豁免掉。新加的认证接口默认
+                        // 受 CSRF 保护，是安全的那一侧。
+                        .ignoringRequestMatchers(
+                                "/api/auth/login", "/api/auth/register", "/api/auth/logout",
+                                "/api/auth/magic-link", "/api/auth/magic-link/consume")
                         // /api/public/**：匿名公开接口（网站中心、Nginx mirror 的访问计数），
                         // 没有会话可被 CSRF 借用，豁免不会削弱任何已登录用户的防护
-                        .ignoringRequestMatchers("/api/auth/**", "/api/public/**"))
+                        .ignoringRequestMatchers("/api/public/**"))
                 .authorizeHttpRequests(auth -> auth
+                        // 改密码要登录态 —— 必须写在 /api/auth/** 的 permitAll 之前
+                        // （同一个 URL 多条规则时先匹配先生效）。服务层还会再
+                        // requireCurrent() 一次，URL 级只是第一道。
+                        .requestMatchers("/api/auth/password").authenticated()
                         .requestMatchers("/api/auth/**", "/api/public/**", "/error").permitAll()
                         .requestMatchers("/api/admin/**").hasRole("ADMIN")
                         .requestMatchers("/api/**").authenticated()

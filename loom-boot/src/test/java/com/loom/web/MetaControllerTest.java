@@ -39,9 +39,15 @@ class MetaControllerTest {
                 new MetaController(new FakeAuth(user), new FakeCategories(categories))).build();
     }
 
+    /**
+     * 未登录只能拿到公开元数据。
+     *
+     * <p>{@code demo} 参数保留下来只是为了让"演示账号已经删掉"那条用例读起来完整 ——
+     * 它<b>不再传给控制器</b>：{@code PublicMetaController} 已经只依赖分类服务。
+     */
     private MockMvc anonymous(List<String> categories, DemoAccountProperties demo) {
         return MockMvcBuilders.standaloneSetup(
-                new PublicMetaController(new FakeCategories(categories), demo)).build();
+                new PublicMetaController(new FakeCategories(categories))).build();
     }
 
     private static User user(String id) {
@@ -108,18 +114,12 @@ class MetaControllerTest {
     }
 
     @Test
-    @DisplayName("★ 演示账号：开种子时给一份，关种子时 data 为 null（前端据此隐藏入口）")
-    void demoAccountFollowsSeedFlag() throws Exception {
+    @DisplayName("★ 演示账号接口已删除：未登录也拿不到任何凭据")
+    void demoEndpointIsGone() throws Exception {
+        // 曾经这里返回 { email, password, displayName }，把管理员密码明文发给任何访客。
+        // 现在整个端点不存在 —— 路由匹配不上就是 404（而不是 401，说明它真的没了）。
         anonymous(List.of(), demo(true)).perform(get("/api/public/demo"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.data.email").value("lin@loom.local"))
-                .andExpect(jsonPath("$.data.password").value("loom1234"))
-                .andExpect(jsonPath("$.data.displayName").value("林知夏"));
-
-        anonymous(List.of(), demo(false)).perform(get("/api/public/demo"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.code").value(0))
-                .andExpect(jsonPath("$.data").doesNotExist());
+                .andExpect(status().isNotFound());
     }
 
     @Test

@@ -254,6 +254,59 @@ function confirmForceDelete() {
   if (!pending) return;
   void removeModel(pending.model, true);
 }
+
+/* ------------------------------------------------------------------ 修改密码 */
+
+/**
+ * 修改<b>自己</b>的密码（`POST /api/auth/password`）。
+ *
+ * <p>为什么非要填当前密码：光有会话不足以换掉密码 —— 一台没锁屏的浏览器
+ * 不该等于"谁坐下来都能把账号密码改掉"。
+ *
+ * <p>为什么改完不跳登录页：后端递增 `sessionVersion` 会让<b>其他设备</b>上的会话
+ * 在下一个请求时失效，同时把新版本号写回<b>当前</b>会话。所以这一台继续能用，
+ * 这里也就不重跑 `init()`、不清表单以外的任何状态。
+ *
+ * <p>「新密码不能与当前密码相同」前端先拦一次（省一次往返、错误也更早出现），
+ * 后端仍然会再判一次 —— 校验的唯一事实来源始终是后端。
+ */
+const pwd = reactive({ current: "", next: "", confirm: "" });
+const pwdSaving = ref(false);
+const pwdError = ref("");
+
+async function changePassword() {
+  if (pwdSaving.value) return;
+  pwdError.value = "";
+  if (!pwd.current) {
+    pwdError.value = "请先填当前密码。";
+    return;
+  }
+  if (pwd.next.length < 10) {
+    pwdError.value = "新密码至少 10 位（10-100 位）。";
+    return;
+  }
+  if (pwd.next !== pwd.confirm) {
+    pwdError.value = "两次输入的新密码不一致。";
+    return;
+  }
+  if (pwd.next === pwd.current) {
+    pwdError.value = "新密码不能与当前密码相同。";
+    return;
+  }
+  pwdSaving.value = true;
+  try {
+    await app.changePassword(pwd.current, pwd.next);
+    pwd.current = "";
+    pwd.next = "";
+    pwd.confirm = "";
+    app.notify("密码已更新，其他设备上的登录已失效。", "success");
+  } catch (e) {
+    // 「当前密码不正确」这类文案由后端给（400），原样显示，不改写成通用错误
+    pwdError.value = e instanceof ApiError ? e.message : "修改失败，请稍后再试";
+  } finally {
+    pwdSaving.value = false;
+  }
+}
 </script>
 
 <template>
@@ -293,6 +346,37 @@ function confirmForceDelete() {
         <div class="setting-line"><span><Sparkles :size="15" /> 已用位置</span><b>{{ quota?.sitesUsed ?? 0 }} / {{ app.siteLimit.value }}</b></div>
         <div class="setting-line"><span><Cpu :size="15" /> 可选模型</span><b>{{ modelCount ?? "—" }} 个</b></div>
         <div class="setting-line"><span><Pencil :size="15" /> 我添加的模型</span><b>{{ models.length }} 个</b></div>
+      </section>
+
+      <section class="settings-card wide">
+        <div class="settings-head"><span class="eyebrow">SECURITY</span><h2>修改密码</h2></div>
+        <p class="settings-note">
+          管理员给的初始密码应该<b>第一次登录就在这里换掉</b>。改完其他设备上的登录会
+          <b>立刻失效</b>，当前这一台保持登录。新密码 10-100 位，且不能与当前密码相同。
+        </p>
+        <form
+          style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 14px; align-items: start"
+          @submit.prevent="changePassword"
+        >
+          <label class="field">
+            <span>当前密码</span>
+            <input v-model="pwd.current" type="password" autocomplete="current-password" placeholder="现在用的密码" />
+          </label>
+          <label class="field">
+            <span>新密码</span>
+            <input v-model="pwd.next" type="password" autocomplete="new-password" minlength="10" maxlength="100" placeholder="至少 10 位" />
+          </label>
+          <label class="field">
+            <span>确认新密码</span>
+            <input v-model="pwd.confirm" type="password" autocomplete="new-password" minlength="10" maxlength="100" placeholder="再输入一次" />
+          </label>
+          <p v-if="pwdError" class="form-error" style="grid-column: 1 / -1">{{ pwdError }}</p>
+          <div class="modal-actions" style="grid-column: 1 / -1">
+            <button class="btn primary sm" type="submit" :disabled="pwdSaving || !pwd.current || !pwd.next">
+              <Loader2 v-if="pwdSaving" :size="13" class="spin" />{{ pwdSaving ? "正在修改…" : "修改密码" }}
+            </button>
+          </div>
+        </form>
       </section>
 
       <section class="settings-card wide">

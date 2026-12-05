@@ -55,8 +55,8 @@ class PublicAgentControllerTest {
         String body = mvc().perform(get("/api/public/agents"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(0))
-                // 按 sort_order：dsh(0) 在 claude-code(1) 之前
-                .andExpect(jsonPath("$.data.length()").value(2))
+                // 按 sort_order：dsh(0) → claude-code(1) → api-direct(2)
+                .andExpect(jsonPath("$.data.length()").value(3))
                 .andExpect(jsonPath("$.data[0].id").value("dsh"))
                 .andExpect(jsonPath("$.data[0].name").value("DSH"))
                 .andExpect(jsonPath("$.data[0].vendor").value("DeepSeek Harness"))
@@ -64,21 +64,29 @@ class PublicAgentControllerTest {
                 .andExpect(jsonPath("$.data[0].accent").value("#C9F06B"))
                 .andExpect(jsonPath("$.data[0].protocols[0]").value("OPENAI"))
                 .andExpect(jsonPath("$.data[0].capabilities.length()").value(3))
+                // 公开接口要能区分"真 harness"和"直连 API"，但绝不下发启动命令
+                .andExpect(jsonPath("$.data[0].kind").value("cli"))
                 .andExpect(jsonPath("$.data[1].id").value("claude-code"))
-                // 公开接口不该出现的字段（模型清单 / 启停状态 / Key 状态）
+                .andExpect(jsonPath("$.data[1].kind").value("cli"))
+                .andExpect(jsonPath("$.data[2].id").value("api-direct"))
+                .andExpect(jsonPath("$.data[2].kind").value("llm"))
+                // 公开接口不该出现的字段（模型清单 / 启停状态 / Key 状态 / 服务器命令）
                 .andExpect(jsonPath("$.data[0].models").doesNotExist())
                 .andExpect(jsonPath("$.data[0].enabled").doesNotExist())
                 .andExpect(jsonPath("$.data[0].hasApiKey").doesNotExist())
+                .andExpect(jsonPath("$.data[0].command").doesNotExist())
                 .andExpect(jsonPath("$.data[1].models").doesNotExist())
                 .andReturn().getResponse().getContentAsString();
 
-        // 整个响应体里搜不到任何模型 id / Key 状态关键字 —— 这才是"没暴露"的证据
+        // 整个响应体里搜不到任何模型 id / Key 状态 / 启动命令 —— 这才是"没暴露"的证据
         assertThat(body)
                 .doesNotContain("deepseek-flash")
                 .doesNotContain("deepseek-v4-pro")
                 .doesNotContain("apiKey")
                 .doesNotContain("api_key_cipher")
                 .doesNotContain("hasApiKey")
+                .doesNotContain("command")
+                .doesNotContain("--profile headless")
                 .doesNotContain("models");
     }
 
@@ -87,18 +95,19 @@ class PublicAgentControllerTest {
     void disabledEngineIsHidden() throws Exception {
         // 先把种子落进这一条事务里，否则下面那条 UPDATE 无行可改（种子是"读目录时才补"的）
         assertThat(catalog.agents()).extracting(AgentDef::getId)
-                .containsExactly("dsh", "claude-code");
+                .containsExactly("dsh", "claude-code", "api-direct");
 
         engineMapper.update(null, new LambdaUpdateWrapper<AgentDef>()
                 .eq(AgentDef::getId, "claude-code")
                 .set(AgentDef::isEnabled, false));
 
         // 服务层先钉一次口径（过滤发生在 catalog.agents()，不是控制器里再筛一遍）
-        assertThat(catalog.agents()).extracting(AgentDef::getId).containsExactly("dsh");
+        assertThat(catalog.agents()).extracting(AgentDef::getId)
+                .containsExactly("dsh", "api-direct");
 
         mvc().perform(get("/api/public/agents"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.data.length()").value(1))
+                .andExpect(jsonPath("$.data.length()").value(2))
                 .andExpect(jsonPath("$.data[0].id").value("dsh"));
     }
 

@@ -98,6 +98,11 @@ CREATE TABLE IF NOT EXISTS engines (
     accent       VARCHAR(16)  NULL,
     protocols    VARCHAR(64)  NOT NULL COMMENT '逗号分隔：OPENAI,ANTHROPIC',
     capabilities VARCHAR(120) NULL COMMENT '逗号分隔：long_task,tools,vision',
+    -- kind='llm'：平台自己拼提示词、直接调模型 HTTP API（LlmAgentAdapter）
+    -- kind='cli'：起一个外部 harness 进程，让它自己读写站点目录（CliAgentAdapter）
+    --   command 是<b>管理员配置</b>的启动命令，用户输入永远不会拼进命令行（见 CliAgentAdapter 注释）
+    kind         VARCHAR(16)  NOT NULL DEFAULT 'llm' COMMENT 'llm=直接调模型 API; cli=启动外部 harness 进程',
+    command      VARCHAR(500) NULL COMMENT 'harness 启动命令（仅 kind=cli）；含 {prompt} 时提示词作为单个参数传入，否则走 stdin',
     enabled      TINYINT(1)   NOT NULL DEFAULT 1,
     sort_order   INT          NOT NULL DEFAULT 0,
     created_at   DATETIME(3)  NOT NULL,

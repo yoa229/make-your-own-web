@@ -1,0 +1,178 @@
+# =============================================================================
+#  织站 / Loom —— Docker Compose 部署编排
+#
+#  目标机：8.138.163.168（2 核 4G，Ubuntu/Debian，无 Java / Node）
+#  文件位置：**仓库根目录**（和 Dockerfile、.env 同级）
+#
+#  最短路径（详细步骤见 deploy/DEPLOY.md）：
+#      cp .env.example .env        # 然后改掉里面的密码
+#      docker compose up -d --build
+#
+#  三个服务：
+#      mysql   数据库（不映射端口，只在 compose 内网可达）
+#      loom    后端 Spring Boot（不映射端口；**只能 1 个副本**，见下）
+#      nginx   前端静态产物 + 反向代理（唯一对外，宿主机 80）
+#
+#  ★ 为什么 loom 不能 scale：
+#    StoreLock（loom-common/src/main/java/com/loom/common/workspace/StoreLock.java）
+#    是**单实例文件锁**，锁的是 LOOM_DATA_DIR 这个目录。第二个副本抢不到
+#    /data/.lock 会直接启动失败（IllegalStateException），所以这里既不能写
+#    deploy.replicas，也不能 `docker compose up --scale loom=2`。
+#
+#  ★ 端口：宿主机只开 80。8080（后端）和 3306（MySQL）都只在 compose 网络内，
+#    对外一律走 nginx 的 /api/ 与 /s/ —— 这也是后端 session cookie 能工作的前提
+#    （同源，不需要处理跨域）。
+# =============================================================================
+
+name: loom
+
+# 日志轮转：4G 小机器的磁盘经不起 json-file 无限增长。
+# 三个服务共用（YAML 锚点；compose 允许以 x- 开头的扩展字段）。
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+
+  # ------------------------------------------------------------------- MySQL
+  mysql:
+    image: mysql:8.0
+    container_name: loom-mysql
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?请先在 .env 里设置 MYSQL_ROOT_PASSWORD}
+      # 后端是**另一个容器**，从别的 IP 连过来。官方镜像默认只建 root@'localhost'，
+      # 不开这个开关，后端会一直报 Access denied for user 'root'。
+      MYSQL_ROOT_HOST: "%"
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-loom}
+    # 逐条列出来（比一长串 shell 拼接好读、好改、好 diff）
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+      # 和后端 JDBC 的 serverTimezone=Asia/Shanghai 对齐，避免时间差 8 小时
+      - --default-time-zone=+08:00
+      # 4G 机器：128M 的 buffer pool 够 2 核跑这个量级的业务，再大就是抢内存
+      - --innodb-buffer-pool-size=128M
+      - --innodb-buffer-pool-instances=1
+      - --innodb-log-buffer-size=16M
+      # 默认 151 条连接对小机器太奢侈；后端 hikari 只开 5，50 是很宽的上限
+      - --max-connections=50
+      # 不用它做诊断，关掉省几十 MB
+      - --performance-schema=OFF
+      # X Protocol（33060）用不到，关掉少一个监听
+      - --mysqlx=OFF
+      # binlog 只留 3 天：站点内容会频繁发布，不限制会把磁盘吃掉
+      - --binlog-expire-logs-seconds=259200
+    volumes:
+      - loom-mysql-data:/var/lib/mysql
+    healthcheck:
+      # 走 socket（不带 -h）：root@'localhost' 一定匹配得上，
+      # 而且顺带验证了密码正确、server 真的能执行 SQL（不只是端口通）。
+      test: ["CMD-SHELL", "mysql --user=root --password=\"$$MYSQL_ROOT_PASSWORD\" --execute='SELECT 1' >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      # 首次初始化（建库 + 建表空间）在 2 核机器上要几十秒
+      start_period: 90s
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+
+  # ------------------------------------------------------------------- 后端
+  loom:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: loom-backend:latest
+    container_name: loom-backend
+    restart: unless-stopped
+    logging: *default-logging
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      # 数据根目录。目录结构见 WorkspaceStore 的注释：
+      #   /data/.lock       单实例锁
+      #   /data/.secret-key API Key 加密主密钥（没显式配 LOOM_SECRET_KEY 时自动生成）
+      #   /data/workspaces/ 站点源码 + .git
+      #   /data/deploy/s/   发布产物（nginx 读这里）
+      LOOM_DATA_DIR: /data
+      # 主机名 mysql = compose 服务名（内网 DNS）
+      SPRING_DATASOURCE_URL: "jdbc:mysql://mysql:3306/${MYSQL_DATABASE:-loom}?useUnicode=true&characterEncoding=UTF-8&serverTimezone=Asia/Shanghai&allowMultiQueries=true&createDatabaseIfNotExist=true&allowPublicKeyRetrieval=true&useSSL=false"
+      LOOM_DB_USER: root
+      LOOM_DB_PASSWORD: ${MYSQL_ROOT_PASSWORD:?请先在 .env 里设置 MYSQL_ROOT_PASSWORD}
+      # 主密钥：留空 = 首次启动自动生成到 /data/.secret-key（跟着卷走）。
+      # 生产建议显式给（.env 注释里有生成命令）：这样即使卷被换掉，
+      # models.api_key_cipher 里的旧密文也还解得开。
+      LOOM_SECRET_KEY: ${LOOM_SECRET_KEY:-}
+      LOOM_DEMO_SEED: ${LOOM_DEMO_SEED:-true}
+      LOOM_DEMO_EMAIL: ${LOOM_DEMO_EMAIL:-lin@loom.local}
+      LOOM_DEMO_PASSWORD: ${LOOM_DEMO_PASSWORD:?请先在 .env 里设置 LOOM_DEMO_PASSWORD（必改）}
+      # hikari 连接池上限 5（2 核 4G 的规格）。application.yml 里写死的是 10，
+      # 这里用 Spring 的宽松绑定覆盖成 5 —— 不改后端源码、不改 yml。
+      # 每条连接在 MySQL 侧都要内存，5 条足够撑起这个量级的并发。
+      SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE: "5"
+      # JVM 参数默认取镜像里的（Dockerfile：-Xms384m -Xmx768m -XX:MaxMetaspaceSize=192m
+      # -XX:+UseSerialGC ...）。要改就整行写死，别留空 —— 空值会把镜像默认值顶掉，
+      # 等于没有 -Xmx，JVM 会按容器内存的 25% 自己猜。
+      # JAVA_OPTS: "-Xms384m -Xmx768m -XX:MaxMetaspaceSize=192m -XX:+UseSerialGC -Duser.timezone=Asia/Shanghai"
+    volumes:
+      # ★ 最需要备份的东西之一：.secret-key / workspaces / deploy 全在这里。
+      #   卷名固定叫 loom-data（见文件末尾 volumes:），备份命令可以写死。
+      - loom-data:/data
+    # 健康检查来自镜像（Dockerfile 的 HEALTHCHECK，打 /api/public/config）。
+    # 下面 nginx 的 depends_on: condition: service_healthy 等的就是它。
+    security_opt:
+      - no-new-privileges:true
+    # 给 JVM 留出释放文件锁、写完日志的时间（默认 10s 有点紧）
+    stop_grace_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: 1500m
+
+  # ------------------------------------------------------- 前端静态 + 反向代理
+  nginx:
+    build:
+      context: .
+      dockerfile: deploy/nginx/Dockerfile
+    image: loom-web:latest
+    container_name: loom-nginx
+    restart: unless-stopped
+    logging: *default-logging
+    depends_on:
+      loom:
+        condition: service_healthy
+    ports:
+      # 唯一对外端口（80）。要改端口就改这里，例如 "8080:80"
+      - "80:80"
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      # ① 配置：只读挂进去 —— 改完 `docker compose restart nginx` 就生效，
+      #    不用重建镜像（镜像里也 COPY 了一份同样的配置，见 deploy/nginx/Dockerfile）。
+      - ./deploy/nginx/nginx.docker.conf:/etc/nginx/nginx.conf:ro
+      # ② 站点产物：把 loom-data 卷**只读**挂到 /data。
+      #    nginx.docker.conf 里 `location /s/ { root /data/deploy; }` 读的就是
+      #    <卷>/deploy/s/{slug}/ —— 也就是后端 WorkspaceStore.deployRoot()
+      #    （= {LOOM_DATA_DIR}/deploy/s）写出来的目录。
+      #    只读是硬要求：nginx 一个字节都不该往数据目录里写。
+      - loom-data:/data:ro
+    deploy:
+      resources:
+        limits:
+          memory: 128m
+
+volumes:
+  # 显式固定卷名，运维命令才敢写死：
+  #   docker run --rm -v loom-data:/data -v "$PWD":/backup alpine tar czf ...
+  loom-data:
+    name: loom-data
+  loom-mysql-data:
+    name: loom-mysql-data
