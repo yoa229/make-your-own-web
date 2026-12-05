@@ -55,7 +55,9 @@ import java.util.concurrent.atomic.AtomicReference;
  *   <li><b>站点目录之外被动过</b> → {@link OutsideChangeGuard} 记 ERROR 日志并抛
  *       {@link ErrorCode#HARNESS_OUTSIDE_WRITE}。</li>
  *   <li>正常结束但 {@code public/} <b>一个文件都没动</b> → 报错并附上输出尾部。
- *       这条最重要：否则用户会看到"成功了"却什么都没变，然后去怀疑模型。</li>
+ *       这条最重要：否则用户会看到"成功了"却什么都没变，然后去怀疑模型。
+ *       "动过"包含<b>harness 自己 {@code git commit} 的情形</b>（{@link WorkspaceDiff} 三路并集）——
+ *       不受限的 harness 提交之后工作区是干净的，别把它的成果判成零改动。</li>
  * </ol>
  */
 @Component
@@ -227,7 +229,11 @@ public class CliAgentAdapter implements AgentAdapter {
         checkOutsideChanges(outsideBefore, agent);
 
         WorkspaceDiff.Snapshot after = WorkspaceDiff.capture(siteRoot, publicDir, gitExe);
-        List<String> changed = WorkspaceDiff.changed(before, after);
+        // 三路并集（见 WorkspaceDiff）：文件系统快照 + git 脏状态 + 新提交的 diff。
+        // 最后一路专治"自己 git commit 的不受限 harness"（dsh 之类）：它提交之后工作区干净，
+        // 只看 git status 会把整轮改动判成零改动 —— 用户看到一长串工作总结，平台却说没改动。
+        WorkspaceDiff.Change change = WorkspaceDiff.detect(before, after, siteRoot, gitExe);
+        List<String> changed = change.paths();
         if (changed.isEmpty()) {
             // 零改动**不等于失败** —— 要看它有没有说话。
             //
@@ -270,8 +276,17 @@ public class CliAgentAdapter implements AgentAdapter {
                 written++;
             }
         }
-        sink.tool(event("check", "产物检查",
-                changed.size() + " 个文件的改动已确认（git / 目录快照比对）", 90));
+        // 文案要能一眼看出改动是怎么来的：harness 自己提交了 git 的，"确认"的依据是新提交
+        String how;
+        if (change.fromCommit().isEmpty()) {
+            how = changed.size() + " 个文件的改动已确认（git / 目录快照比对）";
+        } else if (change.onlyFromCommit()) {
+            how = changed.size() + " 个文件（harness 自己提交了 git，改动来自新提交）";
+        } else {
+            how = changed.size() + " 个文件的改动已确认（git / 目录快照比对；其中 "
+                    + change.fromCommit().size() + " 个来自 harness 自己提交的 git）";
+        }
+        sink.tool(event("check", "产物检查", how, 90));
 
         String reply = capture.replyText();
         if (reply.isBlank()) {

@@ -100,6 +100,57 @@ class CliAgentAdapterTest {
     }
 
     @Test
+    @DisplayName("★ 假 harness 自己 git commit → 仍算有改动，文案标明改动来自新提交")
+    void detectsChangesCommittedByHarness() throws IOException {
+        // dsh 这类<b>不受限</b> harness 的收尾动作就是 git add + git commit：提交之后工作区是干净的。
+        // 以前只看 git status，整轮改动会被判成"零改动"（用户在服务器上就是这么被坑的：
+        // 一长串工作总结，平台却报"没有改动任何文件"）。这里让假 harness 真的提交一次。
+        if (git(siteRoot, "--version") == null) {
+            return; // 机器上没有 git：这条路径由 WorkspaceDiffTest 的纯差集用例兜住
+        }
+        assertThat(git(siteRoot, "init", "-b", "main")).isNotNull();
+        git(siteRoot, "config", "user.name", "Loom Test");
+        git(siteRoot, "config", "user.email", "loom@test.local");
+        git(siteRoot, "config", "commit.gpgsign", "false");
+        Files.writeString(publicDir.resolve("index.html"), "<h1>v1</h1>", StandardCharsets.UTF_8);
+        assertThat(git(siteRoot, "add", "-A")).isNotNull();
+        assertThat(git(siteRoot, "commit", "-m", "init", "--quiet")).isNotNull();
+
+        String json = "{\"type\":\"assistant\",\"message\":{\"content\":"
+                + "[{\"type\":\"text\",\"text\":\"rewrote the page and committed it\"}]}}";
+        Path script = fakeHarness("committer",
+                "@echo off\r\n"
+                        + "> index.html echo harness-v2\r\n"
+                        + "> app.js echo console.log-2\r\n"
+                        + "git add -A\r\n"
+                        + "git -c user.name=Loom -c user.email=loom@local commit -m harness-commit --quiet\r\n"
+                        + "echo " + json + "\r\n"
+                        + "exit /b 0\r\n",
+                "#!/bin/sh\n"
+                        + "echo 'harness-v2' > index.html\n"
+                        + "echo 'console.log-2' > app.js\n"
+                        + "git add -A\n"
+                        + "git -c user.name=Loom -c user.email=loom@local commit -m harness-commit --quiet\n"
+                        + "echo '" + json + "'\n");
+
+        Sink sink = new Sink();
+        adapter.run(context(script, "重做首页并提交"), sink);
+
+        // 提交真的发生了：工作区干净、HEAD 是一个 harness 自己写的提交
+        assertThat(git(siteRoot, "status", "--porcelain")).isBlank();
+        assertThat(git(siteRoot, "log", "-1", "--pretty=%s")).contains("harness-commit");
+
+        // 改动被检出了：不是被当成"零改动"报错，而是照常发 write / check 事件
+        assertThat(sink.tools).anyMatch(event -> "write".equals(event.kind())
+                && String.valueOf(event.detail()).contains("index.html"));
+        assertThat(sink.tools).anyMatch(event -> "write".equals(event.kind())
+                && String.valueOf(event.detail()).contains("app.js"));
+        // ★ 文案要一眼看出改动是提交带来的
+        assertThat(sink.tools).anyMatch(event -> "check".equals(event.kind())
+                && String.valueOf(event.detail()).contains("harness 自己提交了 git"));
+    }
+
+    @Test
     @DisplayName("★ 假 harness 只在 stdout 上打杂项、既不写文件也不回话 → 报「零改动」")
     void reportsZeroChangesWhenNothingHappens() throws IOException {
         Path script = fakeHarness("noop",
@@ -410,6 +461,23 @@ class CliAgentAdapterTest {
 
     private static boolean isWindows() {
         return System.getProperty("os.name", "").toLowerCase().contains("win");
+    }
+
+    /** 跑一条 git 命令；失败（例如机器上没有 git）返回 null */
+    private static String git(Path dir, String... argv) {
+        try {
+            List<String> command = new ArrayList<>();
+            command.add("git");
+            command.addAll(List.of(argv));
+            ProcessBuilder builder = new ProcessBuilder(command);
+            builder.directory(dir.toFile());
+            builder.redirectErrorStream(true);
+            Process process = builder.start();
+            String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            return process.waitFor() == 0 ? output : null;
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     /** 收集事件的 sink */
