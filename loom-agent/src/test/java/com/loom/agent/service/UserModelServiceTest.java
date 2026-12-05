@@ -63,7 +63,7 @@ class UserModelServiceTest {
     @BeforeEach
     void setUp() {
         request = new UserModelDtos.CreateModelRequest(
-                null, "我的 DeepSeek", List.of("OPENAI", "ANTHROPIC"),
+                null, "我的 DeepSeek", "deepseek-chat", List.of("OPENAI", "ANTHROPIC"),
                 "https://api.deepseek.com/", PLAINTEXT, "DEEPSEEK",
                 65536, 4096, false, "自己买的 Key");
     }
@@ -78,6 +78,9 @@ class UserModelServiceTest {
         assertThat(view.ownerId()).isEqualTo(OWNER);
         assertThat(view.category()).isEqualTo(ModelDef.CATEGORY_USER);
         assertThat(view.name()).isEqualTo("我的 DeepSeek");
+        // 站内标识按名字生成，上游模型名来自表单：两者是两回事
+        assertThat(view.id()).isEqualTo("deepseek");
+        assertThat(view.upstreamModel()).isEqualTo("deepseek-chat");
         assertThat(view.protocols()).containsExactly("OPENAI", "ANTHROPIC");
         assertThat(view.baseUrl()).isEqualTo("https://api.deepseek.com");
         assertThat(view.hasApiKey()).isTrue();
@@ -103,7 +106,7 @@ class UserModelServiceTest {
     void allocateIdFromName() {
         String first = service.create(OWNER, request).id();
         String second = service.create(OWNER, new UserModelDtos.CreateModelRequest(
-                null, "我的 DeepSeek", List.of("OPENAI"), "https://api.deepseek.com",
+                null, "我的 DeepSeek", null, List.of("OPENAI"), "https://api.deepseek.com",
                 "sk-b", null, null, null, null, null)).id();
 
         assertThat(first).isEqualTo("deepseek");
@@ -114,11 +117,11 @@ class UserModelServiceTest {
     @DisplayName("显式传 id 时用它；已被占用（哪怕属于别人）就拒绝")
     void explicitIdMustBeFree() {
         service.create(OTHER, new UserModelDtos.CreateModelRequest(
-                "shared-name", "别人的模型", List.of("OPENAI"), "https://api.deepseek.com",
+                "shared-name", "别人的模型", null, List.of("OPENAI"), "https://api.deepseek.com",
                 "sk-a", null, null, null, null, null));
 
         assertThatThrownBy(() -> service.create(OWNER, new UserModelDtos.CreateModelRequest(
-                "shared-name", "抢名字", List.of("OPENAI"), "https://api.deepseek.com",
+                "shared-name", "抢名字", null, List.of("OPENAI"), "https://api.deepseek.com",
                 "sk-b", null, null, null, null, null)))
                 .isInstanceOf(BizException.class)
                 .extracting(e -> ((BizException) e).errorCode())
@@ -130,7 +133,7 @@ class UserModelServiceTest {
     void listIsScopedToOwner() {
         AgentDtos.ModelView mine = service.create(OWNER, request);
         service.create(OTHER, new UserModelDtos.CreateModelRequest(
-                null, "别人的模型", List.of("OPENAI"), "https://api.deepseek.com",
+                null, "别人的模型", null, List.of("OPENAI"), "https://api.deepseek.com",
                 "sk-b", null, null, null, null, null));
 
         assertThat(service.list(OWNER)).extracting(AgentDtos.ModelView::id)
@@ -154,7 +157,7 @@ class UserModelServiceTest {
 
         AgentDtos.ModelView renamed = service.update(OWNER, created.id(),
                 new UserModelDtos.UpdateModelRequest(
-                        "改过的名字", null, null, "", null, null, null, null, null, null));
+                        "改过的名字", null, null, null, "", null, null, null, null, null, null));
 
         assertThat(renamed.name()).isEqualTo("改过的名字");
         assertThat(renamed.hasApiKey()).isTrue();
@@ -163,7 +166,7 @@ class UserModelServiceTest {
 
         AgentDtos.ModelView replaced = service.update(OWNER, created.id(),
                 new UserModelDtos.UpdateModelRequest(
-                        null, null, null, "sk-replaced-9999", null, null, null, null, null, null));
+                        null, null, null, null, "sk-replaced-9999", null, null, null, null, null, null));
 
         assertThat(replaced.hasApiKey()).isTrue();
         assertThat(cipher.decrypt(modelMapper.selectById(created.id()).getApiKeyCipher()))
@@ -177,7 +180,7 @@ class UserModelServiceTest {
 
         AgentDtos.ModelView updated = service.update(OWNER, created.id(),
                 new UserModelDtos.UpdateModelRequest(
-                        null, List.of("anthropic"), "https://api.deepseek.com/anthropic", null, null,
+                        null, null, List.of("anthropic"), "https://api.deepseek.com/anthropic", null, null,
                         null, null, null, null, false));
 
         assertThat(updated.protocols()).containsExactly("ANTHROPIC");
@@ -193,16 +196,92 @@ class UserModelServiceTest {
     @DisplayName("非法协议 / 非法 Base URL 被拒绝")
     void rejectsInvalidInput() {
         assertThatThrownBy(() -> service.create(OWNER, new UserModelDtos.CreateModelRequest(
-                null, "乱来", List.of("GEMINI"), "https://api.deepseek.com", "sk-a",
+                null, "乱来", null, List.of("GEMINI"), "https://api.deepseek.com", "sk-a",
                 null, null, null, null, null)))
                 .isInstanceOf(BizException.class)
                 .hasMessageContaining("协议只能是 OPENAI / ANTHROPIC");
 
         assertThatThrownBy(() -> service.create(OWNER, new UserModelDtos.CreateModelRequest(
-                null, "乱来", List.of("OPENAI"), "api.deepseek.com", "sk-a",
+                null, "乱来", null, List.of("OPENAI"), "api.deepseek.com", "sk-a",
                 null, null, null, null, null)))
                 .isInstanceOf(BizException.class)
                 .hasMessageContaining("http://");
+    }
+
+    // ------------------------------------------------------------ 上游模型名
+
+    @Test
+    @DisplayName("★ 上游模型名留空：回显 null，真正发请求时回退到自动生成的 id")
+    void blankUpstreamModelFallsBackToId() {
+        AgentDtos.ModelView view = service.create(OWNER, new UserModelDtos.CreateModelRequest(
+                null, "我的 DeepSeek", "  ", List.of("OPENAI"), "https://api.deepseek.com",
+                PLAINTEXT, null, null, null, null, null));
+
+        // 留空 = 没填，回显 null（不是空串，也不替用户编一个）
+        assertThat(view.upstreamModel()).isNull();
+        // ★ 但请求体里的 model 永远有内容：有效值回退到站内标识
+        assertThat(modelMapper.selectById(view.id()).effectiveUpstreamModel())
+                .isEqualTo(view.id());
+    }
+
+    @Test
+    @DisplayName("★ 上游模型名非空：原样保存原样回显，且不被自动生成的 id 覆盖")
+    void explicitUpstreamModelIsKept() {
+        AgentDtos.ModelView view = service.create(OWNER, request);
+
+        assertThat(view.upstreamModel()).isEqualTo("deepseek-chat");
+        ModelDef saved = modelMapper.selectById(view.id());
+        assertThat(saved.getUpstreamModel()).isEqualTo("deepseek-chat");
+        // id 与上游模型名是两个不同的值：这正是这次修复的核心
+        assertThat(saved.getId()).isEqualTo("deepseek").isNotEqualTo(saved.getUpstreamModel());
+        assertThat(saved.effectiveUpstreamModel()).isEqualTo("deepseek-chat");
+    }
+
+    @Test
+    @DisplayName("上游模型名可以改，也可以清空（清空 = 回到用 id）")
+    void upstreamModelCanBeUpdatedAndCleared() {
+        AgentDtos.ModelView created = service.create(OWNER, request);
+
+        AgentDtos.ModelView changed = service.update(OWNER, created.id(),
+                new UserModelDtos.UpdateModelRequest(
+                        null, "deepseek-reasoner", null, null, null, null, null, null, null, null, null));
+        assertThat(changed.upstreamModel()).isEqualTo("deepseek-reasoner");
+
+        // 不传 = 不改
+        AgentDtos.ModelView untouched = service.update(OWNER, created.id(),
+                new UserModelDtos.UpdateModelRequest(
+                        null, null, null, null, null, null, null, null, null, null, null));
+        assertThat(untouched.upstreamModel()).isEqualTo("deepseek-reasoner");
+
+        // 传空串 = 清空：落库为 null，取值回退到 id
+        AgentDtos.ModelView cleared = service.update(OWNER, created.id(),
+                new UserModelDtos.UpdateModelRequest(
+                        null, "", null, null, null, null, null, null, null, null, null));
+        assertThat(cleared.upstreamModel()).isNull();
+        assertThat(modelMapper.selectById(created.id()).getUpstreamModel()).isNull();
+        assertThat(modelMapper.selectById(created.id()).effectiveUpstreamModel())
+                .isEqualTo(created.id());
+    }
+
+    @Test
+    @DisplayName("上游模型名不能含空格；带斜杠/冒号/点的厂商名要放行")
+    void rejectsInvalidUpstreamModel() {
+        assertThatThrownBy(() -> service.create(OWNER, new UserModelDtos.CreateModelRequest(
+                null, "带空格", "deepseek chat", List.of("OPENAI"), "https://api.deepseek.com",
+                PLAINTEXT, null, null, null, null, null)))
+                .isInstanceOf(BizException.class)
+                .hasMessageContaining("上游模型名")
+                .extracting(e -> ((BizException) e).errorCode())
+                .isEqualTo(ErrorCode.PARAM_INVALID);
+
+        // 有些厂商的模型名就是带斜杠 / 冒号 / 点，这些都要能存
+        for (String name : List.of("meta-llama/Llama-3-70B", "qwen2.5:7b", "gpt-4o-mini",
+                "us.anthropic.claude-3-5-sonnet")) {
+            AgentDtos.ModelView view = service.create(OWNER, new UserModelDtos.CreateModelRequest(
+                    null, "厂商 " + name, name, List.of("OPENAI"),
+                    "https://api.deepseek.com", PLAINTEXT, null, null, null, null, null));
+            assertThat(view.upstreamModel()).isEqualTo(name);
+        }
     }
 
     // ------------------------------------------------------------ 隔离
@@ -211,12 +290,12 @@ class UserModelServiceTest {
     @DisplayName("★ 改不了别人的模型：与「不存在」同一个错误码")
     void cannotTouchSomeoneElsesModel() {
         AgentDtos.ModelView others = service.create(OTHER, new UserModelDtos.CreateModelRequest(
-                null, "别人的模型", List.of("OPENAI"), "https://api.deepseek.com",
+                null, "别人的模型", null, List.of("OPENAI"), "https://api.deepseek.com",
                 "sk-b", null, null, null, null, null));
 
         assertThatThrownBy(() -> service.update(OWNER, others.id(),
                 new UserModelDtos.UpdateModelRequest(
-                        "劫持", null, null, "sk-hacked", null, null, null, null, null, null)))
+                        "劫持", null, null, null, "sk-hacked", null, null, null, null, null, null)))
                 .isInstanceOf(BizException.class)
                 .extracting(e -> ((BizException) e).errorCode())
                 .isEqualTo(ErrorCode.MODEL_UNKNOWN);
@@ -247,7 +326,7 @@ class UserModelServiceTest {
 
         assertThatThrownBy(() -> service.update(OWNER, "platform-owned-by-me",
                 new UserModelDtos.UpdateModelRequest(
-                        "劫持", null, null, "sk-hacked", null, null, null, null, null, null)))
+                        "劫持", null, null, null, "sk-hacked", null, null, null, null, null, null)))
                 .isInstanceOf(BizException.class)
                 .extracting(e -> ((BizException) e).errorCode())
                 .isEqualTo(ErrorCode.MODEL_UNKNOWN);

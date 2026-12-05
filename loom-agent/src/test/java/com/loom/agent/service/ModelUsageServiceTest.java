@@ -127,7 +127,7 @@ class ModelUsageServiceTest {
     }
 
     @Test
-    @DisplayName("★ 平台模型归调用者自己（owner_id == 我）：花自己的钱，不限额")
+    @DisplayName("★ 平台模型归调用者自己（owner_id == 我）：花自己的钱，不限额，但额度照样显示")
     void platformModelOwnedByCallerIsUnlimited() {
         // 账本先把 1000 额度用光：换成别的用户，下一轮一定被拦
         usage.addTokens(ADMIN, PLATFORM_MODEL, 1000);
@@ -136,9 +136,13 @@ class ModelUsageServiceTest {
         usage.ensureQuota(ADMIN, platformModel(), 999_999);
 
         AgentDtos.UsageView view = usage.viewsFor(ADMIN, List.of(platformModel())).get(0);
+        // ★ 不限额，但它仍然是"系统模型"，不是"我的模型"
         assertThat(view.unlimited()).isTrue();
-        assertThat(view.quotaTokens()).isNull();
-        assertThat(view.remainingTokens()).isNull();
+        assertThat(view.unlimitedReason()).isEqualTo(AgentDtos.UsageView.REASON_MODEL_OWNER);
+        assertThat(view.category()).isEqualTo(ModelDef.CATEGORY_SYSTEM);
+        // ★ 缺陷 2 的修复点：额度必须回填，否则界面上一辈子看不见平台那 50 万
+        assertThat(view.quotaTokens()).isEqualTo(1000);
+        assertThat(view.remainingTokens()).isZero();
     }
 
     @Test
@@ -153,11 +157,13 @@ class ModelUsageServiceTest {
 
         AgentDtos.UsageView view = usage.viewsFor(USER, List.of(platformModel())).get(0);
         assertThat(view.unlimited()).isFalse();
+        assertThat(view.unlimitedReason()).isNull();
+        assertThat(view.category()).isEqualTo(ModelDef.CATEGORY_SYSTEM);
         assertThat(view.quotaTokens()).isEqualTo(1000);
     }
 
     @Test
-    @DisplayName("额度配成负数 = 不限（运维开关）：不拦截，视图里也标 unlimited")
+    @DisplayName("额度配成负数 = 不限（运维开关）：不拦截，视图里 unlimited + byok")
     void negativeQuotaMeansUnlimited() {
         assertThat(usage.quotaTokens()).isEqualTo(1000);
 
@@ -172,6 +178,7 @@ class ModelUsageServiceTest {
             AgentDtos.UsageView view = usage.viewsFor(USER, List.of(platformModel())).get(0);
             assertThat(view.tokensUsed()).isEqualTo(999_999);
             assertThat(view.unlimited()).isTrue();
+            assertThat(view.unlimitedReason()).isEqualTo(AgentDtos.UsageView.REASON_BYOK);
             assertThat(view.quotaTokens()).isNull();
             assertThat(view.remainingTokens()).isNull();
         } finally {
@@ -232,21 +239,83 @@ class ModelUsageServiceTest {
         AgentDtos.UsageView flash = views.get(0);
         assertThat(flash.modelId()).isEqualTo(PLATFORM_MODEL);
         assertThat(flash.modelName()).isEqualTo("平台模型 " + PLATFORM_MODEL);
+        assertThat(flash.category()).isEqualTo(ModelDef.CATEGORY_SYSTEM);
+        // 平台模型没配 Key 时要把这件事带出来：界面据此置灰，而不是让用户点了才失败
+        assertThat(flash.hasApiKey()).isFalse();
         assertThat(flash.tokensUsed()).isEqualTo(250);
         assertThat(flash.quotaTokens()).isEqualTo(1000);
         assertThat(flash.remainingTokens()).isEqualTo(750);
         assertThat(flash.unlimited()).isFalse();
+        assertThat(flash.unlimitedReason()).isNull();
 
         // 没跑过的平台模型：0 / 1000
         AgentDtos.UsageView pro = views.get(1);
         assertThat(pro.tokensUsed()).isZero();
         assertThat(pro.remainingTokens()).isEqualTo(1000);
 
-        // 自建模型：不占平台额度
+        // 自建模型：不占平台额度；★ category 才是"这是我的模型"的依据
         AgentDtos.UsageView mine = views.get(2);
+        assertThat(mine.category()).isEqualTo(ModelDef.CATEGORY_USER);
         assertThat(mine.unlimited()).isTrue();
+        assertThat(mine.unlimitedReason()).isEqualTo(AgentDtos.UsageView.REASON_USER_MODEL);
         assertThat(mine.quotaTokens()).isNull();
         assertThat(mine.remainingTokens()).isNull();
+    }
+
+    @Test
+    @DisplayName("★ 没用过的平台模型也要出现在列表里（0 用量），否则平台额度永远看不见")
+    void unusedSystemModelsStillAppear() {
+        // 一次都没跑过：账本里没有任何行
+        assertThat(usageMapper.selectList(null)).isEmpty();
+
+        List<ModelDef> visible = List.of(platformModel(PLATFORM_MODEL),
+                platformModel("deepseek-v4-pro"), userModel("my-model"));
+
+        List<AgentDtos.UsageView> views = usage.viewsFor(USER, visible);
+
+        // 三个模型三条账，一条都不能少
+        assertThat(views).extracting(AgentDtos.UsageView::modelId)
+                .containsExactly(PLATFORM_MODEL, "deepseek-v4-pro", "my-model");
+        // 平台模型：0 已用，整份额度可用 —— 这就是界面上的「系统额度 1000，已用 0，剩余 1000」
+        AgentDtos.UsageView flash = views.get(0);
+        assertThat(flash.tokensUsed()).isZero();
+        assertThat(flash.quotaTokens()).isEqualTo(1000);
+        assertThat(flash.remainingTokens()).isEqualTo(1000);
+        assertThat(flash.unlimited()).isFalse();
+        // 自建模型照样在（unlimited），但它是 user_model，不是"平台额度"
+        assertThat(views.get(2).category()).isEqualTo(ModelDef.CATEGORY_USER);
+    }
+
+    @Test
+    @DisplayName("★ unlimitedReason 三种取值各就各位（user_model / model_owner / byok）")
+    void unlimitedReasons() {
+        List<ModelDef> visible = List.of(platformModel(PLATFORM_MODEL), userModel("my-model"));
+
+        // 1) 普通用户看平台模型：受限，reason 为空
+        assertThat(usage.viewsFor(USER, visible).get(0).unlimitedReason()).isNull();
+
+        // 2) 平台模型的 owner 本人：不限额，但仍然是 system
+        AgentDtos.UsageView owned = usage.viewsFor(ADMIN, visible).get(0);
+        assertThat(owned.unlimitedReason()).isEqualTo(AgentDtos.UsageView.REASON_MODEL_OWNER);
+        assertThat(owned.category()).isEqualTo(ModelDef.CATEGORY_SYSTEM);
+
+        // 3) 自建模型：user_model
+        assertThat(usage.viewsFor(USER, visible).get(1).unlimitedReason())
+                .isEqualTo(AgentDtos.UsageView.REASON_USER_MODEL);
+
+        // 4) 额度被运维关掉：byok
+        settings.update(AppSetting.FREE_TOKEN_QUOTA.key(), "-1");
+        try {
+            AgentDtos.UsageView disabled = usage.viewsFor(USER, visible).get(0);
+            assertThat(disabled.unlimitedReason()).isEqualTo(AgentDtos.UsageView.REASON_BYOK);
+        } finally {
+            settings.update(AppSetting.FREE_TOKEN_QUOTA.key(), TEST_QUOTA);
+        }
+
+        // 三种取值互不相同，前端可以按它显示不同的文案
+        assertThat(List.of(AgentDtos.UsageView.REASON_USER_MODEL,
+                        AgentDtos.UsageView.REASON_MODEL_OWNER, AgentDtos.UsageView.REASON_BYOK))
+                .containsExactly("user_model", "model_owner", "byok");
     }
 
     @Test

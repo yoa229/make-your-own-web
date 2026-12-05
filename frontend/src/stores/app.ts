@@ -104,10 +104,14 @@ const state = reactive({
   /** `/api/public/categories` 是否已经拉到过 */
   publicCategoriesLoaded: false,
   /**
-   * `GET /api/users/me/usage`：每个平台模型的 token 额度。
+   * `GET /api/users/me/usage`：每个模型上的 token 额度（平台模型 + 我的模型各一行）。
    *
    * 懒加载（设置页 / 铸造台需要时才拉），没拉到时是空数组，
    * 页面上按「不知道额度」处理，不编一个数字出来。
+   *
+   * <p>★ 每一项都带 `category`：判断"是不是我的模型"只看它。
+   * 平台模型即使一次都没跑过也会有一行（`tokensUsed === 0`），
+   * 否则「平台还有多少免费额度」在界面上永远看不见。
    */
   usage: [] as ModelUsage[],
   usageLoaded: false,
@@ -268,9 +272,39 @@ export const app = {
     return model?.category === "system";
   },
 
-  /** 模型的归属文案：平台 / 我的 */
+  /**
+   * 模型归属的徽标文案。
+   *
+   * <p>全前端只有这一张对照表，界面上的词都从这里取：
+   * {@code category='system'} → **平台模型**（平台提供、所有用户共享）；
+   * {@code category='user'} → **我的模型**（我在设置页自己加的）。
+   *
+   * <p>只用「平台模型」「我的模型」这两个词：不说术语化的叫法（太技术），
+   * 也不说"所有权"那种会让人以为平台模型是私产的说法 —— 平台模型是全平台共享的。
+   */
   modelCategoryLabel(model: Pick<Model, "category"> | null | undefined): string {
-    return app.isSystemModel(model) ? "平台" : "我的";
+    return app.isSystemModel(model) ? "平台模型" : "我的模型";
+  },
+
+  /**
+   * 这个模型现在能不能真的跑起来。
+   *
+   * <p>唯一判据是后端的 `hasApiKey`：没有 Key 的模型选中、说完一句话之后只会拿到
+   * `60001 KEY_NOT_CONFIGURED`。这是"点了才知道不行"，必须在选择的那一刻就说清楚
+   * —— 见 {@link modelUnusableHint}。
+   *
+   * <p>老响应里没有这个字段时按"能用"处理（`!== false`），不要凭空禁掉整个目录。
+   */
+  isModelUsable(model: Pick<Model, "hasApiKey"> | null | undefined): boolean {
+    return !!model && model.hasApiKey !== false;
+  },
+
+  /**
+   * 模型不可用时的提示文案，分两档（和 `KeyRouter` 的错误消息同一个口径）：
+   * 平台模型的 Key 用户改不了 → 找管理员；我的模型 → 去设置页填。
+   */
+  modelUnusableHint(model: Pick<Model, "category"> | null | undefined): string {
+    return app.isSystemModel(model) ? "未配置 Key · 请联系管理员" : "未配置 Key · 去设置页填写";
   },
 
   /**

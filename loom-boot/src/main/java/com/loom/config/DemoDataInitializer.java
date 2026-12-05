@@ -11,6 +11,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
+import org.springframework.core.Ordered;
+import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Component;
 
 import java.util.Optional;
@@ -52,8 +54,15 @@ import java.util.Optional;
  * 但内置种子的写入时机早于本类的 {@code run()}（目录第一次被读到时就会补种子），
  * 所以这里在管理员就绪后再做一次幂等修复：{@link CatalogService#claimPlatformModels}。
  * 两个方向都成立 —— 种子先写就先修复，管理员先建则种子直接写对。
+ *
+ * <p>{@code @Order(LOWEST_PRECEDENCE - 100)}：本类要跑在
+ * {@code PlatformApiKeyInjection}（它排在 {@code LOWEST_PRECEDENCE}）<b>之前</b> ——
+ * 后者配了 {@code LOOM_PLATFORM_API_KEY} 时会补平台模型种子，
+ * 那时管理员已经在这里建好了，种子的 {@code owner_id} 就直接写对，
+ * 不必等到下一个重启再由 {@code claimPlatformModels} 补齐。
  */
 @Component
+@Order(Ordered.LOWEST_PRECEDENCE - 100)
 public class DemoDataInitializer implements ApplicationRunner {
 
     private static final Logger log = LoggerFactory.getLogger(DemoDataInitializer.class);

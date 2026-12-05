@@ -79,6 +79,8 @@ public class UserModelService {
         // 用户自建模型：category='user'，只有主人可见，不受平台免费额度限制
         model.setCategory(ModelDef.CATEGORY_USER);
         model.setName(requireText(body.name(), "名称"));
+        // 站内标识与"发给厂商的 model 参数"是两件事：留空则回退到 id
+        model.setUpstreamModel(UpstreamModels.normalize(body.upstreamModel(), "模型"));
         model.setProvider(normalizeProvider(body.provider()));
         model.setProtocols(Protocols.normalizeAll(body.protocols(), "模型"));
         model.setBaseUrl(requireBaseUrl(body.baseUrl()));
@@ -92,9 +94,11 @@ public class UserModelService {
 
         models.insert(model);
 
-        // 只记录元信息，绝不记录 Key
-        log.info("[agent] 用户 {} 新建模型 {}（协议={}，base_url={}）",
-                userId, model.getId(), label(model.getProtocols()), model.getBaseUrl());
+        // 只记录元信息，绝不记录 Key。
+        // 显示名与上游模型名一起打：排错时一眼能看出"发给厂商的到底是哪个 model"
+        log.info("[agent] 用户 {} 新建模型 {}（名称={}，上游模型名={}，协议={}，base_url={}）",
+                userId, model.getId(), model.getName(), model.effectiveUpstreamModel(),
+                label(model.getProtocols()), model.getBaseUrl());
         return AgentDtos.ModelView.of(model);
     }
 
@@ -103,6 +107,10 @@ public class UserModelService {
 
         if (body.name() != null) {
             model.setName(requireText(body.name(), "名称"));
+        }
+        // null = 不改；空串 = 清空（回到"用 id"）。与 apiKey 的"空串=不改"刻意不同
+        if (body.upstreamModel() != null) {
+            model.setUpstreamModel(UpstreamModels.normalize(body.upstreamModel(), "模型"));
         }
         if (body.protocols() != null) {
             model.setProtocols(Protocols.normalizeAll(body.protocols(), "模型"));

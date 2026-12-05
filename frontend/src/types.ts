@@ -129,8 +129,14 @@ export type ModelCategory = "system" | "user";
 /**
  * 模型。
  *
- * <p>平台模型和用户自己添加的模型是同一个形状，区别只在 `category` 与 `ownerId`：
- * 平台模型的 `ownerId` 是管理员 id，用户模型的是用户自己的 id。
+ * <p>**平台模型**（`category='system'`）和**我的模型**（`category='user'`）是同一个形状，
+ * 区别只在 `category` 与 `ownerId`：平台模型的 `ownerId` 是维护它的管理员 id，
+ * 我的模型的是我自己的 id。
+ *
+ * <p>★ 两个"名字"不要混：`id` 是**站内标识**（我的模型如果不填，就按显示名生成），
+ * `upstreamModel` 才是**发给模型厂商的 `model` 参数**。定位一个大模型需要
+ * `baseUrl + hasApiKey + upstreamModel` 三样。`upstreamModel` 为 `null` 表示没填，
+ * 真正发请求时回退到 `id`。
  *
  * <p>`contextWindow` / `maxOutputTokens` / `contextWindowLabel` 都可能是 `null`：
  * 后端的原则是「不猜、不编」，没填就是没填，前端显示「未填写」。
@@ -139,16 +145,23 @@ export type ModelCategory = "system" | "user";
 export interface Model {
   id: string;
   name: string;
-  /** 平台模型还是用户自建 —— 判断归属只认这个字段 */
+  /**
+   * 上游模型名 = 请求体里的 `model`，例如 `deepseek-chat`；`null` = 没填，回退到 `id`。
+   *
+   * <p>非敏感字段，后端会回显。界面显示「实际会用哪一个」时一律按
+   * `upstreamModel ?? id` 算，不要自己编一个。
+   */
+  upstreamModel: string | null;
+  /** 平台模型还是我的模型 —— 判断归属只认这个字段 */
   category: ModelCategory;
-  /** 归属者 id：平台模型是管理员 id，用户模型是用户自己 */
+  /** 归属者 id：平台模型是维护它的管理员 id，我的模型是我自己 */
   ownerId: string | null;
 
   /** 供应商，例如 DEEPSEEK / OPENAI；可为空 */
   provider: string | null;
   /** 支持的请求协议，例如 ["OPENAI"] 或 ["OPENAI","ANTHROPIC"] */
   protocols: string[];
-  /** 用户模型的请求地址；平台模型一般是 null（走后端全局配置） */
+  /** 我的模型的请求地址；平台模型一般是 null（走后端全局配置） */
   baseUrl: string | null;
   /** 只回显「有没有配 Key」，不回显 Key 本身 */
   hasApiKey: boolean;
@@ -163,13 +176,25 @@ export interface Model {
   enabled: boolean;
 }
 
+/** 模型实际会发给上游的 `model` 参数：填了就用自己的，没填回退 id */
+export function effectiveUpstreamModel(
+  model: Pick<Model, "id" | "upstreamModel"> | null | undefined
+): string {
+  if (!model) return "";
+  const value = model.upstreamModel?.trim();
+  return value ? value : model.id;
+}
+
 /**
  * 用户自己添加一个模型（`POST /api/users/me/models`）的请求体。
  *
  * <p>协议取值来自 `meta.protocols`；`baseUrl` 与 `apiKey` 必填。
+ * `upstreamModel` 后端不强制（留空回退 `id`），但表单必填并预填 `id`。
  */
 export interface UserModelCreate {
   name: string;
+  /** 发给厂商的 `model` 参数，例如 `deepseek-chat` */
+  upstreamModel?: string | null;
   protocols: string[];
   baseUrl: string;
   apiKey: string;
@@ -184,9 +209,11 @@ export interface UserModelCreate {
  * 局部更新自己的模型（`PATCH /api/users/me/models/{id}`）。
  *
  * <p>语义：`apiKey` 传空字符串表示「不修改」，传新值表示替换。
+ * `upstreamModel` 不传表示「不修改」，传空字符串表示「清空」（回到用 `id`）。
  */
 export interface UserModelUpdate {
   name?: string;
+  upstreamModel?: string | null;
   protocols?: string[];
   baseUrl?: string;
   apiKey?: string;
@@ -206,20 +233,43 @@ export interface ProtocolDetail {
 /**
  * 某个模型上的 token 额度（`GET /api/users/me/usage` 的元素）。
  *
- * <p>平台模型有一个免费的 token 额度：`quotaTokens` 是总额度，
- * `remainingTokens` 是后端算好的剩余量，`unlimited` 为 `true` 表示
- * 这是用户自建的模型（走用户自己的 Key，不受平台免费额度限制）。
+ * <p>★ `unlimited=true` **不等于**“这是我的模型”。<b>分块/归属只看 `category`</b>：
+ * `system` = 平台模型（平台提供、所有用户共享），`user` = 我的模型（我自己加的）。
+ * `unlimited` 只回答“要不要显示额度条 / 拦不拦”，`unlimitedReason` 说明是哪一种：
+ *
+ * - `user_model` —— 我的模型（`category='user'`），自己出 Key，额度为 `null`；
+ * - `model_owner` —— 平台模型，但这把 Key 是调用者自己出的（`ownerId === 我`）：
+ *   **额度照常回填**，界面上写「平台模型 · 你是它的维护者，自己使用不限额」，进度条不画；
+ * - `byok` —— 平台把免费额度配成负数（运维开关），全平台不设限，额度为 `null`；
+ * - `null` —— 正常受限（`unlimited === false`），按已用 / 剩余显示。
+ *
+ * <p>平台模型即使一次都没跑过也会返回一行（`tokensUsed === 0`），
+ * 否则「平台还有多少免费额度」在界面上永远看不见。
  *
  * <p>前端只做展示：额度判定与拒绝（`FREE_QUOTA_EXHAUSTED`）都在后端。
  */
 export interface ModelUsage {
   modelId: string;
   modelName: string;
+  /** `system` = 平台模型，`user` = 我的模型。判断「是不是我的」只看它 */
+  category: ModelCategory;
+  /**
+   * 这个模型配了 Key 没有（只回布尔值，不泄密）。
+   *
+   * <p>`false` = **现在跑不了**：选它一定会拿到 `60001 KEY_NOT_CONFIGURED`。
+   * 所以界面必须提前置灰并写清原因，而不是让用户选完、说完一句话才看到报错。
+   * 平台模型没 Key 时用户改不了，只有管理员能填。
+   */
+  hasApiKey: boolean;
   tokensUsed: number;
-  quotaTokens: number;
-  remainingTokens: number;
-  /** true = 用户自建模型，不限额 */
+  /** 平台免费额度；我的模型或「额度被关掉」时为 `null` */
+  quotaTokens: number | null;
+  /** 剩余额度 = max(0, 额度 - 已用)；同上为 `null` */
+  remainingTokens: number | null;
+  /** true = 不受平台额度限制（我的模型 / 平台模型但 Key 是我的 / 运维关掉了额度） */
   unlimited: boolean;
+  /** `user_model` / `model_owner` / `byok`；`unlimited === false` 时为 `null` */
+  unlimitedReason: string | null;
 }
 
 /**
@@ -297,10 +347,13 @@ export interface AgentInput {
  * 管理端新建 / 编辑模型的请求体；`id` 只在新建时提交。
  *
  * <p>`apiKey` 是只写字段：后端从不回显 Key 本身，编辑时留空表示不修改。
+ * `upstreamModel` 是**发给厂商的 `model` 参数**（例如 `deepseek-chat`），
+ * 与站内标识 `id` 不是一回事；不传 = 不改，传空串 = 清空（回退到 `id`）。
  */
 export interface ModelInput {
   id?: string;
   name: string;
+  upstreamModel?: string | null;
   provider: string | null;
   protocols: string[];
   baseUrl: string | null;

@@ -24,26 +24,100 @@ const reduced = ref(false);
  * 每个模型的 token 额度（`GET /api/users/me/usage`）。
  *
  * <p>来源只有后端：没拉到就什么都不显示，不编一个"剩余很多"出来。
- * `unlimited` 是用户自建模型的标志（走自己的 Key，不受平台免费额度限制）。
+ *
+ * <p>★ <b>分块只看 `category`</b>：`system` = 平台模型（平台提供，所有用户共享），
+ * `user` = 我的模型（我在这一页自己加的）。
+ * `unlimited` <b>不参与分块</b>，它只决定"画不画进度条 / 拦不拦" ——
+ * 平台模型的 Key 恰好由管理员出的时候（`model_owner`）同样是 `unlimited=true`，
+ * 但它是平台模型，额度照样要显示出来。
  */
 const usage = computed(() => app.usage.value);
 const usageLoading = ref(false);
 
-/** 已用百分比；额度为 0 或自建模型时不画进度 */
+/** 平台模型（平台提供）：只读，显示平台额度 */
+const platformUsage = computed(() => usage.value.filter((u) => u.category === "system"));
+
+/**
+ * 已用百分比；额度为 0 / 没有额度（平台把额度关了）时不画进度。
+ *
+ * <p>`quotaTokens` 可能是 `null`（后端只在"有额度"时回填），所以先判空再算。
+ */
 function usagePercent(u: ModelUsage): number {
-  if (u.unlimited || !u.quotaTokens) return 0;
+  if (!u.quotaTokens || u.quotaTokens <= 0) return 0;
   return Math.min(100, Math.max(0, Math.round((u.tokensUsed / u.quotaTokens) * 100)));
 }
 
+/** 有具体额度数字可显示（平台模型且额度没被关掉） */
+function hasQuota(u: ModelUsage): boolean {
+  return u.quotaTokens != null && u.remainingTokens != null;
+}
+
 /**
- * 归属只看「这一页自己的模型列表」：`/api/users/me/models` 里的就是我的，
- * 不在里面的按 `unlimited` 反推（自建模型才不限额度）。
+ * 额度那一行的文字：`平台额度 500,000 · 已用 X · 剩余 Y`。
  *
- * <p>刻意<b>不</b>去读 `app.models`（目录）：设置页显示几个数字不需要拉整份模型目录。
+ * <p>格式化成字符串而不是在模板里做 `quotaTokens!.toLocaleString()`：
+ * 这两个字段是可空的（`null` = 平台没设额度），模板里做非空断言
+ * 在 `vue-tsc` 下是多余又脆弱的写法，写到函数里一眼能看出空值怎么处理。
  */
-function usageIsMine(u: ModelUsage): boolean {
-  const model = models.value.find((m) => m.id === u.modelId);
-  return model ? true : u.unlimited;
+function quotaLine(u: ModelUsage): string {
+  const quota = u.quotaTokens ?? 0;
+  const remaining = u.remainingTokens ?? 0;
+  return `平台额度 ${quota.toLocaleString()} · 已用 ${u.tokensUsed.toLocaleString()}`
+    + ` · 剩余 ${remaining.toLocaleString()}`;
+}
+
+/** 我的模型已用的 token（来自 usage 视图；没有这一行说明还没用过） */
+function usedText(model: Model): string {
+  const row = usage.value.find((u) => u.modelId === model.id);
+  return row ? ` · 已用 ${row.tokensUsed.toLocaleString()} tokens` : "";
+}
+
+/**
+ * 平台模型那一行的归属说明。
+ *
+ * <p>三种情况说清三件不同的事，不都写成"不限额"：
+ * <ul>
+ *   <li>{@code model_owner} → 这个平台模型的 Key 是<b>管理员自己出的</b>；
+ *       说「你是它的维护者，自己使用不限额」——"维护者"是角色，"不限额"只针对
+ *       他个人，两者分开说，不然整块看起来像私产（这就是用户被误导的地方）；</li>
+ *   <li>{@code byok} → 平台把额度关了（运维开关）；</li>
+ *   <li>其余 → 正常消耗平台免费额度。</li>
+ * </ul>
+ */
+function platformQuotaNote(u: ModelUsage): string {
+  if (u.unlimitedReason === "model_owner") {
+    return "平台模型 · 你是它的维护者，自己使用不限额";
+  }
+  if (u.unlimited) {
+    return "平台模型 · 平台未启用额度限制";
+  }
+  return "平台模型 · 消耗平台免费额度";
+}
+
+/**
+ * 不限额时的灰字说明 —— <b>用它替掉进度条</b>（不限额还画一条满条只会更糊涂）。
+ *
+ * <p>这里只说"为什么不画条"，归属与"你是维护者"已经写在上一行
+ * {@link platformQuotaNote} 里了，不重复。
+ *
+ * <p>只处理平台模型这一侧：`user_model` 那类压根不会出现在这个块里（按 `category` 分块）。
+ */
+function unlimitedNote(u: ModelUsage): string {
+  if (u.unlimitedReason === "model_owner") {
+    return "不限额，所以这里不画进度条";
+  }
+  return "平台未启用额度限制";
+}
+
+/**
+ * 平台模型没配 Key：现在<b>跑不了</b>（一跑就报 60001）。
+ *
+ * <p>Key 属于平台侧，普通用户改不了 —— 所以这里不引导他去填，而是说清"找谁"。
+ * 管理员看到这句就知道该干什么：管理台 → 模型 → 填 Key，或者部署时给
+ * {@code LOOM_PLATFORM_API_KEY}。
+ */
+function platformKeyMissing(u: ModelUsage): boolean {
+  return !u.hasApiKey;
 }
 
 async function refreshUsage(force = false) {
@@ -53,6 +127,15 @@ async function refreshUsage(force = false) {
   } finally {
     usageLoading.value = false;
   }
+}
+
+/**
+ * 一个模型实际发给厂商的 `model` 参数：填了上游模型名就用它，没填回退到站内标识。
+ *
+ * <p>列表里两者都显示，排错时一眼看得出"界面上的这个名字，实际发的是哪个 model"。
+ */
+function upstreamOf(model: Pick<Model, "id" | "upstreamModel">): string {
+  return model.upstreamModel?.trim() || model.id;
 }
 
 /** 协议选项：取值与展示名都来自静态元数据（`/api/meta`），不随目录再下一份 */
@@ -79,6 +162,13 @@ const pendingDelete = ref<{ model: Model; references: number | null; message: st
 
 const form = reactive({
   name: "",
+  /**
+   * 上游模型名 = 请求体里的 `model`（例如 `deepseek-chat`）。
+   *
+   * <p>表单**必填**：留空时后端会回退到自动生成的 id，而那个 id 上游根本不认识 ——
+   * 那正是线上踩过的坑。新建时没有 id 可回退，所以要求用户照厂商文档填。
+   */
+  upstreamModel: "",
   protocols: [] as string[],
   baseUrl: "",
   /** 只写字段：编辑时留空表示不修改，后端永远不会把它回显回来 */
@@ -113,6 +203,9 @@ async function loadModels() {
 function openForm(model: Model | null = null) {
   editing.value = model;
   form.name = model?.name ?? "";
+  // 编辑已有模型时把「实际会用到的上游名」预填进表单（没填过就回退 id），
+  // 这样用户看到的就是现在真正发给厂商的那个值，而不是一个空框
+  form.upstreamModel = model ? upstreamOf(model) : "";
   form.protocols = [...(model?.protocols ?? [])];
   form.baseUrl = model?.baseUrl ?? "";
   // 编辑时永远从空白开始：Key 不回显，留空就是「不改」
@@ -160,6 +253,15 @@ async function saveModel() {
     formError.value = "给它一个名字。";
     return;
   }
+  if (!form.upstreamModel.trim()) {
+    // 留空会被后端回退到自动生成的标识 —— 那个名字上游不认识，等于必然失败
+    formError.value = "「模型名（上游）」必须填：它要和你用的模型厂商文档里的模型名完全一致，例如 deepseek-chat。";
+    return;
+  }
+  if (/\s/.test(form.upstreamModel.trim())) {
+    formError.value = "「模型名（上游）」不能包含空格。";
+    return;
+  }
   if (!form.protocols.length) {
     formError.value = "至少选一个协议，否则没有引擎能驱动它。";
     return;
@@ -175,6 +277,7 @@ async function saveModel() {
 
   const base = {
     name: form.name.trim(),
+    upstreamModel: form.upstreamModel.trim(),
     protocols: [...form.protocols],
     baseUrl: form.baseUrl.trim(),
     contextWindow: tokensOrNull(form.contextWindow),
@@ -342,10 +445,10 @@ async function changePassword() {
           <span>/ {{ app.siteLimit.value }} 个位置剩余</span>
         </div>
         <div class="quota-track large"><i :style="{ width: pct + '%' }" /></div>
-        <p class="settings-note">站点位置是账号级上限。token 额度按模型算（见下面的「用量」）：平台模型自带一份免费额度，用满后要么换模型，要么自己加一个模型 —— 用自己的 Base URL + Key，不限额。</p>
+        <p class="settings-note">站点位置是账号级上限。token 额度按模型算（见下面的「模型与额度」）：平台模型自带一份平台额度，用满后要么换模型，要么自己加一个模型 —— 用自己的 Base URL + Key，不受平台额度限制。</p>
         <div class="setting-line"><span><Sparkles :size="15" /> 已用位置</span><b>{{ quota?.sitesUsed ?? 0 }} / {{ app.siteLimit.value }}</b></div>
         <div class="setting-line"><span><Cpu :size="15" /> 可选模型</span><b>{{ modelCount ?? "—" }} 个</b></div>
-        <div class="setting-line"><span><Pencil :size="15" /> 我添加的模型</span><b>{{ models.length }} 个</b></div>
+        <div class="setting-line"><span><Pencil :size="15" /> 我的模型</span><b>{{ models.length }} 个</b></div>
       </section>
 
       <section class="settings-card wide">
@@ -379,137 +482,175 @@ async function changePassword() {
         </form>
       </section>
 
+      <!--
+        模型区分成两块，<b>按 category 分</b>（不是按 unlimited）：
+        上面是「平台模型」（平台提供、所有人共享、只读、显示平台额度），
+        下面才是「我的模型」（我在这一页自己加的，用我自己的 Key，不限额）。
+        平台模型的 Key 由管理员出时也是"不限额"，但那不等于它是私产 —— 它仍然是平台模型。
+      -->
       <section class="settings-card wide">
         <div class="settings-head">
-          <div><span class="eyebrow">USAGE</span><h2>用量</h2></div>
+          <div><span class="eyebrow">MODELS / USAGE</span><h2>模型与额度</h2></div>
           <button class="btn ghost sm" :disabled="usageLoading" @click="refreshUsage(true)">
             <RefreshCw :size="13" :class="{ spin: usageLoading }" /> 刷新
           </button>
         </div>
         <p class="settings-note">
-          每个平台模型各有一份免费 token 额度，用满后这个模型就暂时不能再跑了。
-          「我的」标签是自己添加的模型，用你自己的 Key，不占平台额度，所以显示「不限额」。
-        </p>
-        <div class="my-model-list">
-          <div v-for="u in usage" :key="u.modelId" class="my-model-row">
-            <span class="my-model-mark"><Gauge :size="13" /></span>
-            <div>
-              <b>{{ u.modelName }}</b>
-              <small v-if="u.unlimited">{{ u.tokensUsed.toLocaleString() }} tokens 已用 · 不限额</small>
-              <small v-else>
-                已用 {{ u.tokensUsed.toLocaleString() }} / {{ u.quotaTokens.toLocaleString() }}
-                · 剩余 {{ u.remainingTokens.toLocaleString() }}
-              </small>
-              <div v-if="!u.unlimited" class="quota-track large"><i :style="{ width: usagePercent(u) + '%' }" /></div>
-            </div>
-            <span class="mini-tag" :class="{ muted: usageIsMine(u) }">{{ usageIsMine(u) ? "我的" : "平台" }}</span>
-          </div>
-          <div v-if="!usage.length" class="manage-empty">
-            {{ usageLoading ? "正在读取用量…" : "还没有可用的额度信息。" }}
-          </div>
-        </div>
-      </section>
-
-      <section class="settings-card wide">
-        <div class="settings-head">
-          <div><span class="eyebrow">MY MODELS</span><h2>我的模型</h2></div>
-          <button class="btn ghost sm" @click="formOpen ? closeForm() : openForm()">
-            <Plus :size="14" /> {{ formOpen ? "收起" : "添加模型" }}
-          </button>
-        </div>
-        <p class="settings-note">
-          自己的模型就是一条 Base URL 加一个 Key，再加上它说哪种协议 —— 不限供应商，想加几个加几个。
-          Key 只写不读：保存后这里只显示「已配置」或「未配置」，明文不会回到浏览器。
+          每个<b>平台模型</b>各有一份免费 token 额度（默认 50 万），用满后这个模型就暂时不能再跑了。
+          下面两块是<b>两种东西</b>：平台模型由平台提供、所有用户共享、这里只读；
+          「我的模型」是你自己加的，用你自己的 Base URL + Key，不受平台额度限制。
         </p>
 
-        <div v-if="formOpen" class="model-form">
-          <p v-if="isEditing" class="hint"><Pencil :size="13" /> 正在编辑「{{ editing?.name }}」，API Key 留空表示不修改。</p>
-          <label class="field">
-            <span>名称</span>
-            <input v-model="form.name" maxlength="60" placeholder="给它一个你认得出来的名字" />
-          </label>
-          <div class="field">
-            <span>协议（至少选一个）</span>
-            <div class="chip-row">
-              <button
-                v-for="p in protocolOptions"
-                :key="p.id"
-                class="chip"
-                :class="{ active: form.protocols.includes(p.id) }"
-                @click="toggleProtocol(p.id)"
-              >{{ p.displayName }}</button>
-              <span v-if="!protocolOptions.length" class="muted small">正在读取协议…</span>
+        <div class="model-block">
+          <div class="model-block-head">
+            <div>
+              <b>平台模型（平台提供）</b>
+              <small>所有用户共享 · 只读 · 消耗平台的免费额度</small>
             </div>
           </div>
-          <label class="field">
-            <span>Base URL</span>
-            <input v-model="form.baseUrl" spellcheck="false" autocomplete="off" placeholder="接口地址，通常形如 https://&lt;host&gt;/v1" />
-          </label>
-          <label class="field">
-            <span>API Key</span>
-            <input
-              v-model="form.apiKey"
-              type="password"
-              autocomplete="off"
-              spellcheck="false"
-              :placeholder="isEditing ? '留空表示不修改' : '粘贴 Key，保存后只显示「已配置」'"
-            />
-          </label>
-          <label class="field">
-            <span>上下文窗口（token 数，可留空）</span>
-            <input v-model="form.contextWindow" type="number" min="1" step="1" placeholder="不知道就留空，系统不猜" />
-          </label>
-          <label class="field">
-            <span>输出上限（token 数，可留空）</span>
-            <input v-model="form.maxOutputTokens" type="number" min="1" step="1" placeholder="不知道就留空，用后端全局配置" />
-          </label>
-          <label class="toggle-row">
-            <span><b>支持识图</b><small>勾选后会话里可以上传参考图</small></span>
-            <button class="switch" :class="{ on: form.supportsVision }" @click.prevent="form.supportsVision = !form.supportsVision"><i /></button>
-          </label>
-          <label class="field">
-            <span>备注（可留空）</span>
-            <input v-model="form.note" maxlength="200" placeholder="给自己留一句话，例如「公司内网的兼容网关」" />
-          </label>
-          <p v-if="formError" class="form-error">{{ formError }}</p>
-          <div class="modal-actions">
-            <button class="btn primary sm" :disabled="saving || !form.name.trim()" @click="saveModel">
-              <Loader2 v-if="saving" :size="13" class="spin" /><Plus v-else :size="13" />
-              {{ saving ? "正在保存…" : isEditing ? "保存修改" : "添加模型" }}
-            </button>
-            <button class="btn ghost sm" :disabled="saving" @click="closeForm">取消</button>
-          </div>
-        </div>
-
-        <div class="my-model-list">
-          <div v-for="m in models" :key="m.id" class="my-model-row">
-            <span class="my-model-mark">{{ m.name.slice(0, 1) }}</span>
-            <div>
-              <b>{{ m.name }}</b>
-              <small>{{ m.baseUrl ?? "—" }}</small>
-              <span class="chip-row">
-                <span v-for="p in m.protocols" :key="p" class="protocol-pill" :class="p.toLowerCase()">{{ app.protocolName(p) }}</span>
-                <span class="mini-tag muted">{{ app.modelCategoryLabel(m) }}</span>
-                <span class="mini-tag" :class="{ muted: !m.hasApiKey }">{{ m.hasApiKey ? "已配置" : "未配置" }}</span>
-                <span class="mini-tag muted">{{ m.contextWindowLabel ?? "上下文未填写" }}</span>
-                <span v-if="m.supportsVision" class="mini-tag">识图</span>
-                <span v-if="!m.enabled" class="mini-tag muted">已停用</span>
+          <div class="my-model-list">
+            <div v-for="u in platformUsage" :key="u.modelId" class="my-model-row">
+              <span class="my-model-mark"><Gauge :size="13" /></span>
+              <div>
+                <b>{{ u.modelName }}</b>
+                <small class="mono">{{ u.modelId }} · {{ platformQuotaNote(u) }}</small>
+                <small v-if="hasQuota(u)">{{ quotaLine(u) }}</small>
+                <small v-else>{{ u.tokensUsed.toLocaleString() }} tokens 已用 · 平台未设额度上限</small>
+                <!-- 不限额就把进度条换成一句灰字：画一条满条只会让人更糊涂 -->
+                <small v-if="u.unlimited" class="muted">{{ unlimitedNote(u) }}</small>
+                <div v-else-if="hasQuota(u)" class="quota-track large">
+                  <i :style="{ width: usagePercent(u) + '%' }" />
+                </div>
+                <!-- 没配 Key = 这个模型现在跑不了。Key 是平台侧的，用户改不了，只说清找谁 -->
+                <small v-if="platformKeyMissing(u)" class="form-error" style="font-size: 9px">
+                  未配置 Key，现在无法使用 —— 管理员可以在管理台填写，或在部署时用
+                  <code>LOOM_PLATFORM_API_KEY</code> 注入
+                </small>
+              </div>
+              <span class="mini-tag" :class="{ muted: platformKeyMissing(u) }">
+                {{ platformKeyMissing(u) ? "未配置 Key" : "平台模型" }}
               </span>
             </div>
-            <button class="icon-button" title="编辑模型" @click="openForm(m)"><Pencil :size="14" /></button>
-            <button
-              class="icon-button"
-              title="删除模型"
-              :disabled="deleting === m.id"
-              @click="removeModel(m)"
-            ><Loader2 v-if="deleting === m.id" :size="14" class="spin" /><Trash2 v-else :size="14" /></button>
-          </div>
-          <div v-if="!models.length" class="manage-empty">
-            {{ modelsLoading ? "正在读取…" : "还没有添加自己的模型。平台模型不需要配置，直接就能用。" }}
+            <div v-if="!platformUsage.length" class="manage-empty">
+              {{ usageLoading ? "正在读取额度…" : "还没有平台模型。请联系管理员配置。" }}
+            </div>
           </div>
         </div>
 
-        <p class="settings-hint"><Lock :size="13" /> 一个模型只要能算出「协议 + Base URL + Key」，就会被造站弹窗里对应协议的引擎看到。</p>
+        <div class="model-block">
+          <div class="model-block-head">
+            <div>
+              <b>我的模型（自建，不限额）</b>
+              <small>用你自己的 Key，不受平台额度限制 · 可增删改</small>
+            </div>
+            <button class="btn ghost sm" @click="formOpen ? closeForm() : openForm()">
+              <Plus :size="14" /> {{ formOpen ? "收起" : "添加模型" }}
+            </button>
+          </div>
+
+          <!--
+            这一块的数据源是 `GET /api/users/me/models`，后端只回
+            `category='user'` + `owner_id=我` 的行 —— 所以它天然就是「我的模型」。
+            （平台模型不在这里：它们只能由管理员在管理台改。）
+          -->
+          <div v-if="formOpen" class="model-form">
+            <p v-if="isEditing" class="hint"><Pencil :size="13" /> 正在编辑「{{ editing?.name }}」，API Key 留空表示不修改。</p>
+            <label class="field">
+              <span>名称</span>
+              <input v-model="form.name" maxlength="60" placeholder="给它一个你认得出来的名字，例如「我的 DeepSeek」" />
+            </label>
+            <label class="field">
+              <span>模型名（上游）· 必填</span>
+              <input v-model="form.upstreamModel" maxlength="120" spellcheck="false" autocomplete="off" placeholder="deepseek-chat" />
+              <small class="field-hint">发给模型厂商的 model 参数，必须和厂商文档一致。留空则用上面的标识 —— 但那个标识是按名字自动生成的，厂商不认识它。</small>
+            </label>
+            <div class="field">
+              <span>协议（至少选一个）</span>
+              <div class="chip-row">
+                <button
+                  v-for="p in protocolOptions"
+                  :key="p.id"
+                  class="chip"
+                  :class="{ active: form.protocols.includes(p.id) }"
+                  @click="toggleProtocol(p.id)"
+                >{{ p.displayName }}</button>
+                <span v-if="!protocolOptions.length" class="muted small">正在读取协议…</span>
+              </div>
+            </div>
+            <label class="field">
+              <span>Base URL</span>
+              <input v-model="form.baseUrl" spellcheck="false" autocomplete="off" placeholder="接口地址，通常形如 https://&lt;host&gt;/v1" />
+            </label>
+            <label class="field">
+              <span>API Key</span>
+              <input
+                v-model="form.apiKey"
+                type="password"
+                autocomplete="off"
+                spellcheck="false"
+                :placeholder="isEditing ? '留空表示不修改' : '粘贴 Key，保存后只显示「已配置」'"
+              />
+            </label>
+            <label class="field">
+              <span>上下文窗口（token 数，可留空）</span>
+              <input v-model="form.contextWindow" type="number" min="1" step="1" placeholder="不知道就留空，系统不猜" />
+            </label>
+            <label class="field">
+              <span>输出上限（token 数，可留空）</span>
+              <input v-model="form.maxOutputTokens" type="number" min="1" step="1" placeholder="不知道就留空，用后端全局配置" />
+            </label>
+            <label class="toggle-row">
+              <span><b>支持识图</b><small>勾选后会话里可以上传参考图</small></span>
+              <button class="switch" :class="{ on: form.supportsVision }" @click.prevent="form.supportsVision = !form.supportsVision"><i /></button>
+            </label>
+            <label class="field">
+              <span>备注（可留空）</span>
+              <input v-model="form.note" maxlength="200" placeholder="给自己留一句话，例如「公司内网的兼容网关」" />
+            </label>
+            <p v-if="formError" class="form-error">{{ formError }}</p>
+            <div class="modal-actions">
+              <button class="btn primary sm" :disabled="saving || !form.name.trim()" @click="saveModel">
+                <Loader2 v-if="saving" :size="13" class="spin" /><Plus v-else :size="13" />
+                {{ saving ? "正在保存…" : isEditing ? "保存修改" : "添加模型" }}
+              </button>
+              <button class="btn ghost sm" :disabled="saving" @click="closeForm">取消</button>
+            </div>
+          </div>
+
+          <div class="my-model-list">
+            <div v-for="m in models" :key="m.id" class="my-model-row">
+              <span class="my-model-mark">{{ m.name.slice(0, 1) }}</span>
+              <div>
+                <b>{{ m.name }}</b>
+                <small class="mono">
+                  {{ m.upstreamModel?.trim() || m.id }}<template v-if="!m.upstreamModel?.trim()">（回退到标识）</template>
+                  · {{ m.baseUrl ?? "—" }}
+                </small>
+                <small>用你自己的 Key，不受平台额度限制{{ usedText(m) }}</small>
+                <span class="chip-row">
+                  <span v-for="p in m.protocols" :key="p" class="protocol-pill" :class="p.toLowerCase()">{{ app.protocolName(p) }}</span>
+                  <span class="mini-tag muted">{{ app.modelCategoryLabel(m) }}</span>
+                  <span class="mini-tag" :class="{ muted: !m.hasApiKey }">{{ m.hasApiKey ? "已配置" : "未配置" }}</span>
+                  <span class="mini-tag muted">{{ m.contextWindowLabel ?? "上下文未填写" }}</span>
+                  <span v-if="m.supportsVision" class="mini-tag">识图</span>
+                  <span v-if="!m.enabled" class="mini-tag muted">已停用</span>
+                </span>
+              </div>
+              <button class="icon-button" title="编辑模型" @click="openForm(m)"><Pencil :size="14" /></button>
+              <button
+                class="icon-button"
+                title="删除模型"
+                :disabled="deleting === m.id"
+                @click="removeModel(m)"
+              ><Loader2 v-if="deleting === m.id" :size="14" class="spin" /><Trash2 v-else :size="14" /></button>
+            </div>
+            <div v-if="!models.length" class="manage-empty">
+              {{ modelsLoading ? "正在读取…" : "还没有我的模型。平台模型不需要配置，直接就能用。" }}
+            </div>
+          </div>
+
+          <p class="settings-hint"><Lock :size="13" /> 一个模型只要能算出「协议 + Base URL + 上游模型名 + Key」，就会被造站弹窗里对应协议的引擎看到。</p>
+        </div>
       </section>
 
       <section class="settings-card">

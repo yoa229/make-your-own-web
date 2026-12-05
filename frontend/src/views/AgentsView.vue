@@ -152,14 +152,14 @@ function stateClass(agent: Agent): string {
     <section class="models-section">
       <div class="section-title">
         <div><span class="eyebrow">MODEL CATALOG</span><h2>模型是原料。</h2></div>
-        <span class="muted small">兼容性由协议推导：引擎声明 protocols，模型也声明 protocols，有交集就能搭配。列表里既有平台配好的模型，也有你自己在设置里添加的模型。</span>
+        <span class="muted small">兼容性由协议推导：引擎声明 protocols，模型也声明 protocols，有交集就能搭配。列表里既有<b>平台模型</b>（平台提供、所有人共享），也有你在设置页添加的<b>我的模型</b>。</span>
       </div>
       <div class="model-table">
         <div class="model-row model-head"><span>模型</span><span>供应商</span><span>协议</span><span>上下文</span><span>能力</span><span>输出上限</span></div>
         <div v-for="m in models" :key="m.id" class="model-row">
           <div class="model-name">
             <Cpu :size="14" /><b>{{ m.name }}</b>
-            <!-- 归属只看 category：平台模型所有人可用，我的模型走自己的 Key 与额度 -->
+            <!-- 徽标只认 category：平台模型所有人可用（平台出 Key、走平台额度）；我的模型走自己的 Key -->
             <span class="mini-tag" :class="{ muted: !app.isSystemModel(m) }">{{ app.modelCategoryLabel(m) }}</span>
             <small>{{ m.note }}</small>
           </div>

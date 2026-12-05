@@ -573,8 +573,13 @@ h1, h2, h3, h4, p { margin: 0; }
 .agent-choice p { font-size: 10px; line-height: 1.6; color: var(--muted); margin-top: 8px; }
 .agent-check { position: absolute; right: 12px; top: 12px; color: var(--moss); }
 .model-list { display: flex; flex-direction: column; gap: 6px; }
+/* 造站弹窗里按「平台模型 / 我的模型」分组的小标题（只是分组，不是可点项） */
+.model-group-label { font-family: var(--mono); font-size: 8px; letter-spacing: .08em; color: var(--muted); margin: 6px 0 0; }
 .model-choice { border: 1px solid var(--line); background: transparent; border-radius: 9px; padding: 10px 12px; display: flex; align-items: center; justify-content: space-between; text-align: left; }
 .model-choice.active { border-color: var(--ink); background: var(--paper-2); }
+/* 没配 Key 的模型：置灰且不可点 —— 选了也只会拿到 60001 KEY_NOT_CONFIGURED */
+.model-choice.disabled { opacity: 0.5; cursor: not-allowed; }
+.model-choice.disabled b { text-decoration: line-through; text-decoration-color: var(--line); }
 .model-choice b { display: block; font-size: 12px; }
 .model-choice small { display: block; font-size: 9px; color: var(--muted); margin-top: 2px; }
 .hint { display: flex; gap: 6px; align-items: center; font-size: 10px; color: var(--muted); margin-top: 12px; }
@@ -844,6 +849,17 @@ h1, h2, h3, h4, p { margin: 0; }
 .my-model-row b { font-size: 11px; font-weight: 500; }
 .my-model-row small { font-size: 9px; color: var(--muted); }
 .settings-hint { display: flex; gap: 6px; align-items: center; font-size: 9px; color: var(--muted); margin-top: 12px; }
+/*
+ * 设置页的「模型与额度」分两块：平台模型（只读 + 额度）/ 我的模型（可增删改）。
+ * 两块之间用上边框 + 间距分开，视觉上是一张卡里的两个区，而不是两件不相干的事。
+ */
+.model-block { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--line); }
+.model-block:first-of-type { margin-top: 10px; }
+.model-block-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 6px; }
+.model-block-head div { display: flex; flex-direction: column; gap: 3px; }
+.model-block-head b { font-size: 12px; font-weight: 500; letter-spacing: -.01em; }
+.model-block-head small { font-size: 9px; color: var(--muted); }
+.field-hint { font-size: 9px; line-height: 1.7; color: var(--muted); margin-top: 2px; }
 .toggle-row { display: flex; justify-content: space-between; align-items: center; gap: 14px; padding: 12px 0; border-bottom: 1px solid var(--line); }
 .toggle-row > span { display: flex; flex-direction: column; gap: 3px; }
 .toggle-row b { font-size: 11px; font-weight: 500; }

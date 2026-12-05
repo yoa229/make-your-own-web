@@ -178,7 +178,7 @@ function openWithdraw() {
 }
 
 /**
- * 撤回重新上线申请（`DELETE /api/sites/{id}/request-republish`，仅站点所有者）。
+ * 撤回重新上线申请（`DELETE /api/sites/{id}/request-republish`，仅站点作者）。
  *
  * <p>成功时后端返回更新后的 Site：`status` 仍是 `BLOCKED`，但
  * `republishRequestedAt` / `republishNote` 变回 null —— 本地直接换成这份最新快照，

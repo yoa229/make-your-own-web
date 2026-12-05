@@ -650,6 +650,8 @@ const modelEditing = ref<Model | null>(null);
 const modelForm = reactive({
   id: "",
   name: "",
+  /** 上游模型名 = 请求体里的 `model`；空 = 回退到 id（老库迁移后的行也可能为空） */
+  upstreamModel: "",
   provider: "",
   protocols: [] as string[],
   baseUrl: "",
@@ -666,6 +668,8 @@ function openModel(model: Model | null) {
   modelEditing.value = model;
   modelForm.id = model?.id ?? "";
   modelForm.name = model?.name ?? "";
+  // 编辑时预填"现在实际会发给厂商的那个 model"：没填过就回退到 id
+  modelForm.upstreamModel = model ? (model.upstreamModel?.trim() || model.id) : "";
   modelForm.provider = model?.provider ?? "";
   modelForm.protocols = [...(model?.protocols ?? [])];
   modelForm.baseUrl = model?.baseUrl ?? "";
@@ -715,7 +719,16 @@ async function saveModel() {
     return;
   }
   if (!modelEditing.value && !modelForm.id.trim()) {
-    app.notify("新建模型需要填 id。", "error");
+    app.notify("新建平台模型需要填 id。", "error");
+    return;
+  }
+  if (!modelForm.upstreamModel.trim()) {
+    // 留空会被后端回退到 id —— id 只是站内标识，上游厂商不认识它
+    app.notify("「模型名（上游）」必须填，要和厂商文档里的模型名一致，例如 deepseek-chat。", "error");
+    return;
+  }
+  if (/\s/.test(modelForm.upstreamModel.trim())) {
+    app.notify("「模型名（上游）」不能包含空格。", "error");
     return;
   }
   if (!modelForm.protocols.length) {
@@ -726,6 +739,7 @@ async function saveModel() {
   const editing = !!modelEditing.value;
   const body: ModelInput = {
     name: modelForm.name.trim(),
+    upstreamModel: modelForm.upstreamModel.trim(),
     provider: modelForm.provider.trim() || null,
     protocols: [...modelForm.protocols],
     baseUrl: modelForm.baseUrl.trim() || null,
@@ -746,13 +760,13 @@ async function saveModel() {
         method: "PATCH",
         body: JSON.stringify(body)
       });
-      app.notify("模型已更新。", "success");
+      app.notify("平台模型已更新。", "success");
     } else {
       await api("/api/admin/catalog/models", {
         method: "POST",
         body: JSON.stringify({ ...body, id: modelForm.id.trim() })
       });
-      app.notify("模型已创建。", "success");
+      app.notify("平台模型已创建。", "success");
     }
     modelOpen.value = false;
     await refreshCatalog();
@@ -772,7 +786,7 @@ async function toggleModel(model: Model) {
       method: "PATCH",
       body: JSON.stringify({ enabled: !model.enabled })
     });
-    app.notify(model.enabled ? "模型已停用。" : "模型已启用。", "success");
+    app.notify(model.enabled ? "平台模型已停用。" : "平台模型已启用。", "success");
     await refreshCatalog();
   } catch (e) {
     app.notify(e instanceof ApiError ? e.message : "操作失败", "error");
@@ -936,10 +950,12 @@ function deploySize(d: DeploymentEntry): string {
 
     <section class="admin-section">
       <div class="section-title">
-        <div><span class="eyebrow">CATALOG / MODELS · 共 {{ catalogModels.length }} 个（含停用）</span><h2>模型。</h2></div>
-        <button class="btn ghost sm" @click="openModel(null)"><Plus :size="13" /> 新建模型</button>
+        <div><span class="eyebrow">CATALOG / MODELS · 共 {{ catalogModels.length }} 个（含停用）</span><h2>平台模型。</h2></div>
+        <button class="btn ghost sm" @click="openModel(null)"><Plus :size="13" /> 新建平台模型</button>
       </div>
       <p class="settings-note">
+        这里的模型由<b>平台提供、所有用户共享</b>（额度走平台的免费额度，Key 也由平台出）；
+        用户自己加的模型在「设置 → 我的模型」里，不在这里。
         上下文窗口与输出上限按供应商官方文档填写，留空就是「未填写」，后端不猜也不编。
         协议可以多选（一个模型可能同时说 OpenAI 与 Anthropic 两种协议）。
         Key 是只写字段，列表里只显示「已配置 / 未配置」。删除被会话引用的条目时会先问一句，确认后再强制删除。
@@ -951,12 +967,23 @@ function deploySize(d: DeploymentEntry): string {
             <div>
               <b>{{ m.name }}</b>
               <small>
-                {{ m.id }} · 输出 {{ m.maxOutputTokens ?? "未填写" }} · Key {{ m.hasApiKey ? "已配置" : "未配置" }}<template v-if="m.supportsVision"> · 识图</template>
-                <template v-if="m.category === 'user'"> · 用户自建</template>
+                {{ m.id }} · 上游 <span class="mono">{{ m.upstreamModel?.trim() || m.id }}</span>
+                <template v-if="!m.upstreamModel?.trim()">（回退到 id）</template>
+                · 输出 {{ m.maxOutputTokens ?? "未填写" }} · Key {{ m.hasApiKey ? "已配置" : "未配置" }}<template v-if="m.supportsVision"> · 识图</template>
               </small>
             </div>
           </div>
-          <span>{{ m.provider ?? "—" }}</span>
+          <span>
+            <!--
+              徽标只认 category，不认"在哪个页面建的"：
+              管理员在这里建的通常是 platform（system），但接口允许他建某个用户的模型（user），
+              那种情况必须显示「我的模型」—— 说明它属于那个用户，不属于平台。
+            -->
+            <span class="mini-tag" :class="{ muted: m.category === 'user' }">
+              {{ app.modelCategoryLabel(m) }}
+            </span>
+            <span class="mono muted"> {{ m.provider ?? "—" }}</span>
+          </span>
           <span class="mono">{{ m.protocols.map((p) => app.protocolName(p)).join(" / ") || "—" }}</span>
           <span class="mono">{{ m.contextWindowLabel ?? "未填写" }}</span>
           <span class="status-pill" :class="m.enabled ? 'status-running' : 'status-draft'"><i /> {{ m.enabled ? "启用" : "停用" }}</span>
@@ -976,7 +1003,7 @@ function deploySize(d: DeploymentEntry): string {
             ><Trash2 :size="14" /></button>
           </div>
         </div>
-        <div v-if="!catalogModels.length" class="manage-empty">目录里还没有模型。</div>
+        <div v-if="!catalogModels.length" class="manage-empty">目录里还没有平台模型。</div>
       </div>
     </section>
 
@@ -1283,21 +1310,32 @@ function deploySize(d: DeploymentEntry): string {
 
     <Teleport to="body">
       <div v-if="modelOpen" class="modal-backdrop" @mousedown.self="modelOpen = false">
-        <section class="create-modal" role="dialog" aria-modal="true" aria-label="编辑模型">
+        <section class="create-modal" role="dialog" aria-modal="true" aria-label="编辑平台模型">
           <button class="modal-x icon-button" aria-label="关闭" @click="modelOpen = false"><X :size="18" /></button>
           <div class="modal-head">
-            <span class="eyebrow">{{ modelEditing ? "EDIT MODEL" : "NEW MODEL" }}</span>
-            <h2>{{ modelEditing ? modelEditing.name : "新建模型" }}</h2>
-            <p>{{ modelEditing ? "id 只读：它被会话引用着，改 id 等于换一个模型。" : "id 是调用供应商时用的模型名，创建后不可修改。" }}</p>
+            <span class="eyebrow">{{ modelEditing ? "EDIT PLATFORM MODEL" : "NEW PLATFORM MODEL" }}</span>
+            <h2>{{ modelEditing ? modelEditing.name : "新建平台模型" }}</h2>
+            <!-- 说清因果：在这里建的是"平台出的模型"，不是"给你的账号加一个模型" -->
+            <p>
+              {{ modelEditing
+                ? "这是平台模型：所有用户共享，id 只读（它被会话引用着，改 id 等于换一个模型）。"
+                : "在这里建的是平台模型 —— 所有用户共享、消耗平台的免费额度、Key 由平台出。id 是站内标识，创建后不可修改；发给厂商的模型名在下面单独填。" }}
+            </p>
           </div>
           <div class="modal-body">
             <label class="field">
-              <span>ID</span>
+              <span>ID（站内标识）</span>
               <input v-model="modelForm.id" :readonly="!!modelEditing" maxlength="60" placeholder="例如：deepseek-flash" />
+              <small class="field-hint">只在本站内部用来标识这一行，<b>不是</b>发给厂商的模型名。</small>
             </label>
             <label class="field">
               <span>名称</span>
               <input v-model="modelForm.name" maxlength="60" placeholder="例如：DeepSeek Flash" />
+            </label>
+            <label class="field">
+              <span>模型名（上游）· 必填</span>
+              <input v-model="modelForm.upstreamModel" maxlength="120" spellcheck="false" autocomplete="off" placeholder="deepseek-chat" />
+              <small class="field-hint">发给模型厂商的 model 参数，必须和厂商文档一致。留空则用上面的 ID —— 但那个 ID 是按名字自动生成的，厂商不认识它。</small>
             </label>
             <label class="field">
               <span>供应商（可留空）</span>
@@ -1356,7 +1394,9 @@ function deploySize(d: DeploymentEntry): string {
           </div>
           <div class="modal-actions">
             <button class="btn primary sm" :disabled="modelSaving || !modelForm.name.trim()" @click="saveModel">
-              <Loader2 v-if="modelSaving" :size="13" class="spin" />{{ modelSaving ? "正在保存…" : "保存模型" }}
+              <Loader2 v-if="modelSaving" :size="13" class="spin" />{{ modelSaving
+                ? "正在保存…"
+                : modelEditing ? "保存平台模型" : "创建平台模型" }}
             </button>
             <button class="btn ghost sm" :disabled="modelSaving" @click="modelOpen = false">取消</button>
           </div>

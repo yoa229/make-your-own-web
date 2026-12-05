@@ -30,6 +30,7 @@ import java.util.List;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
@@ -151,11 +152,13 @@ class AdminCatalogServiceTest {
     @DisplayName("★ 新建平台模型：协议可多个 + base_url + Key 只写不读，留审计")
     void createModel() {
         AgentDtos.ModelView view = service.createModel(admin, new CatalogAdminDtos.ModelCreateRequest(
-                "my-model.v2", "我的模型", List.of("openai", "anthropic"),
+                "my-model.v2", "我的模型", "deepseek-chat", List.of("openai", "anthropic"),
                 "https://api.deepseek.com/", "sk-platform-secret-1234", "deepseek", null,
                 128000, 8192, true, "按官方文档填的", null));
 
         assertThat(view.id()).isEqualTo("my-model.v2");
+        // 管理员填的上游模型名原样保存：它与站内标识是两个值
+        assertThat(view.upstreamModel()).isEqualTo("deepseek-chat");
         // 管理员建的"不带 ownerId"的模型就是平台模型：category=system，owner 记创建者
         assertThat(view.category()).isEqualTo(ModelDef.CATEGORY_SYSTEM);
         assertThat(view.ownerId()).isEqualTo(admin.getId());
@@ -190,7 +193,7 @@ class AdminCatalogServiceTest {
     @DisplayName("新建模型不填 Key 时 hasApiKey=false，审计写明未配置")
     void createModelWithoutKey() {
         AgentDtos.ModelView view = service.createModel(admin, new CatalogAdminDtos.ModelCreateRequest(
-                "no-key-model", "没 Key 的模型", List.of("OPENAI"),
+                "no-key-model", "没 Key 的模型", null, List.of("OPENAI"),
                 "https://api.deepseek.com", null, "DEEPSEEK", null,
                 null, null, null, null, null));
 
@@ -205,7 +208,7 @@ class AdminCatalogServiceTest {
         User user = userService.create("u@loom.local", "loom123456", "用户", Role.USER, 2);
 
         AgentDtos.ModelView view = service.createModel(admin, new CatalogAdminDtos.ModelCreateRequest(
-                "user-model", "用户的模型", List.of("OPENAI"),
+                "user-model", "用户的模型", "deepseek-chat", List.of("OPENAI"),
                 "https://api.deepseek.com", "sk-user-1234", "DEEPSEEK", user.getId(),
                 null, null, null, null, null));
 
@@ -230,7 +233,7 @@ class AdminCatalogServiceTest {
         assertThat(ErrorCode.CATALOG_ID_TAKEN.status().value()).isEqualTo(409);
 
         assertThatThrownBy(() -> service.createModel(admin,
-                new CatalogAdminDtos.ModelCreateRequest("deepseek-flash", "重名模型",
+                new CatalogAdminDtos.ModelCreateRequest("deepseek-flash", "重名模型", null,
                         List.of("OPENAI"), null, null, "DEEPSEEK", null,
                         null, null, null, null, null)))
                 .isInstanceOf(BizException.class)
@@ -269,7 +272,7 @@ class AdminCatalogServiceTest {
 
         // 模型侧同样校验
         assertThatThrownBy(() -> service.createModel(admin,
-                new CatalogAdminDtos.ModelCreateRequest("bad-protocol", "乱来模型", List.of("GEMINI"),
+                new CatalogAdminDtos.ModelCreateRequest("bad-protocol", "乱来模型", null, List.of("GEMINI"),
                         null, null, "DEEPSEEK", null, null, null, null, null, null)))
                 .isInstanceOf(BizException.class)
                 .hasMessageContaining("协议只能是 OPENAI / ANTHROPIC");
@@ -279,7 +282,7 @@ class AdminCatalogServiceTest {
     @DisplayName("供应商必须是 Provider 枚举名（不区分大小写），但可以不填")
     void rejectUnknownProvider() {
         assertThatThrownBy(() -> service.createModel(admin,
-                new CatalogAdminDtos.ModelCreateRequest("bad-provider", "坏供应商", List.of("OPENAI"),
+                new CatalogAdminDtos.ModelCreateRequest("bad-provider", "坏供应商", null, List.of("OPENAI"),
                         null, null, "GOOGLE", null, null, null, null, null, null)))
                 .isInstanceOf(BizException.class)
                 .hasMessageContaining("供应商只能是")
@@ -296,7 +299,7 @@ class AdminCatalogServiceTest {
 
         // 不填供应商是允许的：模型只要有 base_url 就能跑
         AgentDtos.ModelView view = service.createModel(admin,
-                new CatalogAdminDtos.ModelCreateRequest("no-provider", "无供应商", List.of("OPENAI"),
+                new CatalogAdminDtos.ModelCreateRequest("no-provider", "无供应商", null, List.of("OPENAI"),
                         "https://api.deepseek.com", null, null, null, null, null, null, null, null));
         assertThat(view.provider()).isNull();
         assertThat(view.baseUrl()).isEqualTo("https://api.deepseek.com");
@@ -306,7 +309,7 @@ class AdminCatalogServiceTest {
     @DisplayName("Base URL 必须是 http(s) 绝对地址")
     void rejectBadBaseUrl() {
         assertThatThrownBy(() -> service.createModel(admin,
-                new CatalogAdminDtos.ModelCreateRequest("bad-url", "坏地址", List.of("OPENAI"),
+                new CatalogAdminDtos.ModelCreateRequest("bad-url", "坏地址", null, List.of("OPENAI"),
                         "ftp://example.com", null, "DEEPSEEK", null,
                         null, null, null, null, null)))
                 .isInstanceOf(BizException.class)
@@ -326,7 +329,7 @@ class AdminCatalogServiceTest {
         assertThat(engineMapper.selectById("Bad Id")).isNull();
 
         assertThatThrownBy(() -> service.createModel(admin,
-                new CatalogAdminDtos.ModelCreateRequest("-bad", "连字符开头", List.of("OPENAI"),
+                new CatalogAdminDtos.ModelCreateRequest("-bad", "连字符开头", null, List.of("OPENAI"),
                         null, null, "DEEPSEEK", null, null, null, null, null, null)))
                 .isInstanceOf(BizException.class)
                 .hasMessageContaining("标识");
@@ -374,6 +377,55 @@ class AdminCatalogServiceTest {
         ModelDef after = modelMapper.selectById("deepseek-flash");
         assertThat(after.isEnabled()).isFalse();
         assertThat(after.getContextWindow()).isEqualTo(64000);
+    }
+
+    @Test
+    @DisplayName("★ 管理端能改上游模型名：改完落库、进审计；不传=不改，空串=清空回退 id")
+    void updateUpstreamModel() {
+        // 先走一次管理端的读路径，让目录种子落进这次事务
+        AgentDtos.ModelView before = service.updateModel(admin, "deepseek-flash",
+                modelUpdate(null, null, null, null, null, null, null, null, null, null));
+        // 内置平台模型的 id 本身就是上游模型名，种子里写的就是同一个值
+        assertThat(before.upstreamModel()).isEqualTo("deepseek-flash");
+
+        AgentDtos.ModelView changed = service.updateModel(admin, "deepseek-flash",
+                modelUpdateWithUpstream(null, "deepseek-chat", null));
+        assertThat(changed.upstreamModel()).isEqualTo("deepseek-chat");
+        assertThat(modelMapper.selectById("deepseek-flash").getUpstreamModel())
+                .isEqualTo("deepseek-chat");
+        // 审计里要能看出改的是"上游模型名"这一项（不按 get(0) 取，避免同一毫秒内顺序不稳）
+        assertThat(recentAudits()).anySatisfy(log -> assertThat(log.getReason()).contains("upstreamModel"));
+
+        // 不传 = 不改
+        AgentDtos.ModelView untouched = service.updateModel(admin, "deepseek-flash",
+                modelUpdate(null, null, null, null, null, null, null, null, null, null));
+        assertThat(untouched.upstreamModel()).isEqualTo("deepseek-chat");
+
+        // 传空串 = 清空：落库 null，取值回退到 id
+        AgentDtos.ModelView cleared = service.updateModel(admin, "deepseek-flash",
+                modelUpdateWithUpstream(null, "", null));
+        assertThat(cleared.upstreamModel()).isNull();
+        assertThat(modelMapper.selectById("deepseek-flash").effectiveUpstreamModel())
+                .isEqualTo("deepseek-flash");
+    }
+
+    @Test
+    @DisplayName("上游模型名格式不合法（带空格）时拒绝，且不改动已存的值")
+    void rejectMalformedUpstreamModel() {
+        assertThatThrownBy(() -> service.createModel(admin,
+                new CatalogAdminDtos.ModelCreateRequest("bad-upstream", "带空格", "deepseek chat",
+                        List.of("OPENAI"), null, null, "DEEPSEEK", null,
+                        null, null, null, null, null)))
+                .isInstanceOf(BizException.class)
+                .hasMessageContaining("上游模型名")
+                .extracting(e -> ((BizException) e).errorCode())
+                .isEqualTo(ErrorCode.PARAM_INVALID);
+        assertThat(modelMapper.selectById("bad-upstream")).isNull();
+
+        // 空白是「清空」而不是非法值：清空 = 回到用 id
+        assertThatCode(() -> service.updateModel(admin, "deepseek-flash",
+                modelUpdateWithUpstream(null, "   ", null)))
+                .doesNotThrowAnyException();
     }
 
     @Test
@@ -551,7 +603,7 @@ class AdminCatalogServiceTest {
         service.updateEngine(admin, "audit-engine",
                 engineUpdate("审计引擎 2", null, null, null, null, null, null, null));
         service.createModel(admin, new CatalogAdminDtos.ModelCreateRequest(
-                "audit-model", "审计模型", List.of("OPENAI"), null, null, "QWEN", null,
+                "audit-model", "审计模型", null, List.of("OPENAI"), null, null, "QWEN", null,
                 null, null, null, null, null));
         service.updateModel(admin, "audit-model",
                 modelUpdate(null, null, List.of("ANTHROPIC"), null, null, null, null, null, null, null));
@@ -579,7 +631,7 @@ class AdminCatalogServiceTest {
         service.updateEngine(admin, "dsh",
                 engineUpdate(null, null, null, null, null, null, null, false));
         service.createModel(admin, new CatalogAdminDtos.ModelCreateRequest(
-                "persist-model", "持久化模型", List.of("ANTHROPIC"), null, null, "OPENAI", null,
+                "persist-model", "持久化模型", null, List.of("ANTHROPIC"), null, null, "OPENAI", null,
                 32000, null, null, null, null));
 
         // 种子 3 条（dsh / claude-code / api-direct）+ 新建 1 条；
@@ -716,8 +768,16 @@ class AdminCatalogServiceTest {
             Integer maxOutputTokens, Boolean supportsVision, String apiKey, String note, Boolean enabled
     ) {
         return new CatalogAdminDtos.ModelUpdateRequest(
-                name, protocols, baseUrl, apiKey, provider,
+                name, null, protocols, baseUrl, apiKey, provider,
                 contextWindow, maxOutputTokens, supportsVision, note, enabled);
+    }
+
+    /** 带上游模型名的局部更新（绝大多数用例不改它，所以单开一个重载） */
+    private static CatalogAdminDtos.ModelUpdateRequest modelUpdateWithUpstream(
+            String name, String upstreamModel, List<String> protocols
+    ) {
+        return new CatalogAdminDtos.ModelUpdateRequest(
+                name, upstreamModel, protocols, null, null, null, null, null, null, null, null);
     }
 
     private static CatalogAdminDtos.AdminEngineView engineView(CatalogAdminDtos.CatalogView view, String id) {

@@ -19,14 +19,25 @@ import java.util.List;
  * "用户是谁"（user 模块）和"他有哪些模型、各用了多少"（agent 模块），
  * 只有 loom-boot 同时依赖两边。站点配额是另一个独立概念，走 {@link QuotaController}。
  *
- * <p>返回的是<b>这个用户能看到的每一个模型</b>：
+ * <p>返回的是<b>这个用户能看到的每一个模型</b>（{@code CatalogService.visibleModels}）：
  * <ul>
- *   <li>平台模型：{@code quotaTokens} = 平台免费额度（设置项 {@code free-token-quota}，
- *       {@code app_settings} 表，默认 50 万），
- *       {@code remainingTokens} = 剩余，{@code unlimited=false}；</li>
- *   <li>自建模型：{@code unlimited=true}，{@code quotaTokens}/{@code remainingTokens} 为 null
- *       —— 用自己的 Key、自己付费，平台不设限。</li>
+ *   <li>平台模型（{@code category='system'}）：<b>一次都没跑过也会有一行</b>
+ *       （{@code tokensUsed=0}），{@code quotaTokens} = 平台免费额度
+ *       （设置项 {@code free-token-quota}，{@code app_settings} 表，默认 50 万），
+ *       {@code remainingTokens} = 剩余，{@code unlimited=false}；
+ *       平台模型的 {@code owner_id} 恰好是调用者本人时 {@code unlimited=true} +
+ *       {@code unlimitedReason="model_owner"}，但<b>额度照常回填</b>；</li>
+ *   <li>自建模型（{@code category='user'}）：{@code unlimited=true} +
+ *       {@code unlimitedReason="user_model"}，{@code quotaTokens}/{@code remainingTokens}
+ *       为 null —— 用自己的 Key、自己付费，平台不设限。</li>
  * </ul>
+ *
+ * <p>★ 每项都带 {@code category}：<b>判断"是不是我的模型"只看它，不要看 {@code unlimited}</b>
+ * —— 平台模型归管理员所有时同样是 {@code unlimited=true}，那是"不限额"，不是"这是你的"。
+ * <p>每项还带 {@code hasApiKey}（布尔值，不泄密）：{@code false} 表示这个模型**现在跑不了**
+ * —— 平台模型没配 Key 时用户改不了，设置页据此显示「未配置 Key · 请联系管理员」，
+ * 而不是让他选完、说完一句话才收到 {@code 60001}。
+ * <p>形状细节见 {@link AgentDtos.UsageView}。
  */
 @RestController
 @RequestMapping("/api/users/me")

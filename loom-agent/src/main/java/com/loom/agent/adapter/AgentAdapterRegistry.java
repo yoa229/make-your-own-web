@@ -2,6 +2,7 @@ package com.loom.agent.adapter;
 
 import com.loom.agent.model.AgentDef;
 import com.loom.agent.model.ModelDef;
+import com.loom.agent.service.KeyRouter;
 import com.loom.common.api.BizException;
 import com.loom.common.api.ErrorCode;
 import org.slf4j.Logger;
@@ -79,9 +80,7 @@ public class AgentAdapterRegistry {
         if (model != null && llm.available(userId, model)) {
             return llm;
         }
-        throw new BizException(ErrorCode.KEY_NOT_CONFIGURED,
-                "模型「" + (model == null ? agentId : model.getName())
-                        + "」还没有配置 API Key，请在设置页填写");
+        throw new BizException(ErrorCode.KEY_NOT_CONFIGURED, missingKeyMessage(model, agentId));
     }
 
     /**
@@ -99,9 +98,21 @@ public class AgentAdapterRegistry {
         if (model != null && llm.available(userId, model)) {
             return llm;
         }
-        throw new BizException(ErrorCode.KEY_NOT_CONFIGURED,
-                "模型「" + (model == null ? agentId : model.getName())
-                        + "」还没有配置 API Key，请在设置页填写");
+        throw new BizException(ErrorCode.KEY_NOT_CONFIGURED, missingKeyMessage(model, agentId));
+    }
+
+    /**
+     * 「这个模型没配 Key」的文案：<b>引用 KeyRouter 那一份，不在这里另写</b>。
+     *
+     * <p>这道闸在适配器之前就跑，所以它才是用户最常看到的那句 —— 之前这里自己写了一份
+     * "请去设置页填写"，结果平台模型没 Key 时也把用户往设置页指（那里根本改不了平台模型）。
+     * 现在两处共用一个文案源，平台/自建两档不会再各说各的。
+     */
+    private static String missingKeyMessage(ModelDef model, String fallbackName) {
+        if (model == null) {
+            return "模型「" + fallbackName + "」还没有配置 Key：请到设置页填写";
+        }
+        return KeyRouter.missingKeyMessage(model);
     }
 
     /** 错误信息里显示第一个 token，别把整条命令（可能很长）糊到用户脸上 */

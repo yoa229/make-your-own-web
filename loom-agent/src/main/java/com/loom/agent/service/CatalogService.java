@@ -381,13 +381,13 @@ public class CatalogService {
      *       所以 {@link HarnessCommand} 会先解析外壳里的真实目标（{@code node …\bin.js}）
      *       再直接启动，参数不经过任何 shell；</li>
      *   <li>{@code claude-code} = Claude Code，{@code kind=cli}，起
-     *       {@code claude -p --output-format stream-json --verbose --tools "…" --permission-mode dontAsk}。
+     *       {@code claude -p --output-format stream-json --verbose --tools "…" --permission-mode acceptEdits}。
      *       {@code -p/--print} 是非交互模式，{@code stream-json} 让适配器能解析出 tool 事件；
      *       <b>四个限制杠杆</b>（都实测过）：
      *       <ul>
      *         <li>{@code --tools} 白名单只留 {@code Read,Write,Edit,Glob,Grep}
      *             —— 没有 Bash，就没有 {@code whoami} / {@code rm}；</li>
-     *         <li>{@code --permission-mode dontAsk} 不弹窗，凡是需要授权的动作
+     *         <li>{@code --permission-mode acceptEdits} 不弹窗，凡是需要授权的动作
      *             <b>直接拒绝</b>（工作目录之外的读写、网络、任务派发都在此列）；</li>
      *         <li>{@code --strict-mcp-config} 且不给 {@code --mcp-config}
      *             → 用户级 MCP 服务器一个都不加载（否则一个 filesystem MCP 就能绕开上面两条）；</li>
@@ -423,7 +423,7 @@ public class CatalogService {
                         List.of("long_task", "tools"),
                         "claude -p --output-format stream-json --verbose "
                                 + "--effort medium "
-                                + "--tools \"Read,Write,Edit,Glob,Grep\" --permission-mode dontAsk "
+                                + "--tools \"Read,Write,Edit,Glob,Grep\" --permission-mode acceptEdits "
                                 + "--strict-mcp-config --settings {settings}"),
                 llmEngine(2, "api-direct", "API 直连", "Loom", "1.0",
                         "平台自己拼提示词、直接调用模型 HTTP API，不需要在服务器上安装任何 harness。",
@@ -527,6 +527,9 @@ public class CatalogService {
         ModelDef def = new ModelDef();
         def.setId(id);
         def.setName(name);
+        // 内置平台模型的 id 本身就是上游认得的模型名，所以上游模型名显式写成同一个值：
+        // 新库不必依赖"为空则回退 id"的兜底路径，表现与老库迁移后的结果一致
+        def.setUpstreamModel(id);
         // owner 由 seedModels 在写入时填成"当时最早的管理员"；category 才是平台标记
         def.setOwnerId(null);
         def.setCategory(ModelDef.CATEGORY_SYSTEM);

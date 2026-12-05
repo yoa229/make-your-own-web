@@ -82,19 +82,23 @@ public final class CatalogAdminDtos {
     /**
      * 新建模型。
      *
-     * <p>模型是<b>自包含的配置单元</b>：协议 + base_url + Key 都写在这条记录里。
+     * <p>模型是<b>自包含的配置单元</b>：协议 + base_url + 上游模型名 + Key 都写在这条记录里。
      *
-     * @param id       必填：模型 id 就是上游 API 认的模型名（写错会被上游 400 拒绝）
-     * @param protocols 该模型支持的协议；DeepSeek 可以同时支持 OPENAI 与 ANTHROPIC
-     * @param apiKey    只写不读：落库前加密，响应里只有 {@code hasApiKey}
-     * @param ownerId   不传 = 建<b>平台模型</b>（{@code category='system'}，owner 记当前管理员 id）；
-     *                  传了 = 建该用户的私有模型（{@code category='user'}）
+     * @param id            必填：<b>站内标识</b>（全表主键）。它不再是"发给上游的模型名"
+     * @param upstreamModel 可选：<b>上游模型名</b> = 请求体里的 {@code model}，例如
+     *                      {@code deepseek-chat}；留空则回退到 {@code id}。
+     *                      不能有空格，只允许 {@code [A-Za-z0-9._:/-]}
+     * @param protocols     该模型支持的协议；DeepSeek 可以同时支持 OPENAI 与 ANTHROPIC
+     * @param apiKey        只写不读：落库前加密，响应里只有 {@code hasApiKey}
+     * @param ownerId       不传 = 建<b>平台模型</b>（{@code category='system'}，owner 记当前管理员 id）；
+     *                      传了 = 建该用户的私有模型（{@code category='user'}）
      */
     public record ModelCreateRequest(
             @NotBlank(message = "标识不能为空")
             @Size(max = 64, message = "标识最长 64 字符") String id,
             @NotBlank(message = "名称不能为空")
             @Size(max = 80, message = "名称最长 80 字") String name,
+            @Size(max = 120, message = "上游模型名最长 120 字符") String upstreamModel,
             List<String> protocols,
             @Size(max = 255, message = "Base URL 最长 255 字符") String baseUrl,
             @Size(max = 500, message = "API Key 最长 500 字符") String apiKey,
@@ -112,11 +116,13 @@ public final class CatalogAdminDtos {
      * 局部更新模型；只改传了的字段。
      *
      * <p>{@code apiKey} 不传或传空串 = <b>不改</b>（避免"没带 Key 的局部更新"把已存的 Key 清掉）。
+     * <p>{@code upstreamModel} 不传 = 不改；传空串 = <b>清空</b>（回到"用 id"）。
      * <p><b>{@code category} / {@code ownerId} 不在这里</b>：模型是"平台模型"还是"某个人的模型"
      * 在创建时就定了，改归属会让"谁出钱、谁能看见"变得不可追溯。
      */
     public record ModelUpdateRequest(
             @Size(max = 80, message = "名称最长 80 字") String name,
+            @Size(max = 120, message = "上游模型名最长 120 字符") String upstreamModel,
             List<String> protocols,
             @Size(max = 255, message = "Base URL 最长 255 字符") String baseUrl,
             @Size(max = 500, message = "API Key 最长 500 字符") String apiKey,

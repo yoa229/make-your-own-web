@@ -67,15 +67,52 @@ const selectedEngineUnrestricted = computed(
  */
 const engineModels = computed(() => app.modelsForEngine(selectedAgent.value));
 
-const selectedModel = computed(() => app.models.value.find((m) => m.id === form.modelId));
-const canSubmit = computed(
-  () => form.name.trim().length > 0 && idea.value.trim().length > 0 && !!form.agentId && !!form.modelId
+/**
+ * 模型分两组显示：**平台模型**（平台提供、所有用户共享、消耗平台免费额度）
+ * 与**我的模型**（我在设置页自己加的，用我自己的 Key）。
+ *
+ * <p>分组只认 `category`，<b>不看 `ownerId`</b> —— 平台模型的 owner 是管理员，
+ * 不是 null。分组也只是为了让"这次花的是谁的额度"在选择的那一刻就一目了然。
+ */
+const engineSystemModels = computed(() => engineModels.value.filter((m) => m.category === "system"));
+const engineOwnModels = computed(() => engineModels.value.filter((m) => m.category !== "system"));
+
+/** 真正能选的模型：没配 Key 的不能选（选了也只会报 60001） */
+const usableModels = computed(() => engineModels.value.filter((m) => app.isModelUsable(m)));
+
+/**
+ * 当前选中的引擎能跑的模型里，有没有一个都没配 Key 的情况。
+ *
+ * <p>有 → 选模型这块整体给一句"请联系管理员"，而不是让用户对着两排灰按钮发呆。
+ */
+const noUsableModel = computed(
+  () => !!selectedAgent.value && engineModels.value.length > 0 && !usableModels.value.length
 );
 
-/** 选中引擎后，从该引擎可驱动的模型里取第一个可用模型 */
+const selectedModel = computed(() => app.models.value.find((m) => m.id === form.modelId));
+/** 选中的模型现在能不能真跑：没 Key 的一律不行 */
+const selectedModelUnusable = computed(
+  () => !!selectedModel.value && !app.isModelUsable(selectedModel.value)
+);
+const canSubmit = computed(
+  () =>
+    form.name.trim().length > 0 &&
+    idea.value.trim().length > 0 &&
+    !!form.agentId &&
+    !!form.modelId &&
+    // 没 Key 的模型不让提交：否则用户写完想法、点了"开始造站"才收到 60001
+    !selectedModelUnusable.value
+);
+
+/**
+ * 选中引擎后，从该引擎可驱动、**并且配了 Key** 的模型里取第一个。
+ *
+ * <p>默认值也必须过 {@link app.isModelUsable} 这道关 —— 否则会默认选中一个
+ * 一跑就报 60001 的模型，用户点"开始"才看到错误。
+ */
 function pickDefaultModel() {
-  if (engineModels.value.some((m) => m.id === form.modelId)) return;
-  form.modelId = engineModels.value[0]?.id ?? "";
+  if (usableModels.value.some((m) => m.id === form.modelId)) return;
+  form.modelId = usableModels.value[0]?.id ?? "";
 }
 
 /** 目录是异步到的，打开弹窗时按后端数据补齐缺省项 */
@@ -215,21 +252,53 @@ function goStudio() {
               <div class="field">
                 <span>模型 · {{ selectedAgent?.name ?? "—" }}</span>
                 <div class="model-list">
-                  <button
-                    v-for="m in engineModels"
-                    :key="m.id"
-                    class="model-choice"
-                    :class="{ active: form.modelId === m.id }"
-                    @click="form.modelId = m.id"
-                  >
-                    <div>
-                      <b>{{ m.name }}</b>
-                      <small>{{ m.provider ?? "—" }} · {{ m.contextWindowLabel ?? "未填写" }} · {{ m.protocols.map((p) => app.protocolName(p)).join(" / ") || "—" }} · 输出 {{ m.maxOutputTokens ?? "未填写" }}</small>
-                    </div>
-                    <span v-if="m.supportsVision" class="mini-tag">识图</span>
-                  </button>
+                  <!-- 平台模型：平台提供、所有用户共享，消耗平台免费额度；没配 Key 的置灰并写明找谁 -->
+                  <template v-if="engineSystemModels.length">
+                    <p class="model-group-label">平台模型（平台提供）</p>
+                    <button
+                      v-for="m in engineSystemModels"
+                      :key="m.id"
+                      class="model-choice"
+                      :class="{ active: form.modelId === m.id, disabled: !app.isModelUsable(m) }"
+                      :disabled="!app.isModelUsable(m)"
+                      :title="app.isModelUsable(m) ? '' : app.modelUnusableHint(m)"
+                      @click="form.modelId = m.id"
+                    >
+                      <div>
+                        <b>{{ m.name }}</b>
+                        <small>{{ m.provider ?? "—" }} · {{ m.contextWindowLabel ?? "未填写" }} · {{ m.protocols.map((p) => app.protocolName(p)).join(" / ") || "—" }} · 输出 {{ m.maxOutputTokens ?? "未填写" }}</small>
+                        <small v-if="!app.isModelUsable(m)" class="muted">未配置 Key · 请联系管理员</small>
+                      </div>
+                      <span v-if="m.supportsVision" class="mini-tag">识图</span>
+                    </button>
+                  </template>
+                  <!-- 我的模型：我在设置页自己加的，用自己的 Key，不受平台额度限制 -->
+                  <template v-if="engineOwnModels.length">
+                    <p class="model-group-label">我的模型（自建，不限额）</p>
+                    <button
+                      v-for="m in engineOwnModels"
+                      :key="m.id"
+                      class="model-choice"
+                      :class="{ active: form.modelId === m.id, disabled: !app.isModelUsable(m) }"
+                      :disabled="!app.isModelUsable(m)"
+                      :title="app.isModelUsable(m) ? '' : app.modelUnusableHint(m)"
+                      @click="form.modelId = m.id"
+                    >
+                      <div>
+                        <b>{{ m.name }}</b>
+                        <small>{{ m.upstreamModel?.trim() || m.id }} · {{ m.contextWindowLabel ?? "未填写" }} · {{ m.protocols.map((p) => app.protocolName(p)).join(" / ") || "—" }}</small>
+                        <small v-if="!app.isModelUsable(m)" class="muted">未配置 Key · 去设置页填写</small>
+                      </div>
+                      <span v-if="m.supportsVision" class="mini-tag">识图</span>
+                    </button>
+                  </template>
                   <p v-if="selectedAgent && !engineModels.length" class="manage-empty">
                     这个引擎还没有可驱动的模型。换一个引擎，或者去设置里添加一个使用同样协议的模型。
+                  </p>
+                  <p v-else-if="noUsableModel" class="form-error">
+                    这些模型都还没有配置 Key：
+                    <template v-if="engineSystemModels.length">平台模型由管理员在管理台填写（或部署时用 <code>LOOM_PLATFORM_API_KEY</code> 注入）；</template>
+                    <template v-if="engineOwnModels.length">自己的模型可以在设置页填写。</template>
                   </p>
                 </div>
               </div>

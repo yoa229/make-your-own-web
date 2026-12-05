@@ -32,6 +32,12 @@ import java.util.Locale;
  * <b>不要用 {@code owner_id IS NULL} 判断平台模型</b> —— 那是旧语义。
  * 调模型时不再"按供应商去别的地方找 Key"——Key 就在这一行里。
  *
+ * <h3>两个"名字"不要混</h3>
+ * {@link #id} 是<b>站内标识</b>（用户新建时不填就按显示名生成），
+ * {@link #upstreamModel} 才是<b>发给厂商的 {@code model} 参数</b>。
+ * 定位一个大模型需要 base_url + apiKey + 上游模型名，所以发请求一律走
+ * {@link #effectiveUpstreamModel()}（为空回退 id）。
+ *
  * <h3>协议可以有多个</h3>
  * DeepSeek 同时支持 OpenAI 与 Anthropic 两种协议，所以模型声明的是<b>协议列表</b>
  * （库里是逗号分隔的 {@code VARCHAR}，由 {@link CommaListTypeHandler} 与
@@ -55,9 +61,30 @@ public class ModelDef implements Identifiable {
     /** 用户自建模型：只有主人可见，自己出 Key，不受平台额度限制 */
     public static final String CATEGORY_USER = "user";
 
-    /** 模型 id 必须是上游 API 认的名字（写错会被 400 拒绝） */
+    /**
+     * 站内标识（全表主键），例如 {@code deepseek-flash} / {@code my-deepseek}。
+     * <p><b>它不再是"发给上游的模型名"</b> —— 新建用户模型时不填就按显示名生成，
+     * 那种 id 上游根本不认识。发请求请用 {@link #effectiveUpstreamModel()}。
+     */
     @TableId(type = IdType.INPUT)
     private String id;
+
+    /**
+     * <b>上游模型名</b>：真正发给模型厂商的 {@code model} 参数，例如 {@code deepseek-chat}。
+     *
+     * <h3>为什么必须和 {@link #id} 分开</h3>
+     * {@code id} 是<b>站内标识</b>：用户新建模型时如果不填 id，它就由显示名 slug 化生成
+     * （「我的 DeepSeek」→ {@code my-deepseek}）。把它当上游模型名发给厂商，上游必然 400。
+     * base_url + apiKey + 上游模型名 三样才对得上一个大模型，缺一不可。
+     *
+     * <p>为空时回退到 {@link #id} —— 那是老数据（v0.6 之前的行）的兼容路径，
+     * 迁移会把它们回填成 id，所以线上不会长期停留在"为空"的状态。
+     * 取值统一走 {@link #effectiveUpstreamModel()}，<b>不要直接读这个字段去发请求</b>。
+     *
+     * <p>它能被清空（{@link FieldStrategy#ALWAYS}）：清空 = 回到"用 id"的老语义。
+     */
+    @TableField(updateStrategy = FieldStrategy.ALWAYS)
+    private String upstreamModel;
 
     /**
      * 归属人。平台模型写<b>创建它的管理员 id</b>（不再是 NULL），用户模型写该用户 id。
@@ -193,6 +220,22 @@ public class ModelDef implements Identifiable {
     /** 是否已经配了 Key（只回这个布尔值，永远不回显密文/明文） */
     public boolean hasApiKey() {
         return apiKeyCipher != null && !apiKeyCipher.isBlank();
+    }
+
+    /**
+     * 真正发给上游的 {@code model} 参数：{@link #upstreamModel} 填了就用它，否则回退到 {@link #id}。
+     *
+     * <p>这是<b>唯一</b>该被用来拼请求体的取值口 —— 直接读字段会在老数据上发出
+     * 一个上游不认识的 id（例如由中文名生成的 {@code my-deepseek}），得到 400。
+     *
+     * <p>空白串（历史脏数据 / 手工 UPDATE 写进来的）一律按"没填"处理，回退到 id ——
+     * 宁可发一个至少站内一致的 id，也不要发一个空的 {@code model}。
+     */
+    public String effectiveUpstreamModel() {
+        if (upstreamModel == null || upstreamModel.isBlank()) {
+            return id;
+        }
+        return upstreamModel.trim();
     }
 
     /**

@@ -103,6 +103,13 @@ services:
         #     Dockerfile 里检测到空值就回落到官方 Maven Central
         # 用 `:-` 的话空值会被默认值顶掉，"留空 = 官方源"这条路就断了。
         MAVEN_MIRROR: "${MAVEN_MIRROR-https://maven.aliyun.com/repository/public}"
+        # 运行镜像里 npm i -g 装 claude / dsh 时用的 registry（只影响那一层）。
+        # 取空值规则同 MAVEN_MIRROR：不写 = npmmirror，写成 NPM_REGISTRY= = 官方 registry.npmjs.org。
+        NPM_REGISTRY: "${NPM_REGISTRY-https://registry.npmmirror.com}"
+        # 两个 harness 的钉死版本（见 Dockerfile 运行阶段的说明）。
+        # 想升级就改 .env 里这两项再 `up -d --build`，别在运行中的容器里 npm i -g 手搓。
+        CLAUDE_CODE_VERSION: "${CLAUDE_CODE_VERSION:-2.1.201}"
+        DSH_VERSION: "${DSH_VERSION:-0.1.2-rc.1}"
     image: loom-backend:latest
     container_name: loom-backend
     restart: unless-stopped
@@ -126,6 +133,37 @@ services:
       # 生产建议显式给（.env 注释里有生成命令）：这样即使卷被换掉，
       # models.api_key_cipher 里的旧密文也还解得开。
       LOOM_SECRET_KEY: ${LOOM_SECRET_KEY:-}
+      # 平台免费额度用的 API Key：启动时加密写入所有还没配 Key 的平台模型
+      # （已有 Key 的不覆盖）。留空 = 平台模型不可用，用户只能自建模型填自己的 Key——
+      # 而自建模型不限额，等于"系统免费额度"从未生效。所以正式部署请填上。
+      LOOM_PLATFORM_API_KEY: ${LOOM_PLATFORM_API_KEY:-}
+      # ────────────────────────────────── 真 harness 的凭据（claude-code / dsh）
+      # 这两组只给 kind='cli' 的两个引擎用，**不影响 api-direct**（后者用的是库里的
+      # 模型 Key，即上一行的 LOOM_PLATFORM_API_KEY 或用户自填的 Key）。
+      # 留空 = 对应引擎跑起来会认证失败/缺模型，引擎在界面上仍然显示"已安装"，
+      # 但一次运行会明确报错，不会假装成功。
+      #
+      # ① claude-code 走 **Anthropic 协议**：DeepSeek 的兼容端点
+      #    （https://api.deepseek.com/anthropic）。它把 ANTHROPIC_API_KEY 发成
+      #    x-api-key、把 ANTHROPIC_AUTH_TOKEN 发成 Authorization: Bearer，两个都能通
+      #    （本机实测：两种头都能拿到 200）；本套件默认用 AUTH_TOKEN，和 DeepSeek 文档一致。
+      ANTHROPIC_BASE_URL: ${ANTHROPIC_BASE_URL:-https://api.deepseek.com/anthropic}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      ANTHROPIC_AUTH_TOKEN: ${ANTHROPIC_AUTH_TOKEN:-}
+      # ★ 必填项（不是可选项）：claude 不知道 DeepSeek 有哪些模型，不指它就按
+      #   `claude-opus-4-8` 这个上游不存在的名字去请求，直接被拒。
+      ANTHROPIC_MODEL: ${ANTHROPIC_MODEL:-deepseek-v4-flash}
+      #
+      # ② dsh 走 **OpenAI 协议**（chat/completions）：它自己的 deepseek-official
+      #    路由默认读 DEEPSEEK_API_KEY（apiKeyEnv 的默认值，见 @deepseek-ai/dsh-base 的
+      #    cordis.patch.yml），base URL 默认 https://api.deepseek.com。
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
+      # ③ DSH_HOME 一般**留空**：dsh 把空值当"没设"，回落到 `$HOME/.dsh`
+      #    （= /home/loom/.dsh，属主 1001，Dockerfile 里 stat 校验过）。
+      #    只有想把 dsh 的会话/配置挪进 /data（跟着 loom-data 卷一起备份）时才填，
+      #    例如 DSH_HOME=/data/.dsh —— 那样得确认那个目录对 uid 1001 可写。
+      DSH_HOME: ${DSH_HOME:-}
       LOOM_DEMO_SEED: ${LOOM_DEMO_SEED:-true}
       LOOM_DEMO_EMAIL: ${LOOM_DEMO_EMAIL:-lin@loom.local}
       LOOM_DEMO_PASSWORD: ${LOOM_DEMO_PASSWORD:?请先在 .env 里设置 LOOM_DEMO_PASSWORD（必改）}
@@ -141,6 +179,22 @@ services:
       # ★ 最需要备份的东西之一：.secret-key / workspaces / deploy 全在这里。
       #   卷名固定叫 loom-data（见文件末尾 volumes:），备份命令可以写死。
       - loom-data:/data
+      # ★ 故意**没有**给 ~/.claude 和 ~/.dsh 加卷（一条条说清为什么，别照抄别处）：
+      #   ① 里面没有任何"登录态/凭据"值得留 —— 两个 harness 的鉴权全靠上面那组
+      #      环境变量，容器重启/重建后照旧能用，不存在"要重新登录一次"的代价；
+      #   ② 首次初始化的成本接近零：本机实测 claude 第一次跑写出 ~/.claude.json +
+      #      ~/.claude/{projects,sessions,backups}（几 KB，无网络）；dsh 第一次跑写出
+      #      ~/.dsh/profiles/headless/{package.json,cordis.yml,cordis.patch.yml,
+      #      pnpm-workspace.yaml} 再把镜像里的包软链进 profiles/node_modules（无网络、
+      #      无 pnpm install）。加起来是毫秒级，不是"每次重建都要等几分钟"；
+      #   ③ 反过来，留一份跨镜像升级的旧状态才是风险：dsh 的
+      #      profiles/node_modules 里全是**指向 /usr/local/lib/node_modules/... 的软链**，
+      #      镜像里换版本后这些软链要靠它自己的 heal 逻辑修；claude 的
+      #      ~/.claude.json 里也会记上一次会话/项目状态。两样都属于"能重建就别持久化"。
+      #   真要看历史会话再临时挂（或者干脆 docker cp 出来）：
+      #       volumes: [loom-data:/data, loom-claude:/home/loom/.claude]
+      #   挂之前记得把卷的属主弄成 1001:1001（`docker run --rm -v ... chown -R 1001:1001`），
+      #   Dockerfile 里已经预先建好这两个目录并 chown 过，新卷会继承镜像里的属主。
     # 健康检查来自镜像（Dockerfile 的 HEALTHCHECK，打 /api/public/config）。
     # 下面 nginx 的 depends_on: condition: service_healthy 等的就是它。
     security_opt:
@@ -150,7 +204,14 @@ services:
     deploy:
       resources:
         limits:
-          memory: 1500m
+          # 从 1500m 提到 2200m：**这是装真 harness 带来的变化**。
+          # JVM 自己最坏情况约 1.1 GB（Xmx768 + Metaspace≤192 + 线程栈/CodeCache），
+          # 而一次 harness 运行的峰值约 400–420 MB（Node 版 dsh 与原生 claude 各一次实测，
+          # 见 deploy/DEPLOY.md §10.5）。1500m 卡在两者相加之下，一旦跑 harness 就可能
+          # 被 cgroup OOM 杀掉**整个后端**（不只是那一次运行）。
+          # 2 核 4G 上三个 limit 之和 = 1g(mysql) + 2.2g(loom) + 128m(nginx) = 3.3g，
+          # 仍留得住系统/页缓存；同时**只够 1–2 个 harness 并发**（§10.5 有算法）。
+          memory: 2200m
 
   # ------------------------------------------------------- 前端静态 + 反向代理
   nginx:

@@ -12,6 +12,7 @@ import com.loom.agent.model.ModelDef;
 import com.loom.agent.service.CatalogService;
 import com.loom.agent.service.Protocols;
 import com.loom.agent.service.SessionService;
+import com.loom.agent.service.UpstreamModels;
 import com.loom.agent.repository.EngineMapper;
 import com.loom.agent.repository.ModelMapper;
 import com.loom.common.api.BizException;
@@ -264,6 +265,8 @@ public class AdminCatalogService {
             model.setOwnerId(ownerId);
         }
         model.setName(requireText(body.name(), "名称"));
+        // 站内标识（id）与"发给厂商的 model 参数"分开：留空则回退到 id
+        model.setUpstreamModel(UpstreamModels.normalize(body.upstreamModel(), "模型"));
         model.setProvider(normalizeProvider(body.provider()));
         model.setProtocols(normalizeProtocols(body.protocols(), "模型"));
         model.setBaseUrl(normalizeBaseUrl(body.baseUrl()));
@@ -280,6 +283,7 @@ public class AdminCatalogService {
         // 审计里写"是否配了 Key"，绝不写 Key 本身
         String reason = "新建模型：类别=" + model.getCategory()
                 + "；归属=" + (model.isPlatform() ? "平台（管理员 " + model.getOwnerId() + "）" : model.getOwnerId())
+                + "；上游模型名=" + label(model.getUpstreamModel())
                 + "；供应商=" + label(model.getProvider())
                 + "；协议=" + label(model.getProtocols())
                 + "；base_url=" + label(model.getBaseUrl())
@@ -308,6 +312,12 @@ public class AdminCatalogService {
             String name = requireText(body.name(), "名称");
             note(changes, "name", model.getName(), name);
             model.setName(name);
+        }
+        // null = 不改；空串 = 清空（回到"用 id"）
+        if (body.upstreamModel() != null) {
+            String upstreamModel = UpstreamModels.normalize(body.upstreamModel(), "模型");
+            note(changes, "upstreamModel", model.getUpstreamModel(), upstreamModel);
+            model.setUpstreamModel(upstreamModel);
         }
         if (body.provider() != null) {
             String provider = normalizeProvider(body.provider());
@@ -580,7 +590,7 @@ public class AdminCatalogService {
                     "引擎类型是「真 harness」（kind=cli）时必须填写启动命令，例如 "
                             + "「dsh --profile headless {prompt}」或 "
                             + "「claude -p --output-format stream-json --verbose --effort medium "
-                            + "--tools \"Read,Write,Edit,Glob,Grep\" --permission-mode dontAsk "
+                            + "--tools \"Read,Write,Edit,Glob,Grep\" --permission-mode acceptEdits "
                             + "--settings {settings}」——注意 {prompt} 不能放在 cmd / powershell / sh 后面");
         }
         String command = raw.trim();

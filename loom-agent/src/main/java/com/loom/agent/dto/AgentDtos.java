@@ -115,6 +115,10 @@ public final class AgentDtos {
      * <p>字段一律序列化（包括 null）：这份投影是前端与文档共同遵守的契约，
      * {@code "note": null} 明确表示"没填"，比"字段消失"更好懂。
      *
+     * @param upstreamModel 上游模型名（发给厂商的 {@code model} 参数）。
+     *                      <b>非敏感字段，可以回显</b>；{@code null} 表示没填 ——
+     *                      真正发请求时会回退到 {@code id}，前端可以按
+     *                      {@code upstreamModel ?? id} 显示"实际会用哪一个"
      * @param ownerId   归属人：平台模型是<b>管理员 id</b>，用户模型是该用户 id
      * @param category  {@code system}（平台模型，所有人可见）/ {@code user}（用户自建，只有主人可见）。
      *                  <b>判断"是不是平台模型"看这个字段，不要看 {@code ownerId} 是否为 null</b>
@@ -123,13 +127,15 @@ public final class AgentDtos {
      */
     @JsonInclude(JsonInclude.Include.ALWAYS)
     public record ModelView(
-            String id, String name, String ownerId, String category, String provider,
+            String id, String name, String upstreamModel, String ownerId, String category,
+            String provider,
             List<String> protocols, String baseUrl, boolean hasApiKey,
             Integer contextWindow, String contextWindowLabel, Integer maxOutputTokens,
             boolean supportsVision, String note, boolean enabled
     ) {
         public static ModelView of(ModelDef def) {
-            return new ModelView(def.getId(), def.getName(), def.getOwnerId(),
+            return new ModelView(def.getId(), def.getName(), def.getUpstreamModel(),
+                    def.getOwnerId(),
                     def.isPlatform() ? ModelDef.CATEGORY_SYSTEM : ModelDef.CATEGORY_USER,
                     def.getProvider(),
                     def.getProtocols() == null ? List.of() : List.copyOf(def.getProtocols()),
@@ -188,25 +194,52 @@ public final class AgentDtos {
     /**
      * 一个模型上的 token 用量视图（{@code GET /api/users/me/usage}）。
      *
-     * <p>额度与「用户 + 模型」绑定：只有平台模型（{@code category='system'}）会消耗
-     * 平台的免费额度；用户自建模型是 {@code unlimited=true}，此时
-     * {@code quotaTokens} / {@code remainingTokens} 为 {@code null}。
+     * <h3>★ {@code unlimited=true} 不再等于"这是我的模型"</h3>
+     * 判断归属只看 {@link #category}：{@code system} = 平台提供，{@code user} = 我自己建的。
+     * {@code unlimited} 只回答"要不要显示额度条／拦不拦"，两种情况都会出现：
+     * <ul>
+     *   <li>{@code category='user'}（自建）→ {@code unlimited=true}，
+     *       {@code unlimitedReason=user_model}，{@code quotaTokens}/{@code remainingTokens}
+     *       为 {@code null}（平台不出这份钱，没有"额度"可言）；</li>
+     *   <li>{@code category='system'} 且 {@code models.owner_id == 调用者}（这把 Key 是他出的）
+     *       → {@code unlimited=true}，{@code unlimitedReason=model_owner}，
+     *       <b>但额度照常回填</b>（{@code quotaTokens=500000}）—— 界面上要写
+     *       「系统模型 · 你是所有者，不限额」，而不是把平台额度藏起来；</li>
+     *   <li>{@code category='system'} 且 {@code owner_id} 是别人 → {@code unlimited=false}，
+     *       正常显示已用 / 剩余。</li>
+     * </ul>
+     * 第四种：运维把 {@code free-token-quota} 配成负数（全平台不限），
+     * 平台模型上是 {@code unlimited=true} + {@code unlimitedReason=byok}，
+     * 额度为 {@code null}（"不限"没有具体数字可显示）。
      *
-     * <p>平台模型如果<b>归调用者本人所有</b>（{@code models.owner_id == 当前用户}，
-     * 也就是这把 Key 是他自己出的），同样是 {@code unlimited=true}：花自己的钱不设限。
-     * 平台模型对其他用户仍然按 50 万额度计。
+     * <p>平台模型<b>即使一次都没跑过</b>也会出现在这份列表里（{@code tokensUsed=0}），
+     * 否则"系统额度"在界面上永远看不见。
      *
-     * @param tokensUsed      该用户在这个模型上累计用掉的 token（真实 usage 累加）
-     * @param quotaTokens     平台免费额度（设置项 {@code free-token-quota}，在 {@code app_settings}
-     *                        表里）；不限时为 null
-     * @param remainingTokens 剩余额度；不限时为 null
-     * @param unlimited       true = 不受平台额度限制（自建模型 / 自己的平台模型 / 运维关掉了额度）
+     * @param category         {@code system} / {@code user}；<b>判断"是不是我的模型"只看它</b>
+     * @param hasApiKey        这个模型配了 Key 没有（只回布尔值，和 {@link ModelView#hasApiKey()} 同义）。
+     *                         {@code false} 表示"选它一定会报 {@code 60001 KEY_NOT_CONFIGURED}"——
+     *                         设置页据此显示「未配置 Key」，而不是让用户点了才失败
+     * @param tokensUsed       该用户在这个模型上累计用掉的 token（真实 usage 累加）
+     * @param quotaTokens      平台免费额度（设置项 {@code free-token-quota}，在 {@code app_settings}
+     *                         表里）；自建模型或"额度被关掉"时为 null
+     * @param remainingTokens  剩余额度 = max(0, 额度 - 已用)；同上为 null
+     * @param unlimited        true = 不受平台额度限制（自建模型 / 自己的平台模型 / 运维关掉了额度）
+     * @param unlimitedReason  {@link #REASON_USER_MODEL} / {@link #REASON_MODEL_OWNER} /
+     *                         {@link #REASON_BYOK}；{@code unlimited=false} 时为 {@code null}
      */
     @JsonInclude(JsonInclude.Include.ALWAYS)
     public record UsageView(
-            String modelId, String modelName, long tokensUsed,
-            Long quotaTokens, Long remainingTokens, boolean unlimited
+            String modelId, String modelName, String category, boolean hasApiKey, long tokensUsed,
+            Long quotaTokens, Long remainingTokens, boolean unlimited, String unlimitedReason
     ) {
+        /** 自建模型（{@code category='user'}）：自己填 base_url + Key，平台不限额 */
+        public static final String REASON_USER_MODEL = "user_model";
+
+        /** 平台模型，但 {@code owner_id} 就是调用者本人：这把 Key 是他出的，平台不限额 */
+        public static final String REASON_MODEL_OWNER = "model_owner";
+
+        /** 平台把 {@code free-token-quota} 配成负数（运维开关）：全平台不设额度 */
+        public static final String REASON_BYOK = "byok";
     }
 
     // ------------------------------------------------------------ 请求

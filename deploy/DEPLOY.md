@@ -11,7 +11,7 @@
 | --- | --- |
 | `Dockerfile` | 后端多阶段构建：`maven` 编译 → `eclipse-temurin:21-jre` 运行 |
 | `docker-compose.yml` | 三个服务：`mysql` / `loom` / `nginx`（**就在仓库根目录**） |
-| `.env.example` | 环境变量模板（密码、主密钥、演示账号、时区） |
+| `.env.example` | 环境变量模板（密码、主密钥、平台 Key、演示账号、时区） |
 | `.dockerignore` | 构建上下文排除清单（`target/`、`node_modules/`、`loom-data/`…） |
 | `frontend/Dockerfile` | 只产 `dist` 的前端构建镜像（真正部署走下面这个） |
 | `deploy/nginx/Dockerfile` | 前端 `dist` + Nginx 一个镜像 |
@@ -210,9 +210,15 @@ nano .env                    # 或 vim .env
 MYSQL_ROOT_PASSWORD=Xh8k...（刚才生成的 24 位）
 MYSQL_DATABASE=loom
 LOOM_SECRET_KEY=
+LOOM_PLATFORM_API_KEY=sk-...（平台免费额度用的 Key，见下）
 LOOM_DEMO_SEED=true
 LOOM_DEMO_EMAIL=lin@loom.local
 LOOM_DEMO_PASSWORD=Qz3v...（刚才生成的 18 位，10 位以上！）
+# ↓ 想让 claude-code / dsh 这两个"真 harness"引擎可用才需要这三行，否则留空即可
+ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic
+ANTHROPIC_AUTH_TOKEN=sk-...（和上面那把可以同一把）
+ANTHROPIC_MODEL=deepseek-v4-flash
+DEEPSEEK_API_KEY=sk-...（dsh 用的，同上，可同一把）
 TZ=Asia/Shanghai
 MAVEN_MIRROR=https://maven.aliyun.com/repository/public
 NPM_REGISTRY=https://registry.npmmirror.com
@@ -224,6 +230,13 @@ NPM_REGISTRY=https://registry.npmmirror.com
   （`docker-compose.yml` 里用了 `${VAR:?...}` 强制检查）。这是故意的。
 - `LOOM_DEMO_PASSWORD` 要 **10 位以上**：平台自己的「修改密码 / 重置密码」规则就是 10–100 位，
   填个短密码会让你登录之后连改都改不动。
+- **`LOOM_PLATFORM_API_KEY` 决定「系统免费额度」能不能用，建议第一件事就填上**：
+  启动时后端会把这把 Key 加密写进**所有还没配 Key 的平台模型**（`category='system'`），
+  已经有 Key 的模型一个字节都不动。**填了它，新用户注册/开户后就能直接用那 50 万免费额度**
+  ——不需要自建模型、也不需要在管理台逐个点；
+  **不填就只能自建模型**：平台模型照旧显示，但用户选中就报 `60001 KEY_NOT_CONFIGURED`，
+  而自建模型用的是用户自己的 Key、**不限额**，于是"系统免费额度"这件事一次都不会发生。
+  没填时启动日志里会有一条 WARN 点名缺 Key 的模型；也可以登录后到「管理台 → 模型」逐个补。
 - `LOOM_SECRET_KEY`（API Key 加密主密钥）**留空也行**：首次启动会自动生成到数据卷里的
   `/data/.secret-key`，跟着卷一起被备份。但**一旦卷被删/换掉，库里所有 API Key 就解不开了**。
   想更保险就填一个固定的 44 字符 Base64（`openssl rand -base64 32`），并把它和数据库备份**分开保管**。
@@ -232,6 +245,10 @@ NPM_REGISTRY=https://registry.npmmirror.com
 - 最后两行 `MAVEN_MIRROR` / `NPM_REGISTRY` 是**构建期**的镜像源（只影响编译，不影响运行时容器）：
   **国内保持默认不用动**；哪天要在能直连官方源的机器上构建，把它们**留空**就回官方源。
   细节和验证命令见 §5.1。
+- `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_MODEL` / `DEEPSEEK_API_KEY`
+  是**两个真 harness 引擎**（`claude-code`、`dsh`）的凭据，**和 `api-direct` 无关**：
+  留空不影响建站主流程（`api-direct` 照常可用），只是那两个引擎跑不通。
+  配法、验证、以及"为什么不填 `ANTHROPIC_MODEL` 就一定失败"见 **§10.5**。
 
 检查一下有没有漏改：
 
@@ -358,7 +375,8 @@ docker compose up -d --build
 | 后端 `mvn package`（含依赖下载） | 2–6 分钟 | 阿里云拉 100+ 个 jar + 2 核编译 172 个 `.java`（7 个模块、约 2 万行，含 Lombok 注解处理） |
 | 前端 `npm ci && npm run build` | 1–3 分钟 | npmmirror 装 `node_modules` + `vue-tsc` 类型检查 + `vite build` |
 | 运行镜像里 `apt-get install git curl …` | 0.5–2 分钟 | 这一步走 **Ubuntu 官方源**（`archive.ubuntu.com`），**没有**做国内替换：能通但偏慢，属可选优化（见下） |
-| **合计** | **约 6–12 分钟**（首次） | 改代码重建靠层缓存 + `/root/.m2` cache mount，通常 **1–3 分钟** |
+| 运行镜像里 `npm i -g claude-code + dsh` | 2–6 分钟 | 下载约 **0.5 GB**（claude 的 linux-x64 原生包 ~235 MB + dsh ~220 MB）后解包 2.5 万个文件；走 npmmirror。**这一层只跟版本号有关，改 Java 代码不会重下**（§10.5） |
+| **合计** | **约 8–18 分钟**（首次） | 改代码重建靠层缓存 + `/root/.m2` cache mount，通常 **1–3 分钟**（装 harness 那层命中缓存） |
 
 > 为什么没顺手把 `apt` 源也换成国内镜像？换 `sources.list` 会引入新的失败面
 > （镜像缺包、签名证书过期、发行版代号对不上），而它只值一两分钟 —— 相比之下
@@ -425,6 +443,9 @@ loom-nginx     loom-web:latest     Up (healthy)
 1. **给平台模型填 API Key**（不填的话，AI 建站会明确报 `60001 KEY_NOT_CONFIGURED`，不会假装成功）：
    **管理台 → 模型 → 选一个模型（如 `deepseek-flash`）→ 编辑 → 「API Key（只写，不回显）」→ 保存**。
    列表里那一行会变成 `Key 已配置`。
+   > **如果你的 `.env` 里填了 `LOOM_PLATFORM_API_KEY`（见 §4），这一步已经自动做完了**：
+   > 启动时那把 Key 会被写进所有还没配 Key 的平台模型。来这一页确认一下列表显示的是
+   > `Key 已配置` 就行；之后再在这里手改过的值，重启不会被环境变量冲掉。
    > 容器需要能出网访问 `https://api.deepseek.com`。Key 在库里是密文
    > （`models.api_key_cipher`），加密用的主密钥就是 `.env` 里的 `LOOM_SECRET_KEY`
    > 或数据卷里的 `/data/.secret-key` —— **别丢**。
@@ -433,19 +454,27 @@ loom-nginx     loom-web:latest     Up (healthy)
    它只影响"首次启动是否建演示账号"，已经建好的账号不会被删 —— 那个账号现在就是你的管理员，
    请在「设置 → 修改密码」里换成自己的强密码。
 
-### 6.4 引擎：只能用 `api-direct`，两个 harness 引擎显示「未安装」
+### 6.4 三个引擎：`api-direct` 立刻可用，两个 harness 要配 Key
 
-这台服务器 / 这个镜像里**没有 `claude`、也没有 `dsh`**，所以：
+镜像里**已经装好** `claude` 和 `dsh`（Node 也在里面），所以管理台 → 引擎里：
 
-- 管理台 → 引擎里，`dsh`、`claude-code`（`kind='cli'`）会显示灰色的 **「未安装」** 标签；
-- 工作台里选中这类引擎时，发送按钮是**禁用**的，并提示「这个引擎的 harness 没装在这台服务器上」；
-- 就算绕过界面直接调接口，后端也会拒绝并返回 **`40012 HARNESS_NOT_INSTALLED`**
-  （`AgentAdapterRegistry` 明确"绝不回退成直接调模型" —— 那会把"没装"伪装成"跑成功"）。
+- `api-direct`（`kind='llm'`）**开箱可用**：平台自己拼提示词、直接调模型 HTTP API，
+  只需要 §6.3 里那把 Key，不依赖 Node，也不依赖下面任何一项；
+- `dsh`、`claude-code`（`kind='cli'`）两个真 harness 现在会显示"已安装"
+  （判据是 `engines.command` 的第一个 token 能在 `PATH` 上解析到可执行文件，
+  见 `HarnessCommand.available()`）。**但它们多需要一层配置**：
+  `.env` 里的 `ANTHROPIC_*` / `DEEPSEEK_API_KEY` 和引擎的命令行参数。
 
-**生产环境默认用 `api-direct`（`kind='llm'`）：** 平台自己拼提示词、直接调模型 HTTP API，
-不需要在服务器上装任何 harness。它只需要 §6.3 里那把 Key。
+两个 CLI 引擎和 `api-direct` 的**根本区别**（这也是"为什么要装它们"的原因）：
 
-想真用 harness（`claude` / `dsh`）怎么办？见 §10.5。
+| | `api-direct` | `dsh` / `claude-code` |
+| --- | --- | --- |
+| 谁在干活 | 平台：拼提示词 → 调一次模型 → 平台解析文件块 → 平台落盘 | harness 自己起 agent loop：读文件、写文件、看结果、再来一轮 |
+| 有工具循环吗 | **没有**（单次模型调用） | 有（`kind='cli'` 起外部进程，见 `CliAgentAdapter`） |
+| 工作目录 | 不需要 | 是站点的 `public/`，harness 直接往里写 |
+| 依赖 | 一把模型 Key | 镜像里的 CLI + 凭据 + 可写的 `$HOME` |
+
+配 Key、改命令、验证：见 **§10.5**。
 
 ### 6.5 走一遍主流程（5 分钟自检）
 
@@ -502,6 +531,13 @@ ss -ltnp | grep -E ':(80|8080|3306)\s' || true
 # ⑩ 2 核 4G 的调优参数真的进去了
 docker compose exec loom env | grep -E 'LOOM_DATA_DIR|HIKARI|JAVA_OPTS'
 # 期望：LOOM_DATA_DIR=/data、HIKARI…MAXIMUM_POOL_SIZE=5、JAVA_OPTS 里有 -Xmx768m
+
+# ⑪ 两个真 harness 装进去了（**只验"能跑"，不验"能建站"** —— 后者见 §10.5.3）
+docker compose exec loom sh -c 'claude --version && dsh --version && node --version'
+# 期望：2.1.201 (Claude Code) / 0.1.2-rc.1 / v22.x
+# 注意：这一条不通不代表建站不通 —— api-direct 完全不依赖它们
+docker compose exec loom sh -c 'command -v claude dsh node'
+# 期望：/usr/local/bin/claude、/usr/local/bin/dsh、/usr/local/bin/node
 ```
 
 浏览器最后确认一次：**<http://8.138.163.168/>** 能打开登录页，登录后能进工作台。
@@ -819,10 +855,31 @@ docker compose build nginx
   ```
   试完记得 `docker compose up -d`（不是 `--build`）用刚建好的镜像起容器。
 
-### 9.11 引擎显示「未安装」，建站做不了
+### 9.11 引擎显示「未安装」/ 跑起来报 `40012`
 
-见 §6.4 —— 这是**预期行为**（容器里没有 `claude`/`dsh`）。改用 `api-direct` 引擎，
-并确认 §6.3 的 Key 已配置。想在容器里跑真 harness 见 §10.5。
+先分清是**哪一个**引擎：
+
+- `dsh` / `claude-code` 显示「未安装」→ 说明容器里那个可执行文件**没解析到**。
+  镜像里是装好的，所以九成是**用旧镜像起的容器**（改了 Dockerfile 但没 `--build`）：
+  ```bash
+  docker compose exec loom sh -c 'command -v claude dsh node; echo PATH=$PATH'
+  # 期望：/usr/local/bin/claude、/usr/local/bin/dsh、/usr/local/bin/node
+  docker compose up -d --build loom      # 注意是 --build，restart 不会重建镜像
+  ```
+  如果这三个命令**都存在**、界面仍显示未安装，那是后端进程的 `PATH` 里没有 `/usr/local/bin`
+  （`engines.command` 的第一个 token 是靠 `PATH` 解析的），把它写全路径即可。
+- 显示"已安装"但一运行就失败 → 不是"没装"，是**凭据或命令行参数**问题，直接看运行时报的
+  输出尾部（平台会把 harness 最后 3000 字回贴给用户，也进 `docker compose logs loom`）。
+  常见三种：
+  1. `Not logged in · Please run /login` → `ANTHROPIC_*` 没进容器（§10.5 第 2 步）；
+  2. `harness 运行结束但没有改动任何文件` + 输出里有 `Permission to use Write has been denied`
+     → `engines.command` 里还是 `--permission-mode dontAsk`，见 §10.5 第 4 步；
+  3. `无可用模型 / model not found` → `ANTHROPIC_MODEL` 没填（默认会拿 `claude-opus-4-8`
+     去问 DeepSeek，那个模型不存在）。
+- 绕过界面直接调接口时后端返回 **`40012 HARNESS_NOT_INSTALLED`**：含义是"可执行文件找不到"
+  （`AgentAdapterRegistry` 明确**绝不回退成直接调模型** —— 那会把"没装"伪装成"跑成功"）。
+
+`api-direct` 完全不受这些影响：它不需要 Node、不需要任何 harness。
 
 ---
 
@@ -855,10 +912,17 @@ docker compose build nginx
 | 服务 | 常驻 RSS（估算） | 说明 |
 | --- | --- | --- |
 | `mysql` | 350–600 MB | 128M buffer pool + 连接/线程/元数据；compose 限制 1g |
-| `loom`（JVM） | 1.1–1.4 GB | Xmx768 + Metaspace≤192 + 线程栈/CodeCache；compose 限制 1.5g |
+| `loom`（JVM，**不跑 harness 时**） | 1.1–1.4 GB | Xmx768 + Metaspace≤192 + 线程栈/CodeCache |
+| `loom`（**跑一次 harness 时**） | 上者 **+ 400–420 MB** | 那 400 MB 是**另一个进程**（`claude` 原生二进制，或 `dsh` 那个 Node 进程），跟 JVM 一起算进同一个 cgroup（compose 限制 2.2g） |
 | `nginx` | 10–30 MB | 静态文件 + 反代；compose 限制 128m |
-| 系统 / page cache / Docker daemon | 剩余 | 4G 里还剩 1.5 GB 以上，属于健康区间 |
-| **合计** | **约 1.6–2.1 GB** | 2 核在"一个用户建站"的场景下 CPU 不会成为瓶颈；构建期除外 |
+| 系统 / page cache / Docker daemon | 剩余 | 4G 里还剩 0.7–1.5 GB，属于健康区间 |
+| **合计** | **不跑 harness 约 1.6–2.1 GB；跑一个 harness 约 2.0–2.5 GB** | 2 核在"一个用户建站"的场景下 CPU 不会成为瓶颈；构建期除外 |
+
+> **跑 harness 时为何把 `loom` 的 limit 从 1500m 提到 2200m**：harness 是**子进程**，
+> 和 JVM 共享同一个 cgroup。1500m 只够 JVM 自己（最坏 1.4 GB），加上 420 MB 的 harness
+> 就会先撞 limit、被 cgroup **OOM 掉整个后端**（不只是那一次运行 —— 后端一死，
+> 所有在线用户的 SSE 都断）。2200m 是"JVM 1.4 + harness 0.42 + 余量"。
+> 三个 limit 之和 = 1g + 2.2g + 128m = 3.3g < 4g，limit 不是预留，不会互相抢。
 
 ### 10.3 怎么量真实占用
 
@@ -993,28 +1057,287 @@ docker compose ps
 > 无论走 A 还是 B，**数据卷（`loom-data` / `loom-mysql-data`）、`.env`、MySQL 数据都还在服务器上**，
 > 换构建方式不会丢数据；`--build` 也从来不动卷。
 
-### 10.5 想用真 harness（`claude` / `dsh`）怎么办
+### 10.5 启用真 harness（`claude-code` / `dsh`）
 
-现状：**镜像里没有 `claude`/`dsh`**（它们是 `kind='cli'` 的引擎，需要本机有对应的可执行文件），
-所以生产环境默认只能用 **`api-direct`**。三条路，按省事程度排：
+一句话：**镜像里已经装好了，服务器上什么都不用装**；要做的只有三件事 —— 配 Key、
+改两个引擎的命令行参数、按下面的清单验一遍。
 
-1. **（推荐）继续用 `api-direct`**：零额外依赖，能覆盖"AI 建站"的主流程。
-2. **把 harness 装进 `loom` 镜像**：在 `Dockerfile` 的 runtime 阶段追加（示意，**本套件未包含**）：
-   ```dockerfile
-   RUN apt-get update && apt-get install -y --no-install-recommends nodejs npm \
-    && rm -rf /var/lib/apt/lists/*
-   RUN npm i -g @anthropic-ai/claude-code      # 或你用的 dsh CLI
-   ```
-   注意：① 体积会大几百 MB；② harness 以容器用户 `loom` 身份跑，工作目录是
-   `/data/workspaces/<siteId>`，要能在那儿读写；③ 它自己也要出网、也要凭据
-   （`ANTHROPIC_API_KEY` 之类），**别把凭据写进镜像**，用 `environment:` 注入；
-   ④ 装完在「管理台 → 引擎」里确认那一行的「未安装」标签消失。
-3. **不在容器里跑后端**：容器只跑 `mysql` + `nginx`，后端按开发方式跑在宿主机上
-   （需要装 JDK 21 + Node，并让 `LOOM_DATA_DIR` 指向 `/opt/loom-data`）。
-   这台机器现在没有 Java，要额外装一套运行时，维护成本最高，只在必须用 harness 时才考虑。
+#### 10.5.1 镜像里已经有什么
 
-> 无论哪条路，**`/s/` 站点产物必须仍然落在 `loom` 后端能写、`nginx` 能只读访问的那个目录**
-> （本套件里是命名卷 `loom-data` 的 `/data/deploy`）。
+| 东西 | 位置 | 版本 | 说明 |
+| --- | --- | --- | --- |
+| Node | `/usr/local/bin/node` | 22 LTS | 从 `node:22-bookworm-slim` **COPY** 进来的（不是 `apt install nodejs`：Ubuntu 24.04 自带的 18.19 太旧，claude 的 `engines` 要求 **≥22.0.0**） |
+| `claude` | `/usr/local/bin/claude` | **2.1.201** | `@anthropic-ai/claude-code`。**原生二进制**（Bun 编的，不是 JS 脚本），里面还硬链接了一份 `bin/claude.exe` 的同 inode 副本 |
+| `dsh` | `/usr/local/bin/dsh` | **0.1.2-rc.1** | `@deepseek-ai/dsh`。`lib/bin.js` + `#!/usr/bin/env node`，靠上面的 node 跑 |
+
+两个版本都在 **Dockerfile 的 `ARG`** 里钉死（`CLAUDE_CODE_VERSION` / `DSH_VERSION`，
+`.env` 里同名可覆盖）。不用 `latest` 的理由：这两个 CLI 的命令行语义一直在变
+（`--permission-mode` 的含义、`stream-json` 的事件名），而平台侧
+`engines.command` 和 `HarnessOutputParser` 是**对着具体版本**验的；钉住以后，
+"行为变了"就是一次可 review 的版本升级，而不是某天重启就悄悄不一样了。
+（`dsh` 还是 rc 版，钉 rc 比钉 latest 更稳。）
+
+**为什么基线镜像从 `eclipse-temurin:21-jre` 改成了 `21-jre-noble`**：temurin 的 21/jre
+**没有 Debian 变体**（上游只有 alpine / ubi / ubuntu / windows 四类），而浮动的
+`21-jre` 标签是个 SharedTag，当前同时指向 `ubuntu/resolute` 和两个 Windows 变体 ——
+钉不住 OS。改成 noble（Ubuntu 24.04 LTS，glibc 2.39）之后，从 Debian 12 bookworm
+（glibc 2.36）COPY 进来的 node 是"旧构建跑在新 glibc 上"，这是**安全方向**
+（反过来 2.39 的构建跑到 2.35 的 jammy 上会直接 `GLIBC_2.39 not found`）。
+万一哪天基础镜像又变了，构建期那句 `node --version` 会当场失败，不会拖到运行期。
+
+#### 10.5.2 配 Key（`.env` 里 4 行，其中 1 行是必填）
+
+```dotenv
+# ① claude-code：走 Anthropic 协议 → DeepSeek 的兼容端点
+ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic
+ANTHROPIC_AUTH_TOKEN=sk-...          # 或 ANTHROPIC_API_KEY=sk-...，两种都行（见下）
+ANTHROPIC_MODEL=deepseek-v4-flash    # ★ 必填，不是可选
+
+# ② dsh：走 OpenAI 协议（chat/completions）→ 同一个 DeepSeek 端点
+DEEPSEEK_API_KEY=sk-...              # 可以和上面那把是同一把 Key
+DEEPSEEK_BASE_URL=https://api.deepseek.com
+```
+
+**这四种认证写法都实测过（claude 2.1.201 + DeepSeek 端点）**：
+
+| 环境变量 | claude 实际发出的头 | 结果 |
+| --- | --- | --- |
+| `ANTHROPIC_AUTH_TOKEN` | `Authorization: Bearer <key>` | ✅ 200 |
+| `ANTHROPIC_API_KEY` | `x-api-key: <key>` | ✅ 200 |
+| 两个都给 | 只有 `Bearer`（AUTH_TOKEN 优先） | ✅ 200 |
+| 都不给（只给 BASE_URL） | — | ❌ `Not logged in · Please run /login`，退出码 1 |
+
+> 上表前两行是在**本机起的一个假端点**上验的（把 claude 发出去的请求头原样记下来），
+> 后两列的结果又在**真实的 `api.deepseek.com/anthropic`** 上跑了一遍完整回合：
+> 用 `--tools "Read,Write,Edit,Glob,Grep" --permission-mode acceptEdits` 让它真的写出了
+> `note.txt`。DeepSeek 这个兼容端点对 `Bearer` 和 `x-api-key` **两种都认**
+> （对着 `/anthropic/v1/messages` 逐个试过，都是 200）——所以两个变量都是合法的，
+> 本套件默认用 `ANTHROPIC_AUTH_TOKEN`（和 DeepSeek 文档一致）。
+
+**为什么 `ANTHROPIC_MODEL` 是必填**：claude 不认识 DeepSeek 有哪些模型，
+不指它就按自己的默认名 `claude-opus-4-8` 去请求，而 DeepSeek 上不存在这个模型 → 直接被拒。
+实测可用的值：`deepseek-v4-flash`（默认，快而便宜）、`deepseek-flash`（同一个模型的旧名）、
+`deepseek-v4-pro`（更强更贵）。这三个在 `/anthropic/v1/messages` 和
+`/chat/completions` 上都验过 200。
+
+**改完怎么生效**：`environment:` 只在**创建容器**时注入，所以
+
+```bash
+cd /opt/loom
+docker compose up -d loom      # 不用 --build：这次只改 env，镜像没变
+```
+
+#### 10.5.3 验证（从轻到重，4 步）
+
+```bash
+cd /opt/loom
+
+# ① 两个 CLI 在容器里真的能跑（构建期已经验过一次，这是"运行期再确认一次"）
+docker compose exec loom claude --version     # 期望：2.1.201 (Claude Code)
+docker compose exec loom dsh --version        # 期望：0.1.2-rc.1
+docker compose exec loom node --version       # 期望：v22.x
+
+# ② 凭据真的进了容器（★ 不要把 key 打印出来，只看端点/模型/长度）
+docker compose exec loom sh -c '
+  echo "Anthropic 端点 = $ANTHROPIC_BASE_URL"
+  echo "模型           = $ANTHROPIC_MODEL"
+  echo "dsh 端点       = $DEEPSEEK_BASE_URL"
+  echo "ANTHROPIC_AUTH_TOKEN 长度 = ${#ANTHROPIC_AUTH_TOKEN}"
+  echo "ANTHROPIC_API_KEY    长度 = ${#ANTHROPIC_API_KEY}"
+  echo "DEEPSEEK_API_KEY     长度 = ${#DEEPSEEK_API_KEY}"'
+# 期望：三个长度里至少有一把 > 0（AUTH_TOKEN 或 API_KEY 任一 + DEEPSEEK_API_KEY）；
+#       全是 0 说明 .env 没填，或者填了但没 `up -d` 重建容器（env 只在创建时注入）
+
+# ③ 真跑一次：让 claude 在临时目录里写一个文件（最接近"用户点发送"的验证）
+docker compose exec loom sh -c '
+  cd /tmp && rm -rf harness-check && mkdir harness-check && cd harness-check
+  claude -p --output-format stream-json --verbose --tools "Read,Write,Edit,Glob,Grep" --permission-mode acceptEdits --strict-mcp-config "在当前目录新建 note.txt，内容写 hello，然后回复完成" > out.jsonl 2>&1
+  echo "--- 结果行 ---"; tail -n 1 out.jsonl
+  echo "--- 产物 ---"; cat note.txt'
+# 期望：结果行里 "is_error":false，并且 cat 出 hello
+# 这一步同时验证了 4 件事：端点可达、Key 有效、模型名对、**它真的能写文件**
+
+# ④ dsh 也一样（它第一次会先搭出 profile，见 10.5.5）
+docker compose exec loom sh -c '
+  cd /tmp && rm -rf dsh-check && mkdir dsh-check && cd dsh-check
+  dsh --profile headless "在当前目录新建 note.txt，内容写 hello，然后回复完成"
+  echo "--- 产物 ---"; cat note.txt'
+# 期望：stdout 打出它的一句话总结，cat 出 hello（推理过程走 stderr）
+# 第一次跑慢一些：要先在 ~/.dsh/profiles 里搭出 headless profile
+```
+
+第 ③④ 步是**唯一能证明"引擎真的能用"的验证**：只 `--version` 通了，
+可能 Key 是错的、模型名是错的 —— 平台那边的表现会是一样的报错
+（`harness 运行结束但没有改动任何文件` + 输出尾部）。
+
+#### 10.5.4 引擎命令行：默认种子有两处**必须**改
+
+`engines.command` 是数据库里的一列，管理员在**管理台 → 引擎 → 编辑**里改，
+**不用重建镜像**（改完下一次运行就生效）。种子默认值（`CatalogService.defaultEngines()`）
+是照着"能跑就行"写的，实测有**两个坑**，必须调：
+
+**坑 1：`--permission-mode dontAsk` 会让所有写文件被拒绝。**
+实测（claude 2.1.201，`--tools "Read,Write,Edit,Glob,Grep"`）：
+
+| 权限模式 | 目录**内**写 `note.txt` | 目录**外**写绝对路径 | 结论 |
+| --- | --- | --- | --- |
+| `dontAsk` | ❌ `Permission to use Write has been denied because Claude Code is running in don't ask mode` | ❌ | **不能用**：连站点目录里都写不进去，引擎必然报"没有改动任何文件" |
+| `dontAsk` + `--allowedTools "Read,Write,Edit,Glob,Grep"` | ✅ | ⚠️ **✅ 也写了**（跑出工作目录，写到 /tmp 里成功） | 不能用：把"站外写入被拒"这条防线拆了 |
+| `acceptEdits` | ✅ | ❌ `Claude requested permissions to write to …, but you haven't granted it yet` | ✅ **正确**：站内能写、站外仍然拒绝 |
+
+所以把 `dontAsk` 换成 `acceptEdits`：
+
+```
+claude -p --output-format stream-json --verbose --effort medium --tools "Read,Write,Edit,Glob,Grep" --permission-mode acceptEdits --strict-mcp-config --settings {settings}
+```
+
+> 平台每轮下发的 `{settings}` 里写的 `permissions.defaultMode` 也是 `dontAsk`
+> （`HarnessSandbox.SETTINGS_JSON`），但**命令行参数优先**：实测同一个命令里
+> flag 给 `acceptEdits`、settings 写 `dontAsk`，claude 的 init 行报告
+> `permissionMode = acceptEdits`，站内写入成功。也就是说"第二把锁"在**模式**这一项上会被
+> 命令行覆盖；而 settings 里的 `permissions.deny` **是生效的**（同一轮实测：把 `Write`、`Glob`
+> 写进 deny，`--tools` 里仍然列着它们，但 init 行的工具集只剩 `Edit, Grep, Read`）。
+> 所以要收紧就动 `deny` 列表，别指望 `defaultMode`。
+
+> **★ 抄命令时别只抄前半截**：`HarnessSandboxCommandMigration` 每次启动都会把
+> **逐字等于历史默认值**的 command 改写成 `dontAsk` 版本，而它认的其中一个历史默认值就是
+> `claude -p --output-format stream-json --verbose --permission-mode acceptEdits`。
+> 上面那条完整命令里有 `--effort` / `--tools` / `--strict-mcp-config` / `--settings`，
+> 和那个旧串**不相等**，所以不会被改回去；但如果你手动改成那个"裸的"旧串，
+> 下次重启就会被迁移覆盖。判定逻辑见 `HarnessSandboxCommandMigration`（只动"从没被配置过"的行）。
+
+**改命令的两种方式**（二选一，效果一样；`engines` 表里 `command` 是普通列）：
+
+```bash
+# 方式 A：管理台 → 引擎 → 编辑 → 改「启动命令」→ 保存（推荐，有审计）
+# 方式 B：直接改库（换机器/重建环境时好脚本化；注意 `-T` 是给管道用的）
+cd /opt/loom
+docker compose exec -T mysql sh -c 'mysql --user=root --password="$MYSQL_ROOT_PASSWORD" loom' <<'SQL'
+UPDATE engines
+   SET command = 'claude -p --output-format stream-json --verbose --effort medium --tools "Read,Write,Edit,Glob,Grep" --permission-mode acceptEdits --strict-mcp-config --settings {settings}'
+ WHERE id = 'claude-code';
+SELECT id, command FROM engines;
+SQL
+```
+
+改完**不用重启、不用重建镜像**：下次运行读的就是库里的值（`CliAgentAdapter` 每次运行都重新解析命令）。
+种子语义是"只补缺不覆盖"（`CatalogService.seedMissing()`），所以重启不会把你的修改冲掉。
+
+**坑 2：不要加 `--bare`。** 帮助里写它"strictly ANTHROPIC_API_KEY"，很容易被理解成
+"容器里必须加"。实测结论相反：
+
+- `--bare` **不影响**环境变量鉴权 —— 只给 `ANTHROPIC_AUTH_TOKEN` 也能跑通（发的是 Bearer）；
+  它禁掉的是 OAuth / keychain 那两条路，我们本来就没有；
+- 但 `--bare` 会把工具集**砍到只剩 `Edit` 和 `Read`**（同一个命令，非 bare 时是
+  `Edit,Glob,Grep,Read,Write` 五个）—— **`Write` 没了，等于这个引擎写不出新文件**。
+  它还会跳过 hooks / CLAUDE.md 自动发现等。
+
+结论：**容器里不加 `--bare`**。想要"跳过 hooks"这个安全收益，用
+`--setting-sources`/清空 `~/.claude/settings.json` 之类的办法，不要拿工具集去换。
+
+`dsh` 的命令行**不用改**：`dsh --profile headless {prompt}` 本身就是"跑起来再说"，
+它的限制在 dsh 自己的沙箱里（见 10.5.6）。
+
+#### 10.5.5 `dsh` 第一次运行会写什么（要不要预置 profile）
+
+**不需要预置**。容器里第一次跑 `dsh --profile headless` 时会：
+
+1. 在 `$HOME/.dsh/profiles/headless/` 搭出 profile：
+   `package.json`（`bundles: [dsh-base, dsh-headless]`，`dependencies: {}`）、
+   `cordis.yml`、`cordis.patch.yml`、`pnpm-workspace.yaml`；
+2. 在 `$HOME/.dsh/profiles/node_modules/` 里给"镜像中那一份 dsh 的整棵依赖树"
+   **建软链**（不是下载），同一流程还会给 profile 建 `node_modules` 投影；
+3. 然后挂载 `dsh-base + dsh-headless` 两棵 bundle 跑那一次性任务。
+
+**全程不需要网络，也不需要 `pnpm install`**（profile 的 `dependencies` 是空的，
+包都指向镜像里已有的那份）。所以"每次重建容器都要重新初始化"的代价是**毫秒级**，
+这也是 §docker-compose.yml 里**没有**给 `~/.dsh` 加持久化卷的原因之一。
+
+- `$HOME` 必须是可写的：镜像里 `HOME=/home/loom`，属主 `1001:1001`，Dockerfile 里
+  除了 `useradd --create-home` 还额外 `stat` 断言了一遍（构建期就失败，不留隐患）。
+- `DSH_HOME` 一般不用设（默认 `$HOME/.dsh`）；`.env` 里留空即可。
+- **不需要** `settings.yaml`：dsh 的默认模型在组合里写死是
+  `provider: deepseek-official, model: deepseek-v4-flash`，Key 由
+  `apiKeyEnv: DEEPSEEK_API_KEY` 从**环境变量**取。所以只要给 `DEEPSEEK_API_KEY`，
+  开箱就能跑（`model` 名字不想要的话，在 `~/.dsh/settings.yaml` 里放一节
+  `agent-default-model:` 覆盖 —— 那是 dsh 自己的设置文档，和本套件无关）。
+
+> 本机验证的边界（诚实说明）：这台开发机是 Windows，`dsh` 建软链那一步会
+> `EPERM`（NTFS 上非管理员/未开开发者模式建不了 symlink/junction，本机 `mklink /J`
+> 同样 Access denied）。**Linux 容器里这一步是普通 `symlink()`，任何用户都能做**，
+> 所以上面第 2 步在服务器上不会失败。我们真正**跑到**的是第 1 步（profile 的四个
+> 脚手架文件，已核对内容）和第 3 步之前的中止；第 2、3 步是按源码和运行日志确认的。
+
+#### 10.5.6 风险：`dsh` 的 `sandboxed=false` 是什么意思
+
+管理台里 `dsh` 这一行标的是 **`sandboxed=false` / 不受限**，容易误解成"它能干任何事"。
+准确的说法是：
+
+- 它的**命令里没有任何限制参数**（对比 `claude-code` 有 `--tools` / `--permission-mode`
+  / `{settings}` 三道），所以平台**没有给它下发白名单**；
+- 但 dsh 自己**自带沙箱**：`dsh-base` 的 `sandbox-policy` 默认
+  `mode: workspace-write`（可用 `DSH_PERMISSION_MODE` 覆盖）、`workspaceRoot` = 进程的
+  `process.cwd()`（平台给的就是站点 `public/`），越界动作走 approval 策略 —— 一次性
+  headless 模式没有界面可问，等于**拒绝**；
+- 平台侧还有两道事后核查：`WorkspaceDiff`（这一轮到底改了哪些文件）和
+  `OutsideChangeGuard`（站外被改动 → 记 ERROR 并让这次运行失败）。
+
+**真正的隔离边界是容器本身**：dsh 看到的是容器内的文件系统（`/data` 站点目录、
+`/usr/local/lib/node_modules`、`/home/loom`…），看不到宿主机。所以：
+
+- 别给它 `--privileged`、别挂宿主机的敏感目录（本套件只挂了 `loom-data`）；
+- 容器里那个 Key 能被 harness 读到 —— 它就在进程环境里，这是**设计**（harness 要出网）；
+- 容器里没有 shell 工具链之外的敏感数据，`/data` 里最值钱的是 `/data/.secret-key`
+  和别人的站点源码 —— 想进一步收紧，就在 dsh 的命令里也加上
+  `--profile headless --patch` 之类的 dsh 侧白名单（需要按 dsh 文档自己写），
+  或者干脆只启用 `claude-code`。
+
+**未验证项（如实列在这里，不假装验过）**：dsh 的 Linux 文件沙箱用 landlock
+（依赖内核 ≥5.13 且 Docker 的默认 seccomp 配置文件放行相关系统调用）。
+Docker 新版本默认放行，但**本机没有 Docker，无法实测**。如果 §10.5.3 第 ④ 步报
+landlock/权限类错误，可以先给这个服务加 `security_opt: ["seccomp=unconfined"]`
+（会削弱整体隔离，请只在确认是这个原因时加），或改用 `claude-code` 引擎。
+
+#### 10.5.7 代价：镜像体积、内存、并发
+
+**镜像体积（**实测 + 估算**，注意：开发机没有 Docker，没有真的 `docker build` 过）**：
+
+| 新增内容 | 体积 | 依据 |
+| --- | --- | --- |
+| Node 22 运行时（`node` + npm） | ≈ 130 MB | 从 `node:22-bookworm-slim` COPY；只留 node 与 npm（corepack 已删） |
+| `@anthropic-ai/claude-code` | ≈ 235 MB | 平台原生二进制 ~230 MB，`install.cjs` 用**硬链接**放到 `bin/claude.exe`，只有一份实体（本机 `fsutil hardlink list` 确认两个路径同一个 inode） |
+| `@deepseek-ai/dsh` | ≈ 222 MB | 纯 JS，24945 个文件（本机实测目录大小） |
+| npm 缓存 | 0 | 构建时 `npm cache clean --force` 清掉了 |
+| **合计** | **≈ +0.55–0.6 GB** | 比"预计 +200–400 MB"要高：主要是两个 CLI 各自的 200+ MB 原生/JS 负载 |
+
+> 所以构建机/服务器的磁盘按 §1 的 ≥20 GB 仍然够，但 `docker builder prune`
+> 之后重建要重新下这 0.5 GB（走 npmmirror 一般 1–3 分钟）。镜像体积只影响
+> **拉取/推送/磁盘**，不影响运行期内存。
+
+**内存与并发（2 核 4G）**：
+
+- 一次 harness 运行的峰值 ≈ **400–420 MB**（`claude` 是原生二进制；`dsh` 是 Node 进程
+  加载 2 万多个 JS 文件，两者量级相当）；
+- 它和 JVM 在**同一个 cgroup**，所以 `loom` 的 limit 从 1500m 提到了 **2200m**
+  （理由和算式见 §10.2）；
+- **一台 2 核 4G 上，同一时刻只该跑 1–2 个 harness**：1 个稳定，2 个会到
+  2.0–2.5 GB RSS、CPU 也吃满；3 个以上既可能 OOM，又会让单次运行慢到
+  撞上 `run-timeout-seconds`。
+  限制手段：引擎是全局开关（管理台 → 引擎），要按用户限流得靠
+  `harness` 相关的并发设置或在 Nginx 层做限速；
+- 建议把 `app_settings.run-timeout-seconds` 设置在 **300–600 秒**（默认值见设置页），
+  真 harness 比 `api-direct` 慢得多（多轮工具调用），超时太短会频繁误杀。
+
+#### 10.5.8 想回退 / 想只留一个引擎
+
+- **只想用 `api-direct`**：把 `.env` 里 `ANTHROPIC_*` / `DEEPSEEK_API_KEY` 留空，
+  管理台 → 引擎里把 `dsh` / `claude-code` 停用即可。镜像里的 CLI 留着不占内存
+  （只是磁盘上多了 0.5 GB），不影响 `api-direct` 的**任何**行为 ——
+  `api-direct` 不依赖 Node，走的是平台自己的 HTTP 客户端。
+- **想把镜像重新瘦回去**：删掉 Dockerfile 运行阶段里从 `COPY --from=node:22-bookworm-slim`
+  到 `RUN npm install -g …` 那一段即可（`HOME` 断言和 `~/.claude`、`~/.dsh` 预建
+  也可以一起去掉）。
+
 
 ### 10.6 一处"没改源码"的覆盖（提前说清）
 
@@ -1049,6 +1372,11 @@ docker compose up -d loom && docker compose logs --tail=50 loom | grep -i hikari
 | `./deploy/nginx/nginx.docker.conf` | `/etc/nginx/nginx.conf`（只读） | Nginx | 容器版配置（改完 `restart nginx` 即生效） |
 | 镜像内 `/app/loom.jar` | 同左 | 后端 | Spring Boot fat jar（构建产物） |
 | 镜像内 `/usr/share/nginx/html/` | 同左 | Nginx | 前端 `dist`（构建产物） |
+| 镜像内 `/usr/local/bin/node` | 同左 | harness | Node 22（从 `node:22-bookworm-slim` COPY） |
+| 镜像内 `/usr/local/bin/claude` | 同左 | 后端→子进程 | claude-code 2.1.201（原生二进制，`--tools` 白名单由 `engines.command` 决定） |
+| 镜像内 `/usr/local/bin/dsh` | 同左 | 后端→子进程 | dsh 0.1.2-rc.1（`lib/bin.js`，靠上面的 node 跑） |
+| `/home/loom/.claude`、`/home/loom/.claude.json` | 同左（`loom`，读写，**不进卷**） | claude | 会话记录/项目状态；可随时重建，不需要备份（§docker-compose.yml 里说明了为什么不留卷） |
+| `/home/loom/.dsh`（= `$DSH_HOME`） | 同左（`loom`，读写，**不进卷**） | dsh | 首次运行搭出的 `profiles/headless/` 与 `profiles/node_modules/` 软链；可随时重建 |
 
 URL → 磁盘的完整链条（已对着代码核过）：
 

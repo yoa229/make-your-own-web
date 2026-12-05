@@ -12,7 +12,16 @@
 #
 #  两个阶段：
 #      builder  maven:3.9-eclipse-temurin-21  →  /build/loom-boot/target/loom.jar
-#      runtime  eclipse-temurin:21-jre        →  /app/loom.jar
+#      runtime  eclipse-temurin:21-jre-noble  →  /app/loom.jar + Node + claude/dsh
+#
+#  ★ 运行镜像里**有 Node 和两个真 harness**（claude / dsh），这是 kind='cli' 的两个引擎
+#    能真正跑起来的前提。为什么不是 apt install nodejs、为什么从 node:22-bookworm-slim
+#    COPY 进来、版本怎么钉、装完怎么验证 —— 全在运行阶段的注释里，改之前先读完。
+#    构建期新增两个 build args（compose 和 .env.example 里都有同名入口）：
+#        NPM_REGISTRY       npm 镜像源（默认 npmmirror，传空 = 官方 registry.npmjs.org）
+#        CLAUDE_CODE_VERSION / DSH_VERSION   两个 CLI 的钉死版本
+#    harness 的**凭据不在这份文件里**：容器启动时用环境变量注入（见 docker-compose.yml
+#    的 ANTHROPIC_* / DEEPSEEK_*）。镜像里一个 key 都不许有。
 #
 #  关于仓库里的 maven-local-settings.xml 与 .m2repo/：
 #  **不在容器里用**。那个 settings.xml 把 <localRepository> 写死成
@@ -119,28 +128,126 @@ RUN --mount=type=cache,target=/root/.m2 \
 
 
 # ---------------------------------------------------------------- 运行阶段
-FROM eclipse-temurin:21-jre AS runtime
+#
+#  ★ 基线为什么从浮动的 `21-jre` 钉成 `21-jre-noble`（已核实，不是猜的）：
+#    ① temurin 的 21/jre **没有任何 Debian 变体** —— 上游 adoptium/containers 仓库里
+#       21/jre/ 下只有 alpine、ubi、ubuntu、windows 四类，所以"和 Debian 版本匹配"
+#       这件事在 temurin 这侧根本不成立，能对齐的只有 glibc 的新旧方向。
+#    ② 浮动的 `21-jre` 是个 SharedTag：官方 manifest（docker-library/official-images 的
+#       library/eclipse-temurin）里它同时挂在 21/jre/ubuntu/resolute 和两个 Windows 变体上。
+#       "resolute" 跟着 Ubuntu 发行版往前走，钉不住 OS。
+#    ③ 这里钉 noble = Ubuntu 24.04 LTS（glibc 2.39）。下面 COPY 进来的 node 来自
+#       Debian 12 bookworm（glibc 2.36）：**旧的 glibc 构建跑在更新的 glibc 上是安全的，
+#       反过来不行**（jammy 是 2.35，比 node 需要的 2.36 还旧，所以不能选 jammy）。
+#    ④ 万一下次有人把基础镜像换掉、glibc 反而变旧了，构建期那句 `node --version`
+#       会当场失败 —— 不让它拖到运行期才炸。
+FROM eclipse-temurin:21-jre-noble AS runtime
 
 LABEL org.opencontainers.image.title="loom-backend" \
-      org.opencontainers.image.description="织站 / Loom 后端（Spring Boot 3 + MySQL）"
+      org.opencontainers.image.description="织站 / Loom 后端（Spring Boot 3 + MySQL + claude/dsh harness）"
 
 # git：站点版本历史（SiteVersionService 直接起 git 子进程，见 loom-site）。
 #      没装 git 不致命 —— 时间线会一直为空 —— 但这是核心功能，必须装。
 # curl：给下面的 HEALTHCHECK 用（temurin 基础镜像里没有）。
-# ca-certificates：调上游模型 API（api-direct 引擎）走 HTTPS 要靠它。
+# ca-certificates：调上游模型 API（api-direct 引擎和两个 harness 都要走 HTTPS）靠它。
 # tzdata：OS 侧的时区数据（JVM 自己也有 tzdb，这里是为了 logs/date 也正确）。
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git curl ca-certificates tzdata \
  && rm -rf /var/lib/apt/lists/*
 
+# ─────────────────────────────────────────── Node 运行时（真 harness 的前提）
+#
+# 为什么不用 `apt-get install nodejs npm`：Ubuntu 24.04 自带的是 Node 18.19，
+#   而 @anthropic-ai/claude-code 的 package.json 写的是 `engines: {node: ">=22.0.0"}`
+#   （本机实测 2.1.201 就是这个值），dsh 也要现代 Node —— 18 直接不够用。
+#   而且 apt 装的 node 散在 /usr/lib/node_modules + /usr/bin 里，和 npm -g 的
+#   prefix 布局对不上。
+#
+# 为什么是"整块 COPY"而不是下载 tarball：node:22-bookworm-slim 的 /usr/local 布局
+#   就是 npm 认的那个 prefix（/usr/local/bin/node + /usr/local/lib/node_modules），
+#   拷过来 `npm i -g` 与 `#!/usr/bin/env node` 的 shebang 都能直接用。
+#
+# ★ 只写死主版本 22（= LTS），补丁号跟着基础镜像 tag 走；**不选 trixie**：那是 Debian 13
+#   （glibc 2.41），比 noble 的 2.39 还新，就成了"拿新的跑旧的"——不行。
+COPY --from=node:22-bookworm-slim /usr/local/bin/node /usr/local/bin/node
+COPY --from=node:22-bookworm-slim /usr/local/lib/node_modules /usr/local/lib/node_modules
+
+# npm/npx 的可执行入口：node 官方镜像里它们是 /usr/local/bin/npm → ../lib/node_modules/npm/bin/npm-cli.js
+# 的软链，而上面的 COPY 只拷了 node 和 lib/node_modules 两个路径，软链没跟过来。
+# 自己补上（npm-cli.js 带 `#!/usr/bin/env node`，靠刚拷进来的 node 执行）。
+# corepack 用不到，顺手删掉（少几 MB，也少一个版本分裂的口子）。
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+ && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
+ && rm -rf /usr/local/lib/node_modules/corepack /usr/local/bin/corepack \
+ && node --version && npm --version
+
+# ─────────────────────────────────── 两个真 harness：claude-code 与 dsh
+#
+# ★ 版本钉死，不用 latest：
+#   - 这两个包**直接决定 harness 的行为与命令行参数**（--permission-mode 的语义、
+#     stream-json 的事件名都在变），浮动版本等于让生产行为随时漂移；
+#   - 钉的值就是本机实测过的值（claude-code 2.1.201 / dsh 0.1.2-rc.1），
+#     平台侧的 engines.command 与 HarnessOutputParser 都是对着它验的；
+#   - 要升级就改这两个 ARG + 重新 build，是一次可 review 的变更，而不是某天重启就变了。
+#     dsh 现在是 rc 版：钉住 rc 比钉 latest 稳，升级时请照 DEPLOY.md §10.5 重跑一遍自检。
+#
+# ★ 体积（实测+估算，DEPLOY.md §10.5 有一张表）：
+#   claude-code 的 npm 包只是一个外壳 + 平台原生二进制（linux-x64 约 235 MB）；
+#   它的 postinstall（install.cjs）先试 **硬链接**、失败才复制，所以在同一个文件系统里
+#   只有一份实体（本机 NTFS 上验证过：bin/claude.exe 与平台包里的是同一个 inode）。
+#   dsh 是纯 JS，24945 个文件、约 222 MB。两者合计让镜像大约 **+0.5–0.6 GB**。
+#
+# ★ 为什么 npm install 放在 COPY jar **之前**：这一层只跟三个 ARG 有关，改 Java 代码
+#   不会让它失效，二次构建省掉几百 MB 的下载；反过来放后面，每次改代码都要重装一遍。
+ARG NPM_REGISTRY=https://registry.npmmirror.com
+ARG CLAUDE_CODE_VERSION=2.1.201
+ARG DSH_VERSION=0.1.2-rc.1
+
+# 装完**当场**验证可执行：`claude --version` / `dsh --version` 只要有一个跑不起来，
+# 构建就失败（缺 glibc、原生包没下下来、软链没建对，都会在这一步暴露），
+# 而不是等服务器上用户点了"发送"才发现引擎不可用。
+# 收尾 `npm cache clean --force`：npm 的 tarball 缓存默认在 /root/.npm，
+# 不清掉就是白多几百 MB 镜像层（它对这个镜像没有任何用处）。
+RUN set -eu; \
+    if [ -n "${NPM_REGISTRY:-}" ]; then \
+      REG="--registry=${NPM_REGISTRY}"; \
+      echo "[build] npm registry = ${NPM_REGISTRY}"; \
+    else \
+      REG=""; \
+      echo '[build] NPM_REGISTRY 为空 → 使用官方 registry.npmjs.org'; \
+    fi; \
+    npm install -g --no-audit --no-fund ${REG} \
+        "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
+        "@deepseek-ai/dsh@${DSH_VERSION}"; \
+    npm cache clean --force; \
+    echo "[build] node    = $(node --version)"; \
+    echo "[build] npm     = $(npm --version)"; \
+    echo "[build] claude  = $(claude --version)"; \
+    echo "[build] dsh     = $(dsh --version)"
+
 # 非 root 运行。uid/gid 固定成 1001，方便宿主机排查属主（容器里没有别的 1001 用户）。
+# --create-home 会建出 /home/loom 并把属主设成 1001:1001 —— 这一步对 harness 是**硬要求**：
+#   claude 一次运行会写 ~/.claude.json、~/.claude/{projects,sessions,backups}；
+#   dsh 首次运行会在 ~/.dsh/profiles/ 里搭出 headless profile 并建 node_modules 软链。
+# $HOME 不可写时两者都会当场 EPERM 退出，所以下面还要 stat 一遍属主，别只依赖 useradd。
 RUN groupadd --system --gid 1001 loom \
  && useradd  --system --uid 1001 --gid loom \
              --home-dir /home/loom --create-home --shell /usr/sbin/nologin loom
 
+# 预建两个 harness 的家目录并确认属主：
+#   ① 运行期少一步 mkdir，第一次跑 harness 不用赌权限；
+#   ② 万一以后有人把命名卷挂到 /home/loom/.claude 或 ~/.dsh 上，Docker 首次创建卷时
+#      会**沿用镜像里该目录的属主**，非 root 的 loom 用户才有写权限（和下面 /data 同理）；
+#   ③ 断言写成"错了就让构建失败"，不留一个"看起来能跑"的镜像。
+ENV HOME=/home/loom
+RUN mkdir -p /home/loom/.claude /home/loom/.dsh \
+ && chown -R loom:loom /home/loom \
+ && test "$(stat -c '%u:%g' /home/loom)" = "1001:1001" \
+ && echo "[build] HOME=/home/loom 属主 $(stat -c '%u:%g' /home/loom) ✓"
+
 WORKDIR /app
 
-# 只把 jar 拷进来：运行镜像里没有源码、没有 maven、没有 node
+# 只把 jar 拷进来：运行镜像里没有源码、没有 maven（有 Node，那是给 harness 用的）
 COPY --from=builder /build/loom-boot/target/loom.jar /app/loom.jar
 
 # 数据目录：命名卷挂到这里（见 docker-compose.yml 的 loom-data:/data）。
@@ -150,8 +257,9 @@ RUN mkdir -p /data && chown -R loom:loom /data
 
 USER loom
 
-# HOME 显式指到 loom 用户的家目录：基础镜像里的 HOME 可能是 /root，
-# 非 root 用户去写 /root 会 permission denied（git/临时文件都可能踩到）。
+# HOME 显式指到 loom 用户的家目录（上面为了建目录已经 ENV 过，这里再写一次是让
+# "USER 之后 HOME 是什么"一眼可见）：基础镜像里的 HOME 可能是 /root，
+# 非 root 用户去写 /root 会 permission denied，而 claude / dsh 都会往 $HOME 写东西。
 ENV HOME=/home/loom
 ENV TZ=Asia/Shanghai
 ENV LOOM_DATA_DIR=/data
@@ -164,6 +272,9 @@ ENV LOOM_DATA_DIR=/data
 #                             对短请求 + SSE 完全够用。若哪天堆改到 2G 以上、或确实
 #                             观察到长停顿，去掉这个参数（回落到默认的 G1）即可。
 #   时区/编码：显式钉住，避免容器 locale 不同导致日志和日期出现偏差。
+#   ★ 这些**内存参数这次没动**：变的是"容器要留多少内存" —— 一次 harness 运行峰值约
+#     400–420 MB，它是 JVM 的子进程、和 JVM 共用一个 cgroup，所以 docker-compose.yml 里
+#     loom 的 memory limit 从 1500m 提到了 2200m（理由和并发建议见 DEPLOY.md §10.5.7）。
 ENV JAVA_OPTS="-Xms384m -Xmx768m -XX:MaxMetaspaceSize=192m -XX:+UseSerialGC -Duser.timezone=Asia/Shanghai -Dfile.encoding=UTF-8"
 
 # 只对 compose 内部网络暴露；docker-compose.yml 不把 8080 映射到宿主机

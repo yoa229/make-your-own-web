@@ -104,6 +104,12 @@ class LlmAgentAdapterTest {
     }
 
     private LlmAgentAdapter adapter(String reply, AtomicReference<String> seenBaseUrl) {
+        return adapter(reply, seenBaseUrl, new AtomicReference<>());
+    }
+
+    private LlmAgentAdapter adapter(
+            String reply, AtomicReference<String> seenBaseUrl, AtomicReference<String> seenModelId
+    ) {
         KeyRouter router = new KeyRouter(cipher);
 
         ModelClient stub = new ModelClient() {
@@ -115,6 +121,8 @@ class LlmAgentAdapterTest {
             @Override
             public ChatReply chat(ChatRequest request, String apiKey, StreamListener listener) {
                 seenBaseUrl.set(request.baseUrl());
+                // 请求体里的 model —— 必须是上游模型名，不能是站内标识
+                seenModelId.set(request.modelId());
                 // 真实的推理型模型会先吐思考内容：它只能进 sink（展示），不能进文件
                 listener.thinking(THINKING);
                 listener.text("（模型侧的正文增量不往前端推）");
@@ -299,7 +307,7 @@ class LlmAgentAdapterTest {
     // ------------------------------------------------------------ Key 跟着模型走
 
     @Test
-    @DisplayName("★ 模型没有 Key：available=false，跑一轮报 60001 且不写任何文件")
+    @DisplayName("★ 平台模型没有 Key：available=false，跑一轮报 60001 且不写任何文件")
     void requiresApiKey() throws Exception {
         LlmAgentAdapter adapter = adapter(REPLY);
 
@@ -307,12 +315,30 @@ class LlmAgentAdapterTest {
         assertThatThrownBy(() -> adapter.run(context("x"), new Sink()))
                 .isInstanceOf(BizException.class)
                 .hasMessageContaining("DeepSeek Flash")
-                .hasMessageContaining("还没有配置 API Key")
+                // 平台模型没 Key 时，用户改不了：文案必须指向管理员 / 部署环境变量
+                .hasMessageContaining("平台模型")
+                .hasMessageContaining("管理台")
+                .hasMessageContaining("LOOM_PLATFORM_API_KEY")
                 .extracting(e -> ((BizException) e).errorCode())
                 .isEqualTo(ErrorCode.KEY_NOT_CONFIGURED);
 
         // 关键：报错发生在任何写盘动作之前
         assertThat(Files.list(publicDir).toList()).isEmpty();
+    }
+
+    @Test
+    @DisplayName("★ 自建模型没有 Key：报错指向设置页（那是用户自己能改的地方）")
+    void requiresApiKeyForOwnModel() {
+        model.setCategory(ModelDef.CATEGORY_USER);
+        model.setOwnerId("u_1");
+        LlmAgentAdapter adapter = adapter(REPLY);
+
+        assertThatThrownBy(() -> adapter.run(context("x"), new Sink()))
+                .isInstanceOf(BizException.class)
+                .hasMessageContaining("DeepSeek Flash")
+                .hasMessageContaining("设置页")
+                .extracting(e -> ((BizException) e).errorCode())
+                .isEqualTo(ErrorCode.KEY_NOT_CONFIGURED);
     }
 
     @Test
@@ -346,6 +372,40 @@ class LlmAgentAdapterTest {
         adapter(REPLY, seenBaseUrl).run(context("x"), new Sink());
 
         assertThat(seenBaseUrl.get()).isEqualTo("https://api.deepseek.com");
+    }
+
+    // ------------------------------------------------------------ 上游模型名
+
+    @Test
+    @DisplayName("★ 请求体里的 model 用「上游模型名」，不是站内标识（缺陷 1 的验收点）")
+    void sendsUpstreamModelNameInsteadOfId() {
+        withKey();
+        // 站内标识是用户建模型时按显示名自动生成的（「我的 DeepSeek」→ my-deepseek）
+        model.setId("my-deepseek");
+        model.setName("我的 DeepSeek");
+        // 上游模型名才是厂商认得的那个
+        model.setUpstreamModel("deepseek-chat");
+
+        AtomicReference<String> seenModelId = new AtomicReference<>();
+        adapter(REPLY, new AtomicReference<>(), seenModelId).run(context("x"), new Sink());
+
+        assertThat(seenModelId.get())
+                .as("发上游的必须是 deepseek-chat；发 my-deepseek 会被厂商 400")
+                .isEqualTo("deepseek-chat")
+                .isNotEqualTo("my-deepseek");
+    }
+
+    @Test
+    @DisplayName("上游模型名为空时回退到 id（老数据的兼容路径）")
+    void fallsBackToIdWhenUpstreamModelMissing() {
+        withKey();
+        model.setId("deepseek-flash");
+        model.setUpstreamModel(null);
+
+        AtomicReference<String> seenModelId = new AtomicReference<>();
+        adapter(REPLY, new AtomicReference<>(), seenModelId).run(context("x"), new Sink());
+
+        assertThat(seenModelId.get()).isEqualTo("deepseek-flash");
     }
 
     // ------------------------------------------------------------ 纯解析

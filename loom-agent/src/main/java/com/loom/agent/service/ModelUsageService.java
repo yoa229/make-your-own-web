@@ -182,6 +182,10 @@ public class ModelUsageService {
     /**
      * 当前用户在所有可见模型上的用量视图。
      *
+     * <p>入参是<b>该用户可见的全部模型</b>（平台 + 自己的），所以平台模型
+     * <b>即使一次都没跑过也会有一行</b>（{@code tokensUsed=0}）——
+     * 否则"平台还有 50 万免费额度"这件事在界面上永远看不见。
+     *
      * @param models 该用户可见的模型（平台 + 自己的），由 {@code CatalogService} 给出
      */
     public List<AgentDtos.UsageView> viewsFor(String userId, List<ModelDef> models) {
@@ -198,16 +202,52 @@ public class ModelUsageService {
     /**
      * 一个模型的用量视图。
      *
-     * <p>{@code unlimited=true} 的三种情况与 {@link #ensureQuota} 保持一致：
-     * 用户自建模型、模型归调用者本人（自己出 Key）、额度配成负数。
+     * <h3>★ 归属看 {@code category}，不看 {@code unlimited}</h3>
+     * {@code unlimited=true} 有四种来源，{@code unlimitedReason} 说明了是哪一种 ——
+     * 它<b>不等于</b>"这是我的模型"：
+     * <table border="1">
+     *   <caption>四种组合</caption>
+     *   <tr><th>category</th><th>owner</th><th>unlimited</th><th>reason</th><th>额度</th></tr>
+     *   <tr><td>user</td><td>我</td><td>true</td><td>user_model</td><td>null</td></tr>
+     *   <tr><td>system</td><td>我</td><td>true</td><td>model_owner</td><td><b>照常回填</b></td></tr>
+     *   <tr><td>system</td><td>别人</td><td>false</td><td>null</td><td>照常回填</td></tr>
+     *   <tr><td>system</td><td>别人，但额度配成负数</td><td>true</td><td>byok</td><td>null</td></tr>
+     * </table>
+     *
+     * <p>第二行是缺陷 2 的修复点：平台模型的所有者是管理员时，
+     * 以前返回 {@code quotaTokens=null}，前端只能按"不限额度"把它标成"我的"，
+     * 于是平台那 50 万免费额度在界面上完全消失。现在额度<b>照常回填</b>，
+     * 界面按 {@code category} 把它放进「平台模型」区，再按 {@code unlimited}
+     * 只把进度条藏起来。
+     *
+     * <p>{@code hasApiKey} 原样带出来：平台模型没配 Key 时它只能用来看，
+     * 一跑就报 {@code 60001}，设置页要能提前说清楚。
      */
     private AgentDtos.UsageView view(String userId, ModelDef model, long used, long quota) {
-        if (!model.isPlatform() || quota < 0 || ownsModel(userId, model)) {
-            // 自己出 Key、自己付费（或运维把额度配成负数 = 不限）：平台不设限
-            return new AgentDtos.UsageView(model.getId(), model.getName(), used, null, null, true);
+        String category = model.isPlatform()
+                ? ModelDef.CATEGORY_SYSTEM : ModelDef.CATEGORY_USER;
+        boolean hasApiKey = model.hasApiKey();
+        long remaining = Math.max(0L, quota - used);
+
+        if (!model.isPlatform()) {
+            // 自建模型：自己出 Key、自己付费，平台没有"额度"这回事
+            return new AgentDtos.UsageView(model.getId(), model.getName(), category,
+                    hasApiKey, used, null, null, true, AgentDtos.UsageView.REASON_USER_MODEL);
         }
-        return new AgentDtos.UsageView(model.getId(), model.getName(), used,
-                quota, Math.max(0L, quota - used), false);
+        if (quota < 0) {
+            // 运维把额度关掉了（负数 = 全平台不限），平台模型上也没有具体数字可显示
+            return new AgentDtos.UsageView(model.getId(), model.getName(), category,
+                    hasApiKey, used, null, null, true, AgentDtos.UsageView.REASON_BYOK);
+        }
+        if (ownsModel(userId, model)) {
+            // 平台模型的 Key 是调用者自己出的：不限额，但额度仍要显示出来
+            // （"系统模型 · 你是所有者，不限额" —— 而不是把它标成"我的模型"）
+            return new AgentDtos.UsageView(model.getId(), model.getName(), category,
+                    hasApiKey, used, quota, remaining, true,
+                    AgentDtos.UsageView.REASON_MODEL_OWNER);
+        }
+        return new AgentDtos.UsageView(model.getId(), model.getName(), category,
+                hasApiKey, used, quota, remaining, false, null);
     }
 
     /** 一次把该用户的全部账本读出来，避免按模型 N 次查询 */

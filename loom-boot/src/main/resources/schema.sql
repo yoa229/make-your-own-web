@@ -11,6 +11,11 @@
 --      这样 H2 跑测试时 schema 可以完全复用
 --
 --  增量变更（CREATE TABLE IF NOT EXISTS 不会改已有表，老库需手工执行一次）：
+--    v0.6 模型拆出「上游模型名」（显示名自动生成的 id 不能再当上游 model 用）：
+--      ALTER TABLE models ADD COLUMN upstream_model VARCHAR(120) NULL
+--        COMMENT '上游模型名（发给模型厂商的 model 参数），如 deepseek-chat；为空时回退到 id';
+--      <b>无需手工执行</b>：启动时的 ModelsUpstreamModelMigration 会自动补列，
+--      并只在"刚补上这一列"的那一次把 upstream_model 回填成 id（幂等，不覆盖已有值）。
 --    v0.5 可调业务参数入库（额度 / 超时 / 上限，不再放 application.yml）：
 --      新增 app_settings 表 —— 本文件后面就有 CREATE TABLE IF NOT EXISTS，
 --      老库启动时会自动建好，<b>无需手工执行</b>；缺的默认值由启动时的
@@ -118,10 +123,16 @@ CREATE TABLE IF NOT EXISTS engines (
 --     category='user'   → 用户自建模型：只有 owner_id 本人可见可用，自己填 base_url + Key
 --   ★ 判断"是不是平台模型"只看 category，不要再看 owner_id IS NULL。
 --   Key 一律存在 api_key_cipher（AES-256-GCM），没有「按供应商配 Key」的第二张表。
+-- ★ 两个"名字"的职责严格分开（v0.6 起）：
+--     id              = 站内标识，新建用户模型时不填就按显示名 slug 化生成（如「我的 DeepSeek」→ my-deepseek）
+--     upstream_model  = 发给模型厂商的 model 参数，必须和厂商文档一致（如 deepseek-chat）；
+--                       为空时回退到 id（老数据的兼容路径）
+--   把两者混成一个字段是线上真实故障的来源：显示名生成的 id 发给上游必然 400。
 -- 协议可以多个（DeepSeek 同时支持 OpenAI 与 Anthropic），与引擎的 protocols 求交集即兼容；
 -- 真正发请求时取「引擎协议顺序 ∩ 模型协议」的第一项。
 CREATE TABLE IF NOT EXISTS models (
-    id               VARCHAR(64)  NOT NULL COMMENT '模型 id：必须是上游 API 认的模型名',
+    id               VARCHAR(64)  NOT NULL COMMENT '模型 id：站内唯一标识（新建时不填则按显示名生成）',
+    upstream_model   VARCHAR(120) NULL COMMENT '上游模型名（发给模型厂商的 model 参数），如 deepseek-chat；为空时回退到 id',
     owner_id         VARCHAR(32)  NULL COMMENT '平台模型=创建它的管理员 id；用户模型=该用户 id',
     category         VARCHAR(16)  NOT NULL DEFAULT 'system' COMMENT 'system=平台模型 / user=用户自建',
     name             VARCHAR(80)  NOT NULL COMMENT '展示名',

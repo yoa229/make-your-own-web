@@ -148,7 +148,7 @@ const emptyHint = computed(() => {
       </div>
       <div class="center-side">
         <span class="center-rule" />
-        <p>公开站点由创作者主动发布。私有站点不会出现在这里，只有所有者登录后才能预览。</p>
+        <p>公开站点由创作者主动发布。私有站点不会出现在这里，只有站点作者登录后才能预览。</p>
         <div class="center-count"><b>{{ count }}</b><span>个公开网站</span></div>
       </div>
     </header>
@@ -212,7 +212,7 @@ const emptyHint = computed(() => {
 
     <footer class="center-footer">
       <span>织站 / 网站中心</span>
-      <p>只收录公开的站点。私有站点不会出现在这里，只有所有者登录后才能预览。</p>
+      <p>只收录公开的站点。私有站点不会出现在这里，只有站点作者登录后才能预览。</p>
       <RouterLink v-if="!app.state.user" to="/login">也想造一个 <ArrowUpRight :size="14" /></RouterLink>
       <RouterLink v-else to="/">回到工作台 <ArrowUpRight :size="14" /></RouterLink>
     </footer>

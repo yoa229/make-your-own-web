@@ -93,7 +93,9 @@ public interface ModelClient {
      * {@code ChatRequest} 就够了，不需要伪造一套配置。
      *
      * @param provider              供应商标签（只用于日志，不参与路由）
-     * @param modelId               模型 id（就是发上游的 model 名）
+     * @param modelId               <b>上游模型名</b>（请求体里的 {@code model} 参数），
+     *                              来自 {@code ModelDef.effectiveUpstreamModel()}，
+     *                              <b>不是</b>站内标识 {@code ModelDef.id}
      * @param protocol              协议
      * @param baseUrl               已经解析好的 API 根地址（模型自带 base_url，或按供应商兜底）
      * @param system                系统提示词

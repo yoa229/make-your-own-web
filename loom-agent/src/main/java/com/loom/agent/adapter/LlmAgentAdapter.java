@@ -139,9 +139,17 @@ public class LlmAgentAdapter implements AgentAdapter {
         List<ModelClient.Message> messages = buildMessages(context, existing);
         int maxOutputTokens = Math.max(1024, resolveMaxOutputTokens(context.model()));
 
+        // ★ 请求体里的 model 必须是"上游模型名"，不是站内标识。
+        //   用户新建模型时 id 由显示名自动生成（「我的 DeepSeek」→ deepseek），
+        //   把这个 id 发给厂商只会得到 400；上游模型名为空时才回退到 id（老数据）。
+        String upstreamModel = context.model().effectiveUpstreamModel();
+        // 显示名与上游模型名一起打：排错时一眼能看出"界面上的这个名字，实际发的是哪个 model"
+        log.info("[agent] 调用模型：显示名「{}」→ 上游 model={}（base_url={}, protocol={}）",
+                context.model().getName(), upstreamModel, baseUrl, protocol);
+
         ModelClient.ChatRequest request = new ModelClient.ChatRequest(
                 context.model().getProvider(),
-                context.model().getId(),
+                upstreamModel,
                 ModelClient.Protocol.parse(protocol),
                 baseUrl,
                 systemPrompt(context),

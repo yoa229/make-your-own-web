@@ -13,7 +13,7 @@ import java.nio.file.Path;
  *
  * <h3>为什么要有这个东西</h3>
  * 光靠命令行参数不够 —— {@code --tools} 管的是<b>内置工具</b>白名单，
- * {@code --permission-mode dontAsk} 管的是"要不要停下来问人"。
+ * {@code --permission-mode acceptEdits} 决定"不问人、直接改"，而"站外写入被拒"靠的是 cwd 就是站点目录这一个事实。
  * 真正把"能干什么"钉死的是一份可被审计的配置：所以平台自己生成 settings，
  * 把工具禁用清单写进去，再把<b>文件路径</b>通过 {@code {settings}} 占位符交给 harness。
  *
@@ -28,8 +28,8 @@ import java.nio.file.Path;
  *   <li>{@code permissions.deny} 写<b>工具名</b>：实测把 {@code Write} 写进 deny 之后，
  *       进程内部的工具清单里就真的没有 Write 了（模型自己说"没有 Write 工具"）。
  *       这是 {@code --tools} 之外的第二把锁，防的是有人只改了命令没改白名单。</li>
- *   <li>{@code defaultMode: dontAsk}：同样是第二把锁 —— 就算命令里漏了
- *       {@code --permission-mode dontAsk}，也不能变成"停下来等人点允许"。</li>
+ *   <li>{@code defaultMode: acceptEdits}：与命令行一致地"不问人、直接改" —— 就算命令里漏了
+ *       {@code --permission-mode acceptEdits}，也不会退化成"停下来等人点允许"（那会挂住无头进程）。</li>
  *   <li><b>不写</b>路径规则：{@code Write(//C:/…)}, {@code Write(**)}, {@code Write(**\/*.txt)}
  *       这些写法逐个试过，<b>一条都没生效</b>（工作目录里该写的照样写成，站外该拒的照样拒
  *       —— 那是 {@code dontAsk} 在工作，不是规则在工作）。所以这里不放路径规则，
@@ -54,7 +54,7 @@ public final class HarnessSandbox {
     static final String SETTINGS_JSON = """
             {
               "permissions": {
-                "defaultMode": "dontAsk",
+                "defaultMode": "acceptEdits",
                 "deny": [
                   "Bash",
                   "BashOutput",

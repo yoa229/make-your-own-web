@@ -73,6 +73,19 @@ const currentAgent = computed(() =>
 const agentUnavailable = computed(() => !!currentAgent.value && !app.isEngineAvailable(currentAgent.value));
 const modelName = computed(() => app.modelName(session.value?.modelId));
 /**
+ * 这一轮用的模型（从目录里取，拿不到就是 null）。
+ *
+ * <p>用它判断"这个模型现在能不能跑"：平台模型没配 Key 时，用户改不了、
+ * 发送只会拿到 {@code 60001} —— 那就不该让他白写一段话再看到报错。
+ */
+const currentModel = computed(
+  () => app.models.value.find((m) => m.id === session.value?.modelId) ?? null
+);
+/** 模型没配 Key：这一轮一定发不出去 */
+const modelUnusable = computed(() => !!currentModel.value && !app.isModelUsable(currentModel.value));
+/** 平台模型没 Key 时用户帮不上忙，只有管理员能填 */
+const modelUnusableIsPlatform = computed(() => app.isSystemModel(currentModel.value));
+/**
  * 还没有任何产物：建站时后端不生成初始页面，`public/` 是空的，
  * 这时预览地址一定 404 —— 显示空状态，别让用户看见破图。
  */
@@ -90,24 +103,40 @@ const showPreview = computed(() => !emptySite.value && !isBlocked.value);
 /**
  * 当前会话模型还剩多少平台额度（`GET /api/users/me/usage`）。
  *
- * <p>拿不到（接口没就绪 / 自建模型 / 不限额）时一律不提示：
+ * <p>拿不到（接口没就绪 / 这是我的模型 / 不限额）时一律不提示：
  * 这里是辅助提醒，额度判定仍然只信后端。
  */
 const modelUsage = computed(() => app.usageOf(session.value?.modelId));
+/**
+ * 有具体额度数字可显示（平台模型且额度没被关掉）。
+ *
+ * <p>`quotaTokens` / `remainingTokens` 是可空的：我的模型、以及"额度被运维关掉"
+ * 这两种情况都是 null。下面几处算术必须先过这一关，否则模板/计算里就是 null 参与运算。
+ */
+const usageHasQuota = computed(() => {
+  const u = modelUsage.value;
+  return !!u && u.quotaTokens != null && u.quotaTokens > 0 && u.remainingTokens != null;
+});
 /** 剩余额度低于 20% 时提示一句，不弹窗打断 */
 const quotaLow = computed(() => {
   const u = modelUsage.value;
-  if (!u || u.unlimited || !u.quotaTokens) return false;
+  if (!u || u.unlimited || !usageHasQuota.value || !u.quotaTokens || u.remainingTokens == null) {
+    return false;
+  }
   return u.remainingTokens / u.quotaTokens < 0.2;
 });
 const quotaRemainPct = computed(() => {
   const u = modelUsage.value;
-  if (!u || !u.quotaTokens) return 0;
+  if (!u || !usageHasQuota.value || !u.quotaTokens || u.remainingTokens == null) return 0;
   return Math.max(0, Math.round((u.remainingTokens / u.quotaTokens) * 100));
 });
 const quotaTitle = computed(() => {
   const u = modelUsage.value;
   if (!u) return "";
+  if (u.quotaTokens == null || u.remainingTokens == null) {
+    // 我的模型 / 平台没设额度：没有数字可报，说清"不受平台额度限制"就够了
+    return "这个模型不受平台额度限制（用你自己的 Key）";
+  }
   return `剩余 ${u.remainingTokens.toLocaleString()} / 额度 ${u.quotaTokens.toLocaleString()} tokens`;
 });
 
@@ -188,6 +217,14 @@ function scrollBottom() {
 async function send(text?: string) {
   const content = (text ?? input.value).trim();
   if (!content || sending.value || !session.value) return;
+  // 模型没配 Key 时直接不发：按钮已置灰，但 Ctrl+Enter 也走这里，必须同一道闸
+  if (modelUnusable.value) {
+    errorText.value = `模型「${modelName.value}」还没有配置 Key，这一轮发不出去。`
+      + (modelUnusableIsPlatform.value
+        ? "它是平台模型，需要管理员在管理台填写（或部署时用 LOOM_PLATFORM_API_KEY 注入）。"
+        : "请到设置页把它自己的 Key 填上。");
+    return;
+  }
   if (!text) input.value = "";
   pendingUser.value = content;
   live.value = { content: "", events: [] };
@@ -469,8 +506,12 @@ function toolIcon(kind: string) {
             </div>
             <button
               class="send-button"
-              :disabled="!input.trim() || sending || agentUnavailable"
-              :title="agentUnavailable ? '这个引擎的 harness 没装在这台服务器上' : ''"
+              :disabled="!input.trim() || sending || agentUnavailable || modelUnusable"
+              :title="agentUnavailable
+                ? '这个引擎的 harness 没装在这台服务器上'
+                : modelUnusable
+                  ? app.modelUnusableHint(currentModel)
+                  : ''"
               aria-label="发送"
               @click="send()"
             >
@@ -480,6 +521,15 @@ function toolIcon(kind: string) {
           </div>
           <p v-if="agentUnavailable" class="muted small">
             引擎「{{ agentName }}」的 harness 还没装在这台服务器上，这一轮发不出去。请联系管理员安装，或换一个引擎。
+          </p>
+          <!--
+            模型没配 Key：这一轮一定发不出去（后端会回 60001）。
+            平台模型的 Key 由管理员填，把"找谁"写清楚，别让用户白试。
+          -->
+          <p v-if="modelUnusable" class="form-error">
+            模型「{{ modelName }}」还没有配置 Key，这一轮发不出去。
+            <template v-if="modelUnusableIsPlatform">它是平台模型，需要管理员在管理台填写（或用 <code>LOOM_PLATFORM_API_KEY</code> 部署时注入）。</template>
+            <template v-else>请到设置页把它自己的 Key 填上。</template>
           </p>
         </div>
       </section>

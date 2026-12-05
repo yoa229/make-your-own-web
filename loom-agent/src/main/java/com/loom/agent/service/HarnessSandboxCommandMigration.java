@@ -38,14 +38,37 @@ public class HarnessSandboxCommandMigration implements ApplicationRunner {
      *
      * <p>升级目标统一来自 {@link CatalogService#defaultEngines()}，
      * 这样"默认值"只有一个出处，不会两处各写一份然后慢慢跑偏。
+     *
+     * <h3>为什么要把 {@code dontAsk} 的版本也列进来</h3>
+     * 曾经有一版默认值用了 {@code --permission-mode dontAsk}，理由是"不弹窗即拒绝，更安全"。
+     * 实测（claude-code 2.1.201）证明<b>那个理由不成立、而且后果是致命的</b>：
+     * <pre>
+     *   模式                           目录内写   目录外写
+     *   dontAsk                         ❌ 拒绝    ❌ 拒绝   ← 连自己站点都写不了
+     *   acceptEdits                     ✅         ❌ 拒绝   ← 要的就是这个
+     *   dontAsk + --allowedTools        ✅        ⚠️ 也写了（隔离被拆开）
+     * </pre>
+     * {@code dontAsk} 会拒掉<b>所有</b>写操作，于是 harness 一个文件都写不出来，
+     * 最后报"运行结束但没有改动任何文件"。真正拦住站外写入的是
+     * <b>cwd 就是站点目录</b>这两件事的组合：{@code acceptEdits} + 站点目录做工作目录。
+     * 所以历史上那两版 {@code dontAsk} 必须能被这条迁移识别并升上来，
+     * 否则已经部署过的环境会一直卡在"写不出文件"。
      */
     private static final Map<String, List<String>> LEGACY_DEFAULTS = Map.of(
             "claude-code", List.of(
+                    // v1：最初的版本，没有任何收紧参数
                     "claude -p --output-format stream-json --verbose --permission-mode acceptEdits",
-                    // 收紧后、还没加 --effort 的那一版：默认 effort 会让一次运行跑到 5 分钟
-                    // （实测 302 秒、思考 23 万字）。加上 --effort medium 后明显变快。
+                    // v2：收紧后、还没加 --effort 的那一版（dontAsk 写不出文件，见上面的说明）
                     "claude -p --output-format stream-json --verbose "
                             + "--tools \"Read,Write,Edit,Glob,Grep\" --permission-mode dontAsk "
+                            + "--strict-mcp-config --settings {settings}",
+                    // v3：dontAsk + --effort medium（本次修的就是它）
+                    "claude -p --output-format stream-json --verbose --effort medium "
+                            + "--tools \"Read,Write,Edit,Glob,Grep\" --permission-mode dontAsk "
+                            + "--strict-mcp-config --settings {settings}",
+                    // v4：acceptEdits 但还没加 --effort（上一版收紧值，保留以覆盖中间态环境）
+                    "claude -p --output-format stream-json --verbose "
+                            + "--tools \"Read,Write,Edit,Glob,Grep\" --permission-mode acceptEdits "
                             + "--strict-mcp-config --settings {settings}"),
             "dsh", List.of(
                     "dsh --profile headless"));

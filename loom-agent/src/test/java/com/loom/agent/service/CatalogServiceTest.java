@@ -69,16 +69,21 @@ class CatalogServiceTest {
 
         AgentDef claude = catalog.requireAgent("claude-code");
         assertThat(claude.getKind()).isEqualTo(AgentDef.KIND_CLI);
-        // ★ 收紧后的形态：只给文件工具（没有 Bash）、不弹窗即拒绝、不加载用户级 MCP、
+        // ★ 收紧后的形态：只给文件工具（没有 Bash）、不问人直接改、不加载用户级 MCP、
         //   受限权限设置由平台每轮下发（{settings} = 平台生成的临时 JSON 的路径）
+        //
+        //   为什么是 acceptEdits 而不是 dontAsk：实测（claude-code 2.1.201）
+        //   dontAsk 会拒掉**所有**写操作 —— 连站点目录里都写不了，结果就是
+        //   "harness 运行结束但没有改动任何文件"。acceptEdits 在站点目录内放行、
+        //   对目录外照样拒绝（因为 cwd 就是站点目录），这才是想要的行为。
         assertThat(claude.getCommand())
                 .contains("claude -p")
                 .contains("--output-format stream-json")
                 .contains("--tools \"Read,Write,Edit,Glob,Grep\"")
-                .contains("--permission-mode dontAsk")
+                .contains("--permission-mode acceptEdits")
                 .contains("--strict-mcp-config")
                 .contains("--settings {settings}")
-                .doesNotContain("acceptEdits")
+                .doesNotContain("dontAsk")
                 .doesNotContain("bypassPermissions");
 
         AgentDef direct = catalog.requireAgent("api-direct");
