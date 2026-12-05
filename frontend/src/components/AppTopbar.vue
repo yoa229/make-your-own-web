@@ -19,9 +19,11 @@ const title = computed(() => {
   return "工作台";
 });
 
-const used = computed(() => app.quota.value?.usedTokens ?? 0);
-const free = computed(() => app.quota.value?.freeTokens ?? 500000);
-const pct = computed(() => Math.min(100, Math.round((used.value / Math.max(1, free.value)) * 100)));
+/** 位置数字全部来自 `/api/users/me/quota` */
+const used = computed(() => app.sitesUsed.value);
+const limit = computed(() => app.siteLimit.value);
+const slotsLeft = computed(() => app.slotsLeft.value);
+const pct = computed(() => Math.min(100, Math.round((used.value / Math.max(1, limit.value)) * 100)));
 </script>
 
 <template>
@@ -39,12 +41,12 @@ const pct = computed(() => Math.min(100, Math.round((used.value / Math.max(1, fr
         <span>搜索站点、会话</span>
         <kbd><Command :size="11" /> K</kbd>
       </button>
-      <div class="token-pill" :title="`平台免费额度剩余 ${free - used} tokens`">
-        <span>免费额度</span>
-        <b>{{ pct }}%</b>
+      <div class="token-pill" :title="`站点位置还剩 ${slotsLeft} 个`">
+        <span>站点位置</span>
+        <b>{{ used }}/{{ limit }}</b>
         <i :style="{ width: pct + '%' }" />
       </div>
-      <button class="icon-button" aria-label="通知" @click="app.notify('还没有新通知。')">
+      <button class="icon-button" aria-label="通知" @click="app.notify('通知还没有接上后端，先不编一个未读数。')">
         <Bell :size="18" />
       </button>
       <div class="user-menu">
@@ -54,7 +56,7 @@ const pct = computed(() => Math.min(100, Math.round((used.value / Math.max(1, fr
         </button>
         <div v-if="menuOpen" class="user-pop">
           <div class="user-pop-head">
-            <b>{{ app.state.user?.name }}</b>
+            <b>{{ app.state.user?.nickname }}</b>
             <small>{{ app.state.user?.email }}</small>
           </div>
           <RouterLink to="/settings" @click="menuOpen = false">设置</RouterLink>

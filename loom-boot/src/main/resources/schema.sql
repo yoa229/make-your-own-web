@@ -1,0 +1,239 @@
+-- ===========================================================================
+--  织站 / Loom —— MySQL 表结构（库名 loom，utf8mb4）
+--
+--  设计说明：
+--   1. 全部用 CREATE TABLE IF NOT EXISTS，可重复执行（Spring 每次启动跑一遍）
+--   2. 主键统一 VARCHAR，沿用业务 id 前缀（u_ / site_ / ses_ / ...），便于排查
+--   3. 不使用外键约束：删除/下线是业务状态机的事，外键会挡住中间态；
+--      引用完整性由服务层保证
+--   4. 时间统一 DATETIME(3)，与 Java 侧 Instant 通过 UTC 存储
+--   5. messages.events 存 JSON 字符串（TEXT），不用 MySQL 的 JSON 类型，
+--      这样 H2 跑测试时 schema 可以完全复用
+--
+--  增量变更（CREATE TABLE IF NOT EXISTS 不会改已有表，老库需手工执行一次）：
+--    v0.5 可调业务参数入库（额度 / 超时 / 上限，不再放 application.yml）：
+--      新增 app_settings 表 —— 本文件后面就有 CREATE TABLE IF NOT EXISTS，
+--      老库启动时会自动建好，<b>无需手工执行</b>；缺的默认值由启动时的
+--      SettingsService.seedMissing() 补齐（只补缺、不覆盖）。
+--    v0.4 下线原因 + 重新上线申请：
+--      ALTER TABLE sites
+--        ADD COLUMN offline_reason        VARCHAR(255) NULL COMMENT '被管理员下线时填写的原因',
+--        ADD COLUMN offline_at            DATETIME(3)  NULL COMMENT '被下线的时间',
+--        ADD COLUMN republish_requested_at DATETIME(3) NULL COMMENT '申请重新上线的时间；非 NULL 表示待审核',
+--        ADD COLUMN republish_note        VARCHAR(255) NULL COMMENT '申请时的说明',
+--        ADD KEY idx_sites_republish (republish_requested_at);
+-- ===========================================================================
+
+-- ---------------------------------------------------------------- 用户
+-- 两个"名字"的职责严格分开：
+--   nickname = 昵称 / 显示名（给人看的，可改，不唯一）
+--   username = 账号标识（展示用，可空，<b>不是</b>唯一键；登录只认 email）
+CREATE TABLE IF NOT EXISTS users (
+    id              VARCHAR(32)  NOT NULL COMMENT '用户 id',
+    email           VARCHAR(160) NOT NULL COMMENT '登录邮箱（小写归一化），唯一键',
+    password_hash   VARCHAR(100) NOT NULL COMMENT 'BCrypt hash',
+    nickname        VARCHAR(60)  NOT NULL COMMENT '昵称 / 显示名',
+    username        VARCHAR(60)  NULL COMMENT '账号标识（可空，不是唯一键，仅供展示）',
+    initial         VARCHAR(4)   NULL COMMENT '头像首字',
+    role            VARCHAR(16)  NOT NULL DEFAULT 'USER' COMMENT 'USER / ADMIN',
+    site_limit      INT          NOT NULL DEFAULT 2 COMMENT '★ 站点数量上限（数据库存储值）',
+    suspended       TINYINT(1)   NOT NULL DEFAULT 0 COMMENT '是否被封禁',
+    session_version INT          NOT NULL DEFAULT 0 COMMENT '会话版本，递增即强制下线',
+    created_at      DATETIME(3)  NOT NULL,
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_users_email (email)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COMMENT '用户';
+
+-- ---------------------------------------------------------------- 气质分类
+-- 分类是数据而不是枚举：平台内置若干（owner_id 为 NULL），用户也可以自己建（owner_id 非空）
+CREATE TABLE IF NOT EXISTS categories (
+    id         VARCHAR(32)  NOT NULL,
+    label      VARCHAR(40)  NOT NULL COMMENT '展示名，例如「生活方式」',
+    sort_order INT          NOT NULL DEFAULT 0 COMMENT '排序，小的在前',
+    builtin    TINYINT(1)   NOT NULL DEFAULT 0 COMMENT '是否平台内置',
+    owner_id   VARCHAR(32)  NULL COMMENT 'NULL = 公共分类；非空 = 该用户私有',
+    created_at DATETIME(3)  NOT NULL,
+    PRIMARY KEY (id),
+    KEY idx_categories_owner (owner_id),
+    UNIQUE KEY uk_categories_owner_label (owner_id, label)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COMMENT '站点气质分类';
+
+-- ---------------------------------------------------------------- 站点
+CREATE TABLE IF NOT EXISTS sites (
+    id              VARCHAR(32)  NOT NULL,
+    owner_id        VARCHAR(32)  NOT NULL,
+    name            VARCHAR(80)  NOT NULL,
+    slug            VARCHAR(80)  NOT NULL COMMENT '公开网址路径 /s/{slug}/',
+    tagline         VARCHAR(160) NULL COMMENT '一句话简介：建站时留空，由用户或真实模型填写',
+    description     VARCHAR(500) NULL COMMENT '用户建站时填的那句话',
+    category        VARCHAR(40)  NULL COMMENT '分类 label，对应 categories.label',
+    status          VARCHAR(16)  NOT NULL COMMENT 'DRAFT/READY/PUBLISHED/BLOCKED/DELETED',
+    auto_publish    TINYINT(1)   NOT NULL DEFAULT 0 COMMENT '首轮运行完成后是否自动发布',
+    main_session_id VARCHAR(32)  NULL,
+    deploy_version  INT          NOT NULL DEFAULT 0,
+    visits          BIGINT       NOT NULL DEFAULT 0,
+    created_at      DATETIME(3)  NOT NULL,
+    updated_at      DATETIME(3)  NOT NULL,
+    published_at    DATETIME(3)  NULL,
+    deleted_at      DATETIME(3)  NULL COMMENT '软删除标记；非 NULL 即释放配额',
+    offline_reason  VARCHAR(255) NULL COMMENT '被管理员下线时填写的原因（站点详情里展示给作者）',
+    offline_at      DATETIME(3)  NULL COMMENT '被下线的时间',
+    republish_requested_at DATETIME(3) NULL COMMENT '作者申请重新上线的时间；非 NULL 表示待管理员审核',
+    republish_note  VARCHAR(255) NULL COMMENT '作者申请重新上线时的说明',
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_sites_slug (slug),
+    KEY idx_sites_owner (owner_id),
+    KEY idx_sites_status (status),
+    KEY idx_sites_republish (republish_requested_at)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COMMENT '站点';
+
+-- ---------------------------------------------------------------- 引擎（harness）
+-- 引擎只声明它支持哪些协议，不再维护模型白名单
+CREATE TABLE IF NOT EXISTS engines (
+    id           VARCHAR(64)  NOT NULL,
+    name         VARCHAR(80)  NOT NULL,
+    vendor       VARCHAR(80)  NULL,
+    version      VARCHAR(32)  NULL,
+    description  VARCHAR(500) NULL,
+    accent       VARCHAR(16)  NULL,
+    protocols    VARCHAR(64)  NOT NULL COMMENT '逗号分隔：OPENAI,ANTHROPIC',
+    capabilities VARCHAR(120) NULL COMMENT '逗号分隔：long_task,tools,vision',
+    enabled      TINYINT(1)   NOT NULL DEFAULT 1,
+    sort_order   INT          NOT NULL DEFAULT 0,
+    created_at   DATETIME(3)  NOT NULL,
+    updated_at   DATETIME(3)  NOT NULL,
+    PRIMARY KEY (id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COMMENT '引擎 / Agent 定义';
+
+-- ---------------------------------------------------------------- 模型
+-- ★ 一个模型条目 = 名字 + 协议 + base_url + api_key + 属性，自包含。
+--   平台模型与用户自建模型完全同构，区别由 category 表达：
+--     category='system' → 平台模型：所有人可见，只有管理员能改，平台出 Key；
+--                         owner_id 记<b>创建它的管理员 id</b>（不再是 NULL）
+--     category='user'   → 用户自建模型：只有 owner_id 本人可见可用，自己填 base_url + Key
+--   ★ 判断"是不是平台模型"只看 category，不要再看 owner_id IS NULL。
+--   Key 一律存在 api_key_cipher（AES-256-GCM），没有「按供应商配 Key」的第二张表。
+-- 协议可以多个（DeepSeek 同时支持 OpenAI 与 Anthropic），与引擎的 protocols 求交集即兼容；
+-- 真正发请求时取「引擎协议顺序 ∩ 模型协议」的第一项。
+CREATE TABLE IF NOT EXISTS models (
+    id               VARCHAR(64)  NOT NULL COMMENT '模型 id：必须是上游 API 认的模型名',
+    owner_id         VARCHAR(32)  NULL COMMENT '平台模型=创建它的管理员 id；用户模型=该用户 id',
+    category         VARCHAR(16)  NOT NULL DEFAULT 'system' COMMENT 'system=平台模型 / user=用户自建',
+    name             VARCHAR(80)  NOT NULL COMMENT '展示名',
+    provider         VARCHAR(24)  NULL COMMENT '供应商，仅用于展示与 base_url 兜底',
+    protocols        VARCHAR(64)  NOT NULL COMMENT '逗号分隔：OPENAI,ANTHROPIC',
+    base_url         VARCHAR(255) NULL COMMENT 'API 根地址；为空时按 provider 取默认值',
+    api_key_cipher   VARCHAR(1024) NULL COMMENT 'API Key 的 AES-256-GCM 密文；NULL = 未配置',
+    context_window   INT          NULL COMMENT '上下文窗口 token 数；NULL = 未填写',
+    max_output_tokens INT         NULL,
+    supports_vision  TINYINT(1)   NOT NULL DEFAULT 0,
+    note             VARCHAR(255) NULL,
+    enabled          TINYINT(1)   NOT NULL DEFAULT 1,
+    sort_order       INT          NOT NULL DEFAULT 0,
+    created_at       DATETIME(3)  NOT NULL,
+    updated_at       DATETIME(3)  NOT NULL,
+    PRIMARY KEY (id),
+    KEY idx_models_owner (owner_id),
+    KEY idx_models_category (category)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COMMENT '模型（平台 + 用户自建，自带 base_url 与 Key）';
+
+-- ---------------------------------------------------------------- 用量 / 额度
+-- ★ 额度与「用户 + 模型」绑定：一行 = 一个用户在一个模型上的累计 token 用量。
+--   只有 category='system' 的平台模型消耗平台免费额度
+--   （设置项 free-token-quota，在 app_settings 表里，默认 500000）；
+--   用户自建模型自己出 Key，不受限。
+--   tokens_used 只用 UPDATE ... SET tokens_used = tokens_used + ? 原子累加。
+CREATE TABLE IF NOT EXISTS model_usage (
+    id           VARCHAR(32) NOT NULL,
+    user_id      VARCHAR(32) NOT NULL COMMENT '用户 id',
+    model_id     VARCHAR(64) NOT NULL COMMENT '模型 id',
+    tokens_used  BIGINT      NOT NULL DEFAULT 0 COMMENT '累计消耗 token',
+    last_used_at DATETIME(3) NULL COMMENT '最近一次消耗时间',
+    created_at   DATETIME(3) NOT NULL,
+    updated_at   DATETIME(3) NOT NULL,
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_model_usage_user_model (user_id, model_id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COMMENT '用户在某模型上的 token 用量（平台免费额度）';
+
+-- ---------------------------------------------------------------- 会话
+CREATE TABLE IF NOT EXISTS sessions (
+    id            VARCHAR(32)  NOT NULL,
+    site_id       VARCHAR(32)  NOT NULL,
+    owner_id      VARCHAR(32)  NOT NULL,
+    title         VARCHAR(120) NULL,
+    agent_id      VARCHAR(64)  NOT NULL COMMENT '引擎 id',
+    model_id      VARCHAR(64)  NOT NULL COMMENT '模型 id',
+    system_prompt TEXT         NULL,
+    status        VARCHAR(16)  NOT NULL COMMENT 'IDLE/RUNNING/DONE/ERROR',
+    tokens        INT          NOT NULL DEFAULT 0,
+    context_used  INT          NOT NULL DEFAULT 0,
+    created_at    DATETIME(3)  NOT NULL,
+    updated_at    DATETIME(3)  NOT NULL,
+    PRIMARY KEY (id),
+    KEY idx_sessions_site (site_id),
+    KEY idx_sessions_owner (owner_id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COMMENT '对话会话';
+
+-- ---------------------------------------------------------------- 消息
+CREATE TABLE IF NOT EXISTS messages (
+    id         VARCHAR(32) NOT NULL,
+    session_id VARCHAR(32) NOT NULL,
+    seq        INT         NOT NULL COMMENT '会话内自增序号',
+    role       VARCHAR(16) NOT NULL COMMENT 'user / assistant',
+    content    LONGTEXT    NULL,
+    events     TEXT        NULL COMMENT '工具事件 JSON 数组',
+    created_at DATETIME(3) NOT NULL,
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_messages_session_seq (session_id, seq),
+    KEY idx_messages_session (session_id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COMMENT '会话消息';
+
+-- ---------------------------------------------------------------- 部署记录
+CREATE TABLE IF NOT EXISTS deployments (
+    id          VARCHAR(32)  NOT NULL,
+    site_id     VARCHAR(32)  NOT NULL,
+    slug        VARCHAR(80)  NOT NULL,
+    version     INT          NOT NULL,
+    entry_path  VARCHAR(120) NULL,
+    url         VARCHAR(160) NULL,
+    status      VARCHAR(16)  NOT NULL COMMENT 'DEPLOYING / LIVE / FAILED / REMOVED',
+    files       INT          NOT NULL DEFAULT 0,
+    bytes       BIGINT       NOT NULL DEFAULT 0,
+    message     VARCHAR(500) NULL,
+    created_at  DATETIME(3)  NOT NULL,
+    finished_at DATETIME(3)  NULL,
+    PRIMARY KEY (id),
+    KEY idx_deployments_site (site_id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COMMENT '部署记录';
+
+-- ---------------------------------------------------------------- 可调业务参数
+-- ★ 额度 / 超时 / 上限这类"业务参数"存在这里，不再放 application.yml：
+--   管理员在后台改完立刻生效，不需要改配置文件 + 重启。
+--   yml 只留密钥（secret-key）、机器位置（data-dir / git-exe）、
+--   供应商兜底地址（loom.model.base-urls）、数据源与演示账号 —— 那些不是业务参数。
+-- ★ 键名与默认值的唯一来源是 com.loom.common.settings.AppSetting；
+--   启动时 SettingsService.seedMissing() 只补库里不存在的键，已存在的一律不动
+--   （与 engines / models 的种子同一套语义），所以管理员改过的值不会被重启冲掉。
+CREATE TABLE IF NOT EXISTS app_settings (
+    setting_key   VARCHAR(64)  NOT NULL COMMENT '设置项键名，例如 model.max-output-tokens',
+    setting_value VARCHAR(255) NOT NULL COMMENT '值（一律按字符串存，解析方式看 value_type）',
+    value_type    VARCHAR(16)  NOT NULL COMMENT 'INT / LONG / BOOLEAN / STRING',
+    description   VARCHAR(200) NULL COMMENT '给管理员看的说明',
+    updated_at    DATETIME(3)  NOT NULL COMMENT '最近一次更新时间',
+    PRIMARY KEY (setting_key)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COMMENT '可调业务参数（不含密钥）';
+
+-- ---------------------------------------------------------------- 审计
+CREATE TABLE IF NOT EXISTS audit_logs (
+    id           VARCHAR(32)  NOT NULL,
+    actor_id     VARCHAR(32)  NOT NULL,
+    actor_name   VARCHAR(60)  NULL,
+    action       VARCHAR(40)  NOT NULL COMMENT 'SUSPEND_USER/CREATE_ENGINE/...',
+    target_type  VARCHAR(16)  NOT NULL COMMENT 'USER/SITE/ENGINE/MODEL',
+    target_id    VARCHAR(64)  NULL,
+    target_label VARCHAR(80)  NULL,
+    reason       VARCHAR(255) NULL,
+    created_at   DATETIME(3)  NOT NULL,
+    PRIMARY KEY (id),
+    KEY idx_audit_created (created_at)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COMMENT '管理员操作审计（只追加）';

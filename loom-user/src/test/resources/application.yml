@@ -1,0 +1,46 @@
+# ===========================================================================
+#  loom-user 测试配置
+#
+#  1. 指向 loom_test 库（10 张表已经建好，测试<b>不</b>建表）
+#  2. 每个用例由 @Transactional 包住，结束自动回滚 → loom_test 里不会留数据
+#  3. instant / 枚举 / 驼峰映射与生产 application.yml 保持一致，
+#     否则"测试过了、上线炸了"
+# ===========================================================================
+spring:
+  datasource:
+    url: jdbc:mysql://localhost:3306/loom_test?useUnicode=true&characterEncoding=UTF-8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false
+    username: root
+    password: "1234"
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    hikari:
+      maximum-pool-size: 4
+      minimum-idle: 1
+      connection-timeout: 10000
+
+  # 表结构由迁移脚本维护，测试不执行 schema.sql
+  sql:
+    init:
+      mode: never
+
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+    log-impl: org.apache.ibatis.logging.slf4j.Slf4jImpl
+  global-config:
+    banner: false
+    db-config:
+      # 业务自己生成带前缀的 id（u_ / k_ / ...），不用自增
+      id-type: input
+
+loom:
+  # 只用来放 KeyCipher 的 .secret-key；测试里已经显式给了 secret-key，不会写盘
+  data-dir: ./target/loom-test-data
+  # 固定的 32 字节主密钥，保证同一轮测试里加密/解密一致，且不产生临时文件
+  secret-key: bG9vbS10ZXN0LXNlY3JldC1rZXktMzJieXRlcyEhISE=
+  git-exe: git
+  # 可调业务参数（免费额度 / 超时 / 站点上限）在 app_settings 表里，测试里走默认值 + 用例覆盖
+
+logging:
+  level:
+    root: WARN
+    com.loom: INFO

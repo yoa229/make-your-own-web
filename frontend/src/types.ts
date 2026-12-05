@@ -1,13 +1,43 @@
+/**
+ * v2 后端契约的镜像类型。
+ *
+ * 所有非 SSE 接口都包在统一响应信封里（`{code,message,data,traceId,timestamp}`），
+ * 这里声明的都是信封里的 `data` 部分 —— 拆壳由 `lib/api.ts` 统一负责。
+ */
+
+/**
+ * 站点状态机。PUBLISHED 就是「公开」，不再有独立的 visibility 字段。
+ *
+ * <p>注意：协议（protocols）与供应商（provider）<b>不在前端枚举</b> ——
+ * 协议取值来自 `GET /api/meta`，这里统一用 `string` 承载，
+ * 后端加一个协议，前端零改动。
+ */
+export type SiteStatus = "DRAFT" | "READY" | "PUBLISHED" | "BLOCKED" | "DELETED";
+
+/**
+ * 当前登录用户（后端 `UserView`）。
+ *
+ * <p>两个容易搞混的字段：`nickname` 是显示名（例如「林知夏」），
+ * `username` 是账号标识（例如「lin」，可能为 `null`）。
+ */
 export interface User {
   id: string;
-  name: string;
-  handle: string;
-  initial: string;
   email: string;
+  /** 昵称 / 显示名，例如「林知夏」 */
+  nickname: string;
+  /** 账号标识，例如「lin」；后端可能为 null */
+  username: string | null;
+  initial: string;
   role: "USER" | "ADMIN";
   siteLimit: number;
+  suspended: boolean;
 }
 
+/**
+ * 引擎（Agent）。不再挂「可用模型白名单」，改成声明支持的协议。
+ *
+ * <p>兼容性由协议推导：引擎的 `protocols` 与模型的 `protocols` 有交集就能搭配。
+ */
 export interface Agent {
   id: string;
   name: string;
@@ -15,58 +45,291 @@ export interface Agent {
   version: string;
   description: string;
   accent: string;
-  status: "ready" | "offline";
+  /** 支持的请求协议，例如 ["OPENAI","ANTHROPIC"] */
+  protocols: string[];
+  /** 该引擎能驱动的模型 id —— 后端推导出来的只读字段，不是配置 */
   models: string[];
-  strengths: string[];
+  capabilities: string[];
+  enabled: boolean;
 }
 
+/**
+ * 公开引擎（`GET /api/public/agents`，免登录）。
+ *
+ * <p>字段与 {@link Agent} 基本一致，差别只有两处：
+ * <ul>
+ *   <li><b>没有 `models`</b> —— 那是登录后按协议推导出来的只读字段，公开接口不下发；
+ *       这里标成可选，后端以后若补上（或给空数组）也不会让前端报错，前端不依赖它。</li>
+ *   <li><b>只含启用中的引擎</b>，顺序就是后端给的顺序，前端不再排序、不再过滤。</li>
+ * </ul>
+ * 未登录的落地页 / 登录页靠它显示真实引擎名；拿不到就整块不显示，不编一个引擎名出来。
+ * 它<b>不含</b>任何模型与 Key 信息 —— 公开接口也不该有。
+ */
+export interface PublicAgent {
+  id: string;
+  name: string;
+  vendor: string;
+  version: string;
+  description: string;
+  accent: string;
+  /** 支持的请求协议，例如 ["OPENAI","ANTHROPIC"] */
+  protocols: string[];
+  /** 公开接口可能不下发（或给空数组）；前端不用这个字段 */
+  models?: string[];
+  capabilities: string[];
+  /** 公开列表里的引擎都是启用中的；后端若带上 enabled 也认 */
+  enabled?: boolean;
+}
+
+/**
+ * 模型归属。
+ *
+ * <p>`system` = 平台模型（所有人可用，管理员维护）；`user` = 某个用户自己加的。
+ * <b>判断「是不是平台模型」只看这个字段</b>，不要再看 `ownerId === null` ——
+ * 平台模型的 `ownerId` 现在指向维护它的管理员 id，不再是 `null`。
+ */
+export type ModelCategory = "system" | "user";
+
+/**
+ * 模型。
+ *
+ * <p>平台模型和用户自己添加的模型是同一个形状，区别只在 `category` 与 `ownerId`：
+ * 平台模型的 `ownerId` 是管理员 id，用户模型的是用户自己的 id。
+ *
+ * <p>`contextWindow` / `maxOutputTokens` / `contextWindowLabel` 都可能是 `null`：
+ * 后端的原则是「不猜、不编」，没填就是没填，前端显示「未填写」。
+ * `hasApiKey` 只回答「配没配」，后端永远不回显 Key 本身（也就没有末四位可用）。
+ */
 export interface Model {
   id: string;
   name: string;
-  provider: string;
-  protocol: "OpenAI" | "Anthropic";
-  context: string;
-  speed: string;
-  note: string;
-  badge: string;
+  /** 平台模型还是用户自建 —— 判断归属只认这个字段 */
+  category: ModelCategory;
+  /** 归属者 id：平台模型是管理员 id，用户模型是用户自己 */
+  ownerId: string | null;
+
+  /** 供应商，例如 DEEPSEEK / OPENAI；可为空 */
+  provider: string | null;
+  /** 支持的请求协议，例如 ["OPENAI"] 或 ["OPENAI","ANTHROPIC"] */
+  protocols: string[];
+  /** 用户模型的请求地址；平台模型一般是 null（走后端全局配置） */
+  baseUrl: string | null;
+  /** 只回显「有没有配 Key」，不回显 Key 本身 */
+  hasApiKey: boolean;
+  /** 上下文窗口（token 数）；null = 还没填 */
+  contextWindow: number | null;
+  /** 后端算好的人读写法，例如 "128K"；null 同上 */
+  contextWindowLabel: string | null;
+  /** 单次最大输出 token 数；null = 用后端全局配置 */
+  maxOutputTokens: number | null;
   supportsVision: boolean;
-  platformFree: boolean;
+  note: string;
+  enabled: boolean;
 }
 
+/**
+ * 用户自己添加一个模型（`POST /api/users/me/models`）的请求体。
+ *
+ * <p>协议取值来自 `meta.protocols`；`baseUrl` 与 `apiKey` 必填。
+ */
+export interface UserModelCreate {
+  name: string;
+  protocols: string[];
+  baseUrl: string;
+  apiKey: string;
+  provider?: string | null;
+  contextWindow?: number | null;
+  maxOutputTokens?: number | null;
+  supportsVision?: boolean;
+  note?: string;
+}
+
+/**
+ * 局部更新自己的模型（`PATCH /api/users/me/models/{id}`）。
+ *
+ * <p>语义：`apiKey` 传空字符串表示「不修改」，传新值表示替换。
+ */
+export interface UserModelUpdate {
+  name?: string;
+  protocols?: string[];
+  baseUrl?: string;
+  apiKey?: string;
+  provider?: string | null;
+  contextWindow?: number | null;
+  maxOutputTokens?: number | null;
+  supportsVision?: boolean;
+  note?: string;
+}
+
+/** 协议 id + 展示名。展示名由后端给，前端不再维护映射表。 */
+export interface ProtocolDetail {
+  id: string;
+  displayName: string;
+}
+
+/**
+ * 某个模型上的 token 额度（`GET /api/users/me/usage` 的元素）。
+ *
+ * <p>平台模型有一个免费的 token 额度：`quotaTokens` 是总额度，
+ * `remainingTokens` 是后端算好的剩余量，`unlimited` 为 `true` 表示
+ * 这是用户自建的模型（走用户自己的 Key，不受平台免费额度限制）。
+ *
+ * <p>前端只做展示：额度判定与拒绝（`FREE_QUOTA_EXHAUSTED`）都在后端。
+ */
+export interface ModelUsage {
+  modelId: string;
+  modelName: string;
+  tokensUsed: number;
+  quotaTokens: number;
+  remainingTokens: number;
+  /** true = 用户自建模型，不限额 */
+  unlimited: boolean;
+}
+
+/**
+ * 站点状态的文案与配色语义。
+ *
+ * @param tone 前端既有色板里的语义色：draft / ready / running / blocked，
+ *             直接拼给 `.status-pill` 的 `status-<tone>` 类名
+ */
+export interface SiteStatusMeta {
+  id: string;
+  label: string;
+  tone: string;
+}
+
+/** 演示账号（`GET /api/public/demo`）。后端没配 `loom.demo-seed` 时 `data` 为 null。 */
+export interface DemoAccount {
+  email: string;
+  password: string;
+  displayName: string;
+}
+
+/**
+ * 静态元数据（登录：`GET /api/meta`；未登录：`GET /api/public/meta`）。
+ *
+ * <p>只是一堆<b>取值全集</b>：协议、站点状态、气质分类。体积极小、一个会话内不会变，
+ * 由 `app.loadMeta()` 在启动时拉一次，之后所有页面直接查表 —— 所以「我的站点」
+ * 不需要再拉引擎 / 模型，也能显示状态胶囊的中文文案与配色。
+ *
+ * <p>两个接口<b>同形</b>，唯一差别是 `categories` 的口径：登录版是「公共 + 我的私有」，
+ * 公开版只有公共分类。
+ */
+export interface Meta {
+  /** 协议 id 列表，例如 ["OPENAI","ANTHROPIC"] */
+  protocols: string[];
+  /** 协议 id + 展示名 */
+  protocolDetails: ProtocolDetail[];
+  /** 站点状态的文案与配色语义 */
+  statuses: SiteStatusMeta[];
+  /** 气质分类展示名，例如 ["生活方式", …] */
+  categories: string[];
+}
+
+/** `GET /api/admin/catalog`：管理端视图，含停用项 */
+export interface AdminCatalog {
+  engines: Agent[];
+  models: Model[];
+  protocols: string[];
+}
+
+/** 管理端新建 / 编辑引擎的请求体（`id` 由后端生成，`models` 是推导字段不收） */
+export interface AgentInput {
+  name: string;
+  vendor: string;
+  version: string;
+  description: string;
+  accent: string;
+  protocols: string[];
+  capabilities: string[];
+  enabled: boolean;
+}
+
+/**
+ * 管理端新建 / 编辑模型的请求体；`id` 只在新建时提交。
+ *
+ * <p>`apiKey` 是只写字段：后端从不回显 Key 本身，编辑时留空表示不修改。
+ */
+export interface ModelInput {
+  id?: string;
+  name: string;
+  provider: string | null;
+  protocols: string[];
+  baseUrl: string | null;
+  apiKey?: string;
+  contextWindow: number | null;
+  maxOutputTokens: number | null;
+  supportsVision: boolean;
+  note: string;
+  enabled: boolean;
+}
+
+/** `GET /api/sites` 返回的元素（我的站点列表） */
 export interface Site {
   id: string;
   name: string;
   slug: string;
-  tagline: string;
+  /** 一句话简介。建站时留空，由用户或真实模型填写 —— 系统不编 */
+  tagline: string | null;
   description: string;
   category: string;
-  accent: string;
-  surface: string;
-  template: string;
-  agentId: string;
-  modelId: string;
-  status: string;
-  visibility: "PUBLIC" | "PRIVATE";
+  status: SiteStatus;
+  agentId: string | null;
+  modelId: string | null;
+  mainSessionId: string | null;
   url: string;
   previewUrl: string;
-  ownerName: string;
-  ownerHandle: string;
-  ownerInitial: string;
-  mainSessionId: string;
+  ownerId: string;
+  /** 每次成功发布 +1；0 表示还从没发布过 */
+  deployVersion: number;
+  /**
+   * 访问次数，由后端统计。
+   *
+   * <p>后端<b>不统计站点主人自己的访问</b>，前端只原样显示这个字段：
+   * 不要本地 `+1`、也不要累加，否则作者刷新几次就自己把数字刷上去了。
+   */
+  visits: number;
   createdAt: string;
   updatedAt: string;
   publishedAt: string | null;
+
+  /*
+   * 下线 / 重新上线。四个字段都可能为 null。
+   *
+   * <p>被管理员强制下线后站点是 `BLOCKED`，产物可能已被撤除，所以「发布」对它没意义
+   * —— 正确的路是：让作者看到下线原因，再由作者提交申请、管理员审核。
+   */
+  /** 管理员下线时填的原因；为空表示管理员没填（显示「管理员未填写原因」，不要替后端编） */
+  offlineReason: string | null;
+  /** 被下线的时间 */
+  offlineAt: string | null;
+  /** 非 null = 作者已提交重新上线申请、正等管理员审核 */
+  republishRequestedAt: string | null;
+  /** 作者申请时填的说明（可选，后端限制 200 字） */
+  republishNote: string | null;
+}
+
+/** 网站中心卡片。字段比 Site 少，但多了作者名 */
+export interface PublicSite {
+  id: string;
+  name: string;
+  slug: string;
+  tagline: string | null;
+  description: string;
+  category: string;
+  url: string;
+  /** 访问次数，同样由后端统计（不含站点主人自己的访问），前端只显示 */
   visits: number;
-  buildSeconds: number;
-  sizeKb: number;
+  publishedAt: string | null;
+  ownerName: string;
 }
 
 export interface ToolEvent {
   id: string;
-  kind: "read" | "write" | "run" | "search" | "check";
+  kind: "read" | "write" | "run" | "check";
   title: string;
   detail?: string;
-  status: "running" | "done";
+  status: "running" | "done" | "failed";
   duration?: number;
 }
 
@@ -82,7 +345,6 @@ export interface Message {
 export interface Session {
   id: string;
   siteId: string;
-  siteName: string;
   title: string;
   agentId: string;
   modelId: string;
@@ -95,34 +357,94 @@ export interface Session {
   messages: Message[];
 }
 
+/**
+ * 站点配额（`GET /api/users/me/quota`）。
+ *
+ * <p>位置的<b>唯一权威来源</b>：数字全部由后端算好，前端不复述业务规则 ——
+ * 尤其不要用 `sites.length` 当"已用数量"（列表可能含状态不一致的历史数据）。
+ * `siteSlotsLeft` 后端已经夹过零，永远不会是负数。
+ *
+ * <p>token 额度是另一本账，走 `/api/users/me/usage`（见 {@link ModelUsage}）。
+ */
 export interface Quota {
-  freeTokens: number;
-  usedTokens: number;
-  remaining: number;
+  /** 已用位置：后端 `countByOwner`，已软删除的站点不计 */
   sitesUsed: number;
+  /** 账号上限 */
   siteLimit: number;
-  resetAt: string;
+  /** 我的会话数 */
+  sessions: number;
+  /** 剩余位置 = max(0, siteLimit - sitesUsed) */
+  siteSlotsLeft: number;
 }
 
 export interface Stats {
   publicSites: number;
-  buildsToday: number;
-  agentsOnline: number;
-  avgBuildSeconds: number;
+  runsToday: number;
 }
 
-export interface Bootstrap {
-  user: User;
-  agents: Agent[];
-  models: Model[];
-  sites: Site[];
-  publicSites: Site[];
-  sessions: Session[];
-  quota: Quota;
+/**
+ * 统一分页形状（后端 `PageResult<T>`，所有列表类接口共用）。
+ *
+ * ```json
+ * { "items": [...], "total": 123, "page": 0, "size": 20, "pages": 7 }
+ * ```
+ *
+ * <p>三条口径，前端不要自己再算一遍：
+ * <ul>
+ *   <li>`page` 从 <b>0</b> 开始 —— 直接就是前端页码，不要再 ±1；</li>
+ *   <li>`total` 是<b>过滤后的总行数</b>，不是本页行数（`items.length` 永远 ≤ size）；</li>
+ *   <li>`pages = ceil(total/size)`，`total === 0` 时是 <b>0</b> 而不是 1。</li>
+ * </ul>
+ *
+ * <p>`page` 越界<b>不是错误</b>：`items` 是空数组，`total` / `pages` 照常。
+ * 请求参数 `?page=&size=`：`size` 默认 20、上限 100，后端会夹紧，
+ * 所以落状态时一律以<b>响应</b>里的 `page` / `size` 为准。
+ */
+export interface PageResult<T> {
+  items: T[];
+  total: number;
+  page: number;
+  size: number;
+  pages: number;
+}
+
+/**
+ * 网站中心的排序方式（`GET /api/public/center?sort=`）。
+ *
+ * <p>`latest` = 最新公开在前（默认）；`visits` 与 `hot` 同义，都是最多访问在前。
+ * 后端对其它的值（含 null）一律按 `latest` 处理，不报错。
+ */
+export type CenterSort = "latest" | "visits" | "hot";
+
+/** `GET /api/public/center` 的查询参数 */
+export interface CenterQuery {
+  /** 0 基页码 */
+  page: number;
+  /** 页大小；后端默认 20、上限 100（越界自动夹紧） */
+  size: number;
+  /** 分类 label，精确匹配；null / 省略表示不筛 */
+  category?: string | null;
+  /** 排序；null / 省略表示最新公开在前 */
+  sort?: CenterSort | null;
+}
+
+/**
+ * 网站中心 `data`：一页公开站点 + <b>全站</b>统计。
+ *
+ * <p>形状就是 `PageResult<PublicSite>` 外面多挂一份 `stats`：列表那半套字段
+ * （`items` / `total` / `page` / `size` / `pages`）与管理端列表完全一致，
+ * 分页条可以用同一套逻辑渲染。注意列表字段叫 `items`，不再是 `sites`。
+ *
+ * <p>`stats` 的口径是<b>全站</b>：筛了某个分类、翻到第 3 页，头部的
+ * 「共 N 个公开网站」仍然是 N —— 它回答的是"平台上一共有多少个公开站点"，
+ * 不是"当前筛选命中多少条"（后者看 `total`）。
+ */
+export interface CenterResponse extends PageResult<PublicSite> {
   stats: Stats;
 }
 
-export interface GitCommit {
+/** Git 版本检查点（v1 里叫 GitCommit） */
+export interface Version {
   sha: string;
   shortSha: string;
   message: string;
@@ -132,38 +454,165 @@ export interface GitCommit {
   deletions: number;
 }
 
+/*
+ * 独立的 API Key 实体已经删掉了：Key 挂在「我的模型」上（`/api/users/me/models`），
+ * 前端只拿到 `Model.hasApiKey` 这个布尔值，没有末四位、也没有明文。
+ */
+
+/**
+ * 管理端看到的用户 —— `GET /api/admin/users?page&size` 的一行（分页）。
+ *
+ * <p>这份列表原来是 `GET /api/admin/overview` 里的 `userList`，现在单独一个接口，
+ * 响应是 {@link PageResult}<AdminUser>。
+ */
+export interface AdminUser {
+  id: string;
+  email: string;
+  /** 昵称 / 显示名（与 `User.nickname` 同义） */
+  nickname: string;
+  /** 账号标识，可能为 null */
+  username: string | null;
+  role: string;
+  suspended: boolean;
+  siteCount: number;
+  sessionCount: number;
+  createdAt: string;
+}
+
+/**
+ * 管理端总览（`GET /api/admin/overview`）：<b>只有数字，没有列表</b>。
+ *
+ * <p>用户列表已经挪到 {@link AdminUser} 的独立分页接口
+ * （`GET /api/admin/users?page&size`）—— 打开仪表盘不该把整张用户表拉下来，
+ * 一屏也放不下。
+ */
 export interface AdminOverview {
   users: number;
   sites: number;
-  runs: number;
+  sessions: number;
   publicSites: number;
-  estimatedCost: number;
-  userList: {
-    id: string;
-    name: string;
-    email: string;
-    handle: string;
-    role: string;
-    suspended: boolean;
-    siteCount: number;
-    sessionCount: number;
-    createdAt: string;
-  }[];
-  risks: {
-    id: string;
-    user: string;
-    site: string;
-    score: number;
-    reason: string;
-    status: string;
-    createdAt: string;
-  }[];
+  activeToday: number;
+  /**
+   * 有部署记录的**站点数**（不是 `deployments` 表的记录数）。
+   * 与按站点聚合的部署记录列表同口径：列表几行，这个数字就是几。
+   */
+  deployments: number;
 }
+
+/**
+ * 待审核的重新上线申请（`GET /api/admin/sites/pending-republish` 的元素）。
+ *
+ * <p>只有 `republishRequestedAt` 非空（作者提交过申请）的站点会出现在这份列表里，
+ * 所以这里把它收敛成必填 `string`；下线侧那几个字段仍可能为空。
+ */
+export interface PendingRepublish {
+  siteId: string;
+  name: string;
+  slug: string;
+  /** 站点主人昵称（后端拼好的显示名，不是邮箱） */
+  ownerNickname: string;
+  /** 当初被下线的原因；空表示管理员没填 */
+  offlineReason: string | null;
+  offlineAt: string | null;
+  republishRequestedAt: string;
+  /** 作者申请时填的说明 */
+  republishNote: string | null;
+}
+
+export interface AuditEntry {
+  id: string;
+  actorId: string;
+  actorName: string;
+  action: string;
+  targetType: string;
+  targetId: string;
+  targetLabel: string;
+  reason: string;
+  createdAt: string;
+}
+
+/**
+ * 管理端部署记录的一行 —— **一个站点一行**，不是一次上线一行
+ * （`GET /api/admin/deployments`）。
+ *
+ * <p>部署记录不是版本库：某一版的内容与回滚由 git 负责
+ * （站点详情的时间线 + `POST /api/sites/{id}/rollback`），
+ * 这里只回答"最近一次上线成没成、一共上线过几次"。
+ * 站点已软删除的记录后端不会下发 —— 对已删站点没有任何可执行的动作。
+ */
+export interface DeploymentEntry {
+  siteId: string;
+  slug: string;
+  name: string;
+  /** 站点主人昵称（后端拼好的显示名，不是邮箱） */
+  ownerNickname: string;
+  /** 站点当前状态（DRAFT / READY / PUBLISHED / BLOCKED）；只有 `PUBLISHED` 能「下线」 */
+  siteStatus: string;
+  /**
+   * 最新一条非 REMOVED 记录的版本号；只有撤除记录（发布过又取消公开）时为 `null`。
+   * 后端的 `non_null` 序列化会把这种空值整个省掉，所以判空一律用 `== null`。
+   */
+  latestVersion: number | null;
+  /** 同上那条记录的状态：DEPLOYING / LIVE / FAILED */
+  latestStatus: string | null;
+  files: number;
+  bytes: number;
+  /** 真正上线过几次（非 REMOVED 记录数），撤除标记不算 */
+  deployCount: number;
+  /** 最近一次上线的时间；只有撤除记录时为 `null` */
+  lastDeployedAt: string | null;
+}
+
+/** 站点卡片既可能拿到自己的 Site，也可能拿到中心的 PublicSite */
+export type SiteLike = Site | PublicSite;
+
+/** 有 status 字段的就是自己的站点视图 */
+export function isOwnedSite(site: SiteLike): site is Site {
+  return "status" in site;
+}
+
+/** 公开的等价条件：status === 'PUBLISHED' */
+export function isPublished(site: SiteLike): boolean {
+  return isOwnedSite(site) ? site.status === "PUBLISHED" : true;
+}
+
+/**
+ * 站点还没有任何页面产物。
+ *
+ * <p>后端建站时<b>不</b>生成任何初始页面（`public/` 是空的），第一个版本要等真实模型跑完：
+ * 只有一轮成功运行之后，站点才会从 `DRAFT` 变成 `READY` 并留下 Git 检查点。
+ * 所以「仍是 DRAFT」+「一个提交都没有」= 预览地址一定是 404，
+ * 这种时候要显示空状态，而不是把 iframe 指向一个不存在的页面。
+ */
+export function isSiteEmpty(site: Pick<Site, "status">, versionCount: number): boolean {
+  return site.status === "DRAFT" && versionCount === 0;
+}
+
+/*
+ * 站点状态的中文文案与配色语义<b>不再写在这里</b>：
+ * 后端 `GET /api/meta`（未登录是 `/api/public/meta`）会下发 `statuses: [{id,label,tone}]`，
+ * 前端统一走 `app.statusLabel(id)` / `app.statusTone(id)` 查表，查不到就把 id 原样返回。
+ */
 
 export interface StreamHandlers {
   onStatus?: (message: string) => void;
   onTool?: (event: ToolEvent) => void;
   onDelta?: (delta: string) => void;
-  onDone?: (site: Site) => void;
-  onError?: (message: string) => void;
+  /**
+   * 思考内容增量（SSE 事件 `thinking`，payload `{text}`）。
+   *
+   * <p>Anthropic 的 thinking 块 / DeepSeek 的 `reasoning_content` 都会走到这里。
+   * 它**只用于展示**（默认折叠的"思考过程"），不是正文 —— 别拼进对话内容。
+   */
+  onThinking?: (text: string) => void;
+  /** done 的 payload 是 `{site?, sessionId}`，site 不一定存在 */
+  onDone?: (site: Site | undefined, sessionId: string) => void;
+  /**
+   * error 的 payload 是 `{code, message}`。
+   *
+   * <p>`message` 是后端写好的可读文案，必须**原样展示**（例如额度用尽时的
+   * `FREE_QUOTA_EXHAUSTED` 引导语），不要改写或吞掉。
+   * `code` 既可能是数字错误码，也可能是字符串错误标识。
+   */
+  onError?: (message: string, code?: number | string) => void;
 }

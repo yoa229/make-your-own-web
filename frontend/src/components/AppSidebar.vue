@@ -11,11 +11,25 @@ defineProps<{ open: boolean }>();
 const emit = defineEmits<{ close: [] }>();
 const route = useRoute();
 
-const sites = computed(() => app.sites.value);
-const quota = computed(() => app.quota.value);
-const used = computed(() => quota.value?.sitesUsed ?? 0);
-const limit = computed(() => quota.value?.siteLimit ?? 2);
-const pct = computed(() => Math.round((used.value / Math.max(1, limit.value)) * 100));
+/** 位置数字全部来自 `/api/users/me/quota`（不数 sites.length） */
+const used = computed(() => app.sitesUsed.value);
+const limit = computed(() => app.siteLimit.value);
+const slotsLeft = computed(() => app.slotsLeft.value);
+const pct = computed(() => Math.min(100, Math.round((used.value / Math.max(1, limit.value)) * 100)));
+
+/**
+ * 引擎在线数。
+ *
+ * <p>优先用完整目录（`GET /api/agents`）：只有当前页面确实需要目录时才会有。
+ * 没拉到时退回公开目录（`GET /api/public/agents`）—— 它只含启用中的引擎，
+ * 所以这时候只能报「N 个引擎可用」，不能编一个总数出来。
+ * 侧边栏自己两个都不请求：都没有时整行不显示。
+ */
+const agents = computed(() => app.agents.value);
+const publicEngineCount = computed(() => app.publicAgents.value.length);
+const engineOnline = computed(() =>
+  agents.value.length ? agents.value.filter((a) => a.enabled).length : publicEngineCount.value
+);
 
 const nav = computed(() => [
   { to: "/", label: "工作台", icon: LayoutDashboard },
@@ -76,9 +90,9 @@ function isActive(path: string) {
         <b>{{ used }} / {{ limit }}</b>
       </div>
       <div class="quota-track"><i :style="{ width: pct + '%' }" /></div>
-      <p v-if="used < limit">还空着 {{ limit - used }} 个位置，留给下一个念头。</p>
-      <p v-else>两个位置都满了。删除一个后可继续。</p>
-      <RouterLink v-if="used < limit" to="/" class="quota-link" @click="emit('close')">
+      <p v-if="slotsLeft > 0">还空着 {{ slotsLeft }} 个位置，留给下一个念头。</p>
+      <p v-else>位置都满了。删除一个后可继续。</p>
+      <RouterLink v-if="slotsLeft > 0" to="/" class="quota-link" @click="emit('close')">
         <Plus :size="14" /> 开始造站
       </RouterLink>
       <RouterLink v-else to="/sites" class="quota-link" @click="emit('close')">
@@ -86,16 +100,22 @@ function isActive(path: string) {
       </RouterLink>
     </section>
 
-    <div class="agent-status">
+    <!--
+      引擎数量：完整目录（`GET /api/agents`）优先，没拉到就用公开目录
+      （`GET /api/public/agents`）兜底。侧边栏自己不请求任何一个，
+      两份都没有时整行不显示 —— 不编一个「0 / 0」出来。
+    -->
+    <div v-if="engineOnline" class="agent-status">
       <span class="live-dot" />
-      <span>Agent 在线 {{ app.state.bootstrap?.stats.agentsOnline ?? 0 }} / 2</span>
+      <span v-if="agents.length">Agent 在线 {{ engineOnline }} / {{ agents.length }}</span>
+      <span v-else>{{ engineOnline }} 个引擎可用</span>
     </div>
 
     <div class="side-user">
       <span class="avatar">{{ app.state.user?.initial }}</span>
       <div>
-        <b>{{ app.state.user?.name }}</b>
-        <small>@{{ app.state.user?.handle }}</small>
+        <b>{{ app.state.user?.nickname }}</b>
+        <small v-if="app.state.user?.username">@{{ app.state.user?.username }}</small>
       </div>
       <button class="icon-button" title="退出登录" @click="app.logout()">
         <LogOut :size="16" />

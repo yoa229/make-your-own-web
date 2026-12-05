@@ -13,37 +13,76 @@ const step = ref(1);
 const submitting = ref(false);
 const error = ref("");
 const created = ref<Site | null>(null);
+const createdSessionId = ref("");
 const idea = ref("");
 
+/**
+ * `visibility` 只在创建时作为「首次运行后是否自动发布」的意图传给后端。
+ *
+ * `category` / `agentId` / `modelId` 的默认值一律留空，等目录到了再填 ——
+ * 分类、引擎、模型全是后端数据，前端不写死任何一个默认值。
+ */
 const form = reactive({
   name: "",
-  category: "生活方式",
-  agentId: "dsh",
-  modelId: "deepseek-v3.2",
-  visibility: "PRIVATE"
+  category: "",
+  agentId: "",
+  modelId: "",
+  visibility: "PRIVATE" as "PRIVATE" | "PUBLIC"
 });
 
-const categories = ["生活方式", "咖啡与食物", "音乐文化", "建筑空间", "数字艺术", "阅读出版", "个人作品"];
-const models = computed(() => app.models.value.filter((m) => {
-  const agent = app.agents.value.find((a) => a.id === form.agentId);
-  return agent?.models.includes(m.id);
-}));
-const selectedAgent = computed(() => app.agents.value.find((a) => a.id === form.agentId));
+/** 气质分类：来自静态元数据（`/api/meta`）的 categories */
+const categories = computed(() => app.categories.value);
+
+/** 可选引擎：`GET /api/agents` 只下发启用中的引擎 */
+const engines = computed(() => app.agents.value);
+
+const selectedAgent = computed(() => engines.value.find((a) => a.id === form.agentId));
+
+/**
+ * 当前引擎能驱动的模型：引擎的 `protocols` 与模型的 `protocols` 有交集。
+ *
+ * <p>不在前端存任何「引擎 → 模型」白名单：平台模型与自己添加的模型一视同仁，
+ * 谁跟这个引擎说得上话，谁就出现在列表里。
+ */
+const engineModels = computed(() => app.modelsForEngine(selectedAgent.value));
+
 const selectedModel = computed(() => app.models.value.find((m) => m.id === form.modelId));
-const canSubmit = computed(() => form.name.trim().length > 0 && idea.value.trim().length > 0);
+const canSubmit = computed(
+  () => form.name.trim().length > 0 && idea.value.trim().length > 0 && !!form.agentId && !!form.modelId
+);
 
-watch(() => form.agentId, () => {
-  if (!models.value.some((m) => m.id === form.modelId) && models.value[0]) {
-    form.modelId = models.value[0].id;
+/** 选中引擎后，从该引擎可驱动的模型里取第一个可用模型 */
+function pickDefaultModel() {
+  if (engineModels.value.some((m) => m.id === form.modelId)) return;
+  form.modelId = engineModels.value[0]?.id ?? "";
+}
+
+/** 目录是异步到的，打开弹窗时按后端数据补齐缺省项 */
+function syncChoices() {
+  if (!categories.value.includes(form.category)) {
+    form.category = categories.value[0] ?? "";
   }
-});
+  if (!engines.value.some((a) => a.id === form.agentId)) {
+    form.agentId = engines.value[0]?.id ?? "";
+  }
+  pickDefaultModel();
+}
+
+watch(() => form.agentId, pickDefaultModel);
+watch([engines, categories], syncChoices, { immediate: true });
 
 watch(() => props.open, (open) => {
   if (open) {
+    // 造站要用三份数据，各是一个接口：分类（静态元数据）、引擎、模型。
+    // 打开时才按需补，已经拉过就复用缓存 —— 不是每打开一次都发三个请求。
+    void app.loadMeta();
+    void app.loadAgents();
+    void app.loadModels();
     step.value = 1;
     error.value = "";
     created.value = null;
     if (props.initialIdea) idea.value = props.initialIdea;
+    syncChoices();
   }
 });
 
@@ -57,8 +96,9 @@ async function submit() {
       body: JSON.stringify({ ...form, idea: idea.value })
     });
     created.value = res.site;
+    createdSessionId.value = res.sessionId ?? res.site.mainSessionId ?? "";
     step.value = 3;
-    sessionStorage.setItem(`loom.autostart.${res.sessionId}`, idea.value);
+    sessionStorage.setItem(`loom.autostart.${createdSessionId.value}`, idea.value);
     await app.refresh();
     emit("created", res.site);
   } catch (e) {
@@ -69,9 +109,10 @@ async function submit() {
 }
 
 function goStudio() {
-  if (!created.value?.mainSessionId) return;
+  const sessionId = createdSessionId.value || created.value?.mainSessionId;
+  if (!sessionId) return;
   emit("close");
-  router.push(`/studio/${created.value.mainSessionId}`);
+  router.push(`/studio/${sessionId}`);
 }
 </script>
 
@@ -102,6 +143,7 @@ function goStudio() {
                 <span>气质分类</span>
                 <div class="chip-row">
                   <button v-for="c in categories" :key="c" class="chip" :class="{ active: form.category === c }" @click="form.category = c">{{ c }}</button>
+                  <span v-if="!categories.length" class="muted small">正在读取分类…</span>
                 </div>
               </div>
               <div class="visibility-choice">
@@ -117,7 +159,7 @@ function goStudio() {
             <div v-else class="modal-body">
               <div class="agent-grid">
                 <button
-                  v-for="a in app.agents.value"
+                  v-for="a in engines"
                   :key="a.id"
                   class="agent-choice"
                   :class="{ active: form.agentId === a.id }"
@@ -127,17 +169,18 @@ function goStudio() {
                   <span class="agent-mark">{{ a.name.slice(0, 1) }}</span>
                   <div>
                     <b>{{ a.name }}</b>
-                    <small>{{ a.vendor }}</small>
+                    <small>{{ a.vendor }} · {{ a.protocols.map((p) => app.protocolName(p)).join(" / ") || "—" }}</small>
                     <p>{{ a.description }}</p>
                   </div>
                   <Check v-if="form.agentId === a.id" :size="16" class="agent-check" />
                 </button>
               </div>
+              <p v-if="!engines.length" class="manage-empty">目录里还没有启用的引擎，请联系管理员。</p>
               <div class="field">
-                <span>模型 · {{ selectedAgent?.name }}</span>
+                <span>模型 · {{ selectedAgent?.name ?? "—" }}</span>
                 <div class="model-list">
                   <button
-                    v-for="m in models"
+                    v-for="m in engineModels"
                     :key="m.id"
                     class="model-choice"
                     :class="{ active: form.modelId === m.id }"
@@ -145,11 +188,13 @@ function goStudio() {
                   >
                     <div>
                       <b>{{ m.name }}</b>
-                      <small>{{ m.provider }} · {{ m.context }} · {{ m.protocol }}</small>
+                      <small>{{ m.provider ?? "—" }} · {{ m.contextWindowLabel ?? "未填写" }} · {{ m.protocols.map((p) => app.protocolName(p)).join(" / ") || "—" }} · 输出 {{ m.maxOutputTokens ?? "未填写" }}</small>
                     </div>
-                    <span v-if="m.platformFree" class="mini-tag">免费额度</span>
-                    <span v-else class="mini-tag muted">BYOK</span>
+                    <span v-if="m.supportsVision" class="mini-tag">识图</span>
                   </button>
+                  <p v-if="selectedAgent && !engineModels.length" class="manage-empty">
+                    这个引擎还没有可驱动的模型。换一个引擎，或者去设置里添加一个使用同样协议的模型。
+                  </p>
                 </div>
               </div>
               <p v-if="selectedModel?.supportsVision" class="hint"><Sparkles :size="13" /> 这个模型支持识图，可以在会话里上传参考图。</p>
@@ -157,7 +202,7 @@ function goStudio() {
 
             <div v-if="error" class="form-error">{{ error }}</div>
             <div class="modal-foot">
-              <span class="quota-note">你将使用 {{ app.quota.value?.sitesUsed ?? 0 }} / 2 个站点位置</span>
+              <span class="quota-note">你将使用 {{ app.sitesUsed.value }} / {{ app.siteLimit.value }} 个站点位置</span>
               <div class="modal-actions">
                 <button v-if="step === 2" class="btn ghost" @click="step = 1"><ArrowLeft :size="15" /> 上一步</button>
                 <button v-if="step === 1" class="btn primary" :disabled="!form.name.trim() || !idea.trim()" @click="step = 2">
@@ -177,8 +222,8 @@ function goStudio() {
               <h2>「{{ created?.name }}」已经开了一个头。</h2>
               <p>接下来交给 {{ selectedAgent?.name }}。它会先写第一版，右侧会实时出现预览；每次停下都会自动存进 Git。</p>
               <div class="created-url">
-                <span>{{ created?.visibility === "PUBLIC" ? "公开网址" : "私有预览" }}</span>
-                <code>{{ created?.visibility === "PUBLIC" ? created?.url : "仅你登录后可查看" }}</code>
+                <span>{{ created?.status === "PUBLISHED" ? "公开网址" : "私有预览" }}</span>
+                <code>{{ created?.status === "PUBLISHED" ? created?.url : "仅你登录后可查看" }}</code>
               </div>
               <button class="btn primary lg" @click="goStudio">进入铸造台 <ArrowRight :size="16" /></button>
             </div>

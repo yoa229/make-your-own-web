@@ -1,0 +1,202 @@
+package com.loom.user.service;
+
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.loom.common.api.BizException;
+import com.loom.common.api.ErrorCode;
+import com.loom.common.util.IdGen;
+import com.loom.common.util.Timestamps;
+import com.loom.user.dto.UserDtos;
+import com.loom.user.model.Role;
+import com.loom.user.model.User;
+import com.loom.user.repository.UserMapper;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.util.List;
+import java.util.Locale;
+import java.util.Optional;
+
+/**
+ * 用户的创建、资料、角色与账号状态。
+ *
+ * <p>持久层只有两层：{@link User} 实体 + {@link UserMapper}。查询直接写在这里
+ * （{@code LambdaQueryWrapper}），不再有 {@code UserRepository} 这一层。
+ */
+@Service
+public class UserService {
+
+    /** 注入的是 Mapper，不是 Repository —— 全平台没有 Repository 层了 */
+    private final UserMapper users;
+
+    private final PasswordEncoder passwordEncoder;
+
+    public UserService(UserMapper users, PasswordEncoder passwordEncoder) {
+        this.users = users;
+        this.passwordEncoder = passwordEncoder;
+    }
+
+    // ------------------------------------------------------------ 查询
+
+    /**
+     * 按邮箱查用户，不区分大小写（库里统一存小写）。
+     * <p>{@code uk_users_email} 保证唯一，所以 {@code selectOne} 不会抛
+     * {@code TooManyResultsException}。
+     */
+    public Optional<User> byEmail(String email) {
+        if (email == null || email.isBlank()) {
+            return Optional.empty();
+        }
+        return Optional.ofNullable(users.selectOne(
+                new LambdaQueryWrapper<User>().eq(User::getEmail, normalize(email))));
+    }
+
+    public Optional<User> byId(String id) {
+        if (id == null || id.isBlank()) {
+            return Optional.empty();
+        }
+        return Optional.ofNullable(users.selectById(id));
+    }
+
+    public User requireById(String id) {
+        return byId(id).orElseThrow(() -> new BizException(ErrorCode.USER_NOT_FOUND));
+    }
+
+    /**
+     * 库里最早的管理员。
+     * <p>平台的"公共资产"（例如 {@code category='system'} 的模型）要有一个归属人，
+     * 约定的归属人就是管理员：平台模型的 {@code owner_id} 记创建它的管理员 id，
+     * 不再用 NULL 表示"平台"（那是 {@code models.category} 的职责）。
+     */
+    public Optional<User> firstAdmin() {
+        return Optional.ofNullable(users.selectOne(new LambdaQueryWrapper<User>()
+                .eq(User::getRole, Role.ADMIN)
+                .orderByAsc(User::getCreatedAt)
+                .orderByAsc(User::getId)
+                .last("LIMIT 1")));
+    }
+
+    public List<User> findAll() {
+        return List.copyOf(users.selectList(new LambdaQueryWrapper<User>()
+                .orderByAsc(User::getCreatedAt)
+                .orderByAsc(User::getId)));
+    }
+
+    public long count() {
+        Long count = users.selectCount(null);
+        return count == null ? 0L : count;
+    }
+
+    // ------------------------------------------------------------ 写入
+
+    /**
+     * 创建用户。邮箱唯一性 + 密码强度由调用方（Bean Validation）与本方法共同保证。
+     *
+     * <p>{@code @Transactional}：先查重再插入必须落在同一个事务里 —— 两个并发注册
+     * 同时通过查重时，还要靠库上的 {@code uk_users_email} 兜底拒绝其中一个。
+     */
+    @Transactional
+    public User create(String email, String rawPassword, String nickname, Role role, int siteLimit) {
+        String normalizedEmail = normalize(email);
+        if (emailTaken(normalizedEmail, null)) {
+            throw new BizException(ErrorCode.EMAIL_TAKEN);
+        }
+        String trimmedNickname = nickname == null ? "" : nickname.trim();
+        if (trimmedNickname.isEmpty()) {
+            throw new BizException(ErrorCode.PARAM_INVALID, "昵称不能为空");
+        }
+
+        User user = new User();
+        user.setId(IdGen.of("u"));
+        user.setEmail(normalizedEmail);
+        user.setPasswordHash(passwordEncoder.encode(rawPassword));
+        user.setNickname(trimmedNickname);
+        user.setUsername(usernameOf(normalizedEmail));
+        user.setInitial(initialOf(trimmedNickname));
+        user.setRole(role == null ? Role.USER : role);
+        user.setSiteLimit(siteLimit);
+        users.insert(user);
+        return user;
+    }
+
+    public User updateProfile(String userId, String nickname) {
+        User user = requireById(userId);
+        String trimmed = nickname == null ? "" : nickname.trim();
+        if (trimmed.isEmpty()) {
+            throw new BizException(ErrorCode.PARAM_INVALID, "昵称不能为空");
+        }
+        user.setNickname(trimmed);
+        user.setInitial(initialOf(trimmed));
+        users.updateById(user);
+        return user;
+    }
+
+    /** 管理员：封禁 / 解封，并使现有会话立刻失效 */
+    public User setSuspended(String userId, boolean suspended) {
+        User user = requireById(userId);
+        user.setSuspended(suspended);
+        user.setSessionVersion(user.getSessionVersion() + 1);
+        users.updateById(user);
+        return user;
+    }
+
+    /** 管理员：强制下线（只递增版本号，不动封禁状态） */
+    public User bumpSessionVersion(String userId) {
+        User user = requireById(userId);
+        user.setSessionVersion(user.getSessionVersion() + 1);
+        users.updateById(user);
+        return user;
+    }
+
+    // ------------------------------------------------------------ 视图
+
+    public UserDtos.UserView toView(User user) {
+        return new UserDtos.UserView(
+                user.getId(),
+                user.getEmail(),
+                user.getNickname(),
+                user.getUsername(),
+                user.getInitial(),
+                user.getRole().name(),
+                user.getSiteLimit(),
+                user.isSuspended()
+        );
+    }
+
+    // ------------------------------------------------------------ 内部
+
+    /** 邮箱唯一性检查；{@code exceptUserId} 非空时把它自己排除掉（改资料场景） */
+    private boolean emailTaken(String normalizedEmail, String exceptUserId) {
+        LambdaQueryWrapper<User> wrapper = new LambdaQueryWrapper<User>()
+                .eq(User::getEmail, normalizedEmail);
+        // 注意：`id <> NULL` 恒不成立，会变成"永不冲突"，所以只有确实有值时才能加这个条件
+        if (exceptUserId != null && !exceptUserId.isBlank()) {
+            wrapper.ne(User::getId, exceptUserId);
+        }
+        Long count = users.selectCount(wrapper);
+        return count != null && count > 0;
+    }
+
+    /** 邮箱统一小写存储与查询；登录、注册、魔法链接都必须先过这一道 */
+    public static String normalize(String email) {
+        return email == null ? "" : email.trim().toLowerCase(Locale.ROOT);
+    }
+
+    /**
+     * 由邮箱前缀生成可读的<b>账号标识</b>（{@code users.username}），空则回落 user。
+     * <p>它只是展示用的标签：不做唯一性校验，登录也永远不认它。
+     */
+    private static String usernameOf(String email) {
+        int at = email.indexOf('@');
+        String prefix = at > 0 ? email.substring(0, at) : email;
+        String username = prefix.replaceAll("[^a-zA-Z0-9_]", "");
+        return username.isBlank() ? "user" : username;
+    }
+
+    private static String initialOf(String nickname) {
+        if (nickname == null || nickname.isBlank()) {
+            return "?";
+        }
+        return nickname.substring(0, 1).toUpperCase(Locale.ROOT);
+    }
+}

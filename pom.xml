@@ -12,66 +12,100 @@
   </parent>
 
   <groupId>com.loom</groupId>
-  <artifactId>loom</artifactId>
-  <version>0.1.0</version>
-  <name>loom</name>
-  <description>织站 · Agent driven personal website foundry</description>
+  <artifactId>loom-parent</artifactId>
+  <version>2.0.0-SNAPSHOT</version>
+  <packaging>pom</packaging>
+  <name>loom-parent</name>
+  <description>织站 / Loom —— 模块化单体，前后端分离，MySQL + MyBatis-Plus 持久化</description>
 
   <properties>
     <java.version>21</java.version>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
+    <loom.version>2.0.0-SNAPSHOT</loom.version>
+    <mybatis-plus.version>3.5.9</mybatis-plus.version>
   </properties>
 
-  <dependencies>
-    <dependency>
-      <groupId>org.springframework.boot</groupId>
-      <artifactId>spring-boot-starter-web</artifactId>
-    </dependency>
-    <dependency>
-      <groupId>org.springframework.boot</groupId>
-      <artifactId>spring-boot-starter-data-jpa</artifactId>
-    </dependency>
-    <dependency>
-      <groupId>org.springframework.boot</groupId>
-      <artifactId>spring-boot-starter-security</artifactId>
-    </dependency>
-    <dependency>
-      <groupId>org.springframework.boot</groupId>
-      <artifactId>spring-boot-starter-validation</artifactId>
-    </dependency>
-    <dependency>
-      <groupId>org.projectlombok</groupId>
-      <artifactId>lombok</artifactId>
-      <optional>true</optional>
-    </dependency>
-    <dependency>
-      <groupId>com.h2database</groupId>
-      <artifactId>h2</artifactId>
-      <scope>runtime</scope>
-    </dependency>
-    <dependency>
-      <groupId>com.mysql</groupId>
-      <artifactId>mysql-connector-j</artifactId>
-      <scope>runtime</scope>
-    </dependency>
-    <dependency>
-      <groupId>org.springframework.boot</groupId>
-      <artifactId>spring-boot-starter-test</artifactId>
-      <scope>test</scope>
-    </dependency>
-    <dependency>
-      <groupId>org.springframework.security</groupId>
-      <artifactId>spring-security-test</artifactId>
-      <scope>test</scope>
-    </dependency>
-  </dependencies>
+  <!-- 按 docs/03-系统设计.md §1.2 的模块划分，逐个启用 -->
+  <modules>
+    <module>loom-common</module>
+    <module>loom-user</module>
+    <module>loom-agent</module>
+    <module>loom-deploy</module>
+    <module>loom-site</module>
+    <module>loom-admin</module>
+    <module>loom-boot</module>
+  </modules>
+
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>com.loom</groupId>
+        <artifactId>loom-common</artifactId>
+        <version>${loom.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.loom</groupId>
+        <artifactId>loom-user</artifactId>
+        <version>${loom.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.loom</groupId>
+        <artifactId>loom-site</artifactId>
+        <version>${loom.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.loom</groupId>
+        <artifactId>loom-agent</artifactId>
+        <version>${loom.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.loom</groupId>
+        <artifactId>loom-deploy</artifactId>
+        <version>${loom.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.loom</groupId>
+        <artifactId>loom-admin</artifactId>
+        <version>${loom.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.loom</groupId>
+        <artifactId>loom-boot</artifactId>
+        <version>${loom.version}</version>
+      </dependency>
+
+      <!-- 持久层：MyBatis-Plus + MySQL 驱动
+           注意：mysql-connector-j 的版本交给 Spring Boot BOM 管理，
+           不要在 dependencyManagement 里再写一条无版本的条目 —— 那会把 BOM 的版本覆盖成空值 -->
+      <dependency>
+        <groupId>com.baomidou</groupId>
+        <artifactId>mybatis-plus-spring-boot3-starter</artifactId>
+        <version>${mybatis-plus.version}</version>
+      </dependency>
+      <!-- 3.5.9 起分页插件（PaginationInnerInterceptor）从 extension 里拆出来了，
+           必须显式引入同版本的 jsqlparser 桥接包，否则 mapper.selectPage 只是"空转"：
+           既不拼 LIMIT，也不回填 total。版本与上面严格对齐，不引入第三方 ORM -->
+      <dependency>
+        <groupId>com.baomidou</groupId>
+        <artifactId>mybatis-plus-jsqlparser</artifactId>
+        <version>${mybatis-plus.version}</version>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
 
   <build>
-    <plugins>
-      <plugin>
-        <groupId>org.springframework.boot</groupId>
-        <artifactId>spring-boot-maven-plugin</artifactId>
-      </plugin>
-    </plugins>
+    <pluginManagement>
+      <plugins>
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-compiler-plugin</artifactId>
+          <configuration>
+            <release>21</release>
+            <parameters>true</parameters>
+          </configuration>
+        </plugin>
+      </plugins>
+    </pluginManagement>
   </build>
 </project>

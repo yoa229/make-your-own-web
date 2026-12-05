@@ -1,12 +1,37 @@
-import type { StreamHandlers } from "@/types";
+import type { Site, StreamHandlers } from "@/types";
+
+/**
+ * 后端统一响应信封。
+ *
+ * ```json
+ * { "code": 0, "message": "ok", "data": {...}, "traceId": "abc123", "timestamp": "..." }
+ * ```
+ *
+ * 只有 `code === 0` 是成功；真正要用的数据在 `data` 里。
+ * SSE（`streamChat`）不走信封，事件流本身就是负载。
+ */
+export interface Envelope<T> {
+  code: number;
+  message?: string;
+  data?: T;
+  traceId?: string;
+  timestamp?: string;
+}
 
 export class ApiError extends Error {
+  /** HTTP 状态码 */
   status: number;
-  code?: string;
-  constructor(status: number, message: string, code?: string) {
+  /** 业务错误码（信封里的 code），例如 40004 */
+  code?: number;
+  /** 便于排查的服务端追踪 ID */
+  traceId?: string;
+
+  constructor(status: number, message: string, code?: number, traceId?: string) {
     super(message);
+    this.name = "ApiError";
     this.status = status;
     this.code = code;
+    this.traceId = traceId;
   }
 }
 
@@ -15,9 +40,12 @@ let csrfToken: string | null = null;
 async function ensureCsrf(): Promise<string> {
   if (csrfToken) return csrfToken;
   const res = await fetch("/api/auth/csrf", { credentials: "include" });
-  if (!res.ok) throw new ApiError(res.status, "无法建立安全会话");
-  const data = (await res.json()) as { token: string };
-  csrfToken = data.token;
+  const body = await readBody(res);
+  if (!res.ok || !isEnvelope(body) || body.code !== 0) {
+    throw new ApiError(res.status, messageOf(body, "无法建立安全会话"), codeOf(body), traceOf(body));
+  }
+  csrfToken = (body.data as { token?: string } | undefined)?.token ?? null;
+  if (!csrfToken) throw new ApiError(res.status, "无法建立安全会话");
   return csrfToken;
 }
 
@@ -25,6 +53,41 @@ export function clearCsrf() {
   csrfToken = null;
 }
 
+/** 解析响应体：先当 JSON 读，读不动就当纯文本兜底（如网关返回的 HTML 错误页） */
+async function readBody(res: Response): Promise<unknown> {
+  const text = await res.text().catch(() => "");
+  if (!text) return undefined;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+}
+
+function isEnvelope(value: unknown): value is Envelope<unknown> {
+  return typeof value === "object" && value !== null && "code" in (value as Record<string, unknown>);
+}
+
+function messageOf(body: unknown, fallback: string): string {
+  if (isEnvelope(body) && typeof body.message === "string" && body.message) return body.message;
+  if (typeof body === "string" && body.trim() && body.length < 200) return body.trim();
+  return fallback;
+}
+
+function codeOf(body: unknown): number | undefined {
+  return isEnvelope(body) && typeof body.code === "number" ? body.code : undefined;
+}
+
+function traceOf(body: unknown): string | undefined {
+  return isEnvelope(body) && typeof body.traceId === "string" ? body.traceId : undefined;
+}
+
+/**
+ * 发一个普通（非 SSE）请求，成功时返回信封里的 `data`。
+ *
+ * 失败时抛 {@link ApiError}，携带 HTTP 状态 + 信封里的 `message` / `code`。
+ * 信封 `code !== 0` 但 HTTP 200 的极端情况也按失败处理。
+ */
 export async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
   const method = (options.method ?? "GET").toUpperCase();
   const headers = new Headers(options.headers);
@@ -32,29 +95,39 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
   if (!["GET", "HEAD", "OPTIONS"].includes(method)) {
     headers.set("X-XSRF-TOKEN", await ensureCsrf());
   }
-  const res = await fetch(path, {
-    ...options,
-    headers,
-    credentials: "include"
-  });
+
+  const res = await fetch(path, { ...options, headers, credentials: "include" });
+  const body = await readBody(res);
+
   if (!res.ok) {
-    let message = "请求失败";
-    let code: string | undefined;
-    try {
-      const body = await res.json();
-      message = body?.error?.message ?? message;
-      code = body?.error?.code;
-    } catch {
-      // ignore
-    }
     if (res.status === 401) clearCsrf();
-    throw new ApiError(res.status, message, code);
+    throw new ApiError(res.status, messageOf(body, "请求失败"), codeOf(body), traceOf(body));
   }
-  if (res.status === 204) return undefined as T;
-  const text = await res.text();
-  return (text ? JSON.parse(text) : undefined) as T;
+
+  // 204 / 空体：没有信封可拆
+  if (res.status === 204 || body === undefined) return undefined as T;
+
+  // 非信封响应（例如直接下发文件的预览接口）原样返回
+  if (!isEnvelope(body)) return body as T;
+
+  // 注意 code 可能是 0，必须用 !== 判断
+  if (body.code !== 0) {
+    if (res.status === 401) clearCsrf();
+    throw new ApiError(res.status, messageOf(body, "请求失败"), body.code, body.traceId);
+  }
+
+  // DELETE 之类返回 {ok:true} / {deleted:true} 的也要落到 data 上
+  return body.data as T;
 }
 
+/**
+ * 发一条消息并消费 SSE 流。
+ *
+ * 事件名固定为 `status` / `tool` / `delta` / `thinking` / `done` / `error`，payload 不是信封。
+ *
+ * `thinking` 是模型的思考过程（Anthropic 的 thinking 块 / DeepSeek 的 reasoning_content），
+ * payload 是 `{"text": "..."}`。它只用于展示，**不是正文**，不要拼进消息内容。
+ */
 export async function streamChat(
   sessionId: string,
   content: string,
@@ -72,19 +145,18 @@ export async function streamChat(
     body: JSON.stringify({ content })
   });
   if (!res.ok) {
-    let message = "发送失败";
-    try {
-      const body = await res.json();
-      message = body?.error?.message ?? message;
-    } catch {}
-    throw new ApiError(res.status, message);
+    // 出错时后端返回的是普通 JSON 信封，不是事件流
+    const body = await readBody(res);
+    throw new ApiError(res.status, messageOf(body, "发送失败"), codeOf(body), traceOf(body));
   }
   if (!res.body) throw new ApiError(500, "浏览器不支持流式响应");
 
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
-  while (true) {
+  let finished = false;
+
+  while (!finished) {
     const { done, value } = await reader.read();
     if (done) break;
     buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
@@ -107,15 +179,26 @@ export async function streamChat(
       } catch {
         payload = raw;
       }
-      if (event === "status") handlers.onStatus?.(payload.message ?? "");
+      if (event === "status") handlers.onStatus?.(payload?.message ?? "");
       else if (event === "tool") handlers.onTool?.(payload);
-      else if (event === "delta") handlers.onDelta?.(payload.delta ?? "");
-      else if (event === "done") handlers.onDone?.(payload.site);
-      else if (event === "error") handlers.onError?.(payload.message ?? "运行失败");
+      else if (event === "delta") handlers.onDelta?.(payload?.delta ?? "");
+      else if (event === "thinking") handlers.onThinking?.(payload?.text ?? "");
+      else if (event === "done") {
+        finished = true;
+        handlers.onDone?.(payload?.site as Site | undefined, String(payload?.sessionId ?? sessionId));
+      } else if (event === "error") {
+        finished = true;
+        // 后端的 message 是可读文案（例如额度用尽时的引导语），原样交给上层，
+        // 不要在这里改写成「运行失败」之类的通用文案；没有 message 才回落到错误码
+        const code = payload?.code as number | string | undefined;
+        const message =
+          typeof payload?.message === "string" && payload.message.trim()
+            ? payload.message
+            : typeof code === "string" && code.trim()
+              ? code
+              : "运行失败";
+        handlers.onError?.(message, code);
+      }
     }
   }
-}
-
-export async function resolvePublicSites(): Promise<{ sites: any[]; stats: any }> {
-  return api("/api/public/center");
 }

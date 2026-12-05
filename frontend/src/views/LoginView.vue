@@ -1,23 +1,55 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
-import { ArrowRight, Check, KeyRound, Mail, Sparkles, Loader2 } from "lucide-vue-next";
+import { ArrowRight, Check, Cpu, KeyRound, Mail, Sparkles, Loader2 } from "lucide-vue-next";
 import { app } from "@/stores/app";
 import { ApiError } from "@/lib/api";
 
 const route = useRoute();
 const router = useRouter();
 const mode = ref<"login" | "register" | "magic">("login");
-const email = ref("lin@loom.local");
-const password = ref("loom1234");
+const email = ref("");
+const password = ref("");
 const name = ref("");
 const loading = ref(false);
 const error = ref("");
 const magicLink = ref("");
 const sent = ref(false);
 
+/**
+ * 登录页只用公开接口，只有两样：演示账号（`GET /api/public/demo`）与公开引擎
+ * （`GET /api/public/agents`）。
+ *
+ * <p>没有为它拉整份目录 —— 引擎 / 模型是登录后的 `/api/agents`、`/api/models`，
+ * 这一页只要引擎的<b>名字</b>，公开接口就够了。
+ */
+onMounted(() => {
+  void app.loadDemo();
+  void app.loadPublicAgents();
+});
+
+/** 演示账号来自 `GET /api/public/demo`；后端没配就是 null */
+const demo = computed(() => app.demoAccount.value);
+/**
+ * 公开引擎（`GET /api/public/agents`）：只含启用中的引擎，顺序按后端的来。
+ *
+ * <p>空数组就整块不显示 —— 拿不到引擎名就不写引擎名，不编。
+ */
+const publicAgents = computed(() => app.publicAgents.value);
+
 const title = computed(() => mode.value === "login" ? "回来继续织。" : mode.value === "register" ? "开一个自己的位置。" : "用一封邮件进来。");
 const next = computed(() => String(route.query.next ?? "/"));
+
+/** 演示账号是异步到的：到了再把演示账号填进表单，不覆盖用户已经输入的内容 */
+watch(
+  demo,
+  (account) => {
+    if (!account) return;
+    if (!email.value) email.value = account.email;
+    if (!password.value) password.value = account.password;
+  },
+  { immediate: true }
+);
 
 async function submit() {
   if (loading.value) return;
@@ -40,7 +72,7 @@ async function submit() {
   }
 }
 
-async function demo() {
+async function demoLogin() {
   loading.value = true;
   error.value = "";
   try {
@@ -66,11 +98,10 @@ async function demo() {
         <h1>先做一个<br /><em>小的。</em></h1>
         <p>不用等到准备好。网站可以反复修改，像一张永远没写完的稿纸。</p>
       </div>
+      <!-- 纯几何装饰：只有浏览器窗口和色块，没有任何编造的站名 / 域名 -->
       <div class="auth-art-card" aria-hidden="true">
-        <div class="auth-browser"><i /><i /><i /><span>mori.loom</span></div>
+        <div class="auth-browser"><i /><i /><i /></div>
         <div class="auth-mini-site">
-          <small>FLOWER STUDIO / 01</small>
-          <strong>把山野的花，<br />带回日常。</strong>
           <span class="auth-line" />
           <div class="auth-dots"><i /><i /><i /></div>
         </div>
@@ -89,9 +120,14 @@ async function demo() {
         <div class="auth-head">
           <span class="eyebrow">{{ mode === 'login' ? 'WELCOME BACK' : mode === 'register' ? 'NEW ACCOUNT' : 'PASSWORDLESS' }}</span>
           <h2>{{ title }}</h2>
-          <p v-if="mode === 'login'">演示账号已填好。也可以直接进入，不用注册。</p>
-          <p v-else-if="mode === 'register'">最多 2 个站点。免费额度先由平台承担。</p>
+          <p v-if="mode === 'login'">{{ demo ? "演示账号已经填好，也可以直接点下面的按钮进入。" : "还没有账号就先注册一个。" }}</p>
+          <p v-else-if="mode === 'register'">站点位置数量按账号配额分配。注册后可以在设置里看剩余位置。</p>
           <p v-else>我们会发一封一次性邮件。开发环境会直接给你链接，不发邮件。</p>
+        </div>
+
+        <!-- 引擎名来自公开接口 `GET /api/public/agents`；拿不到就整块不显示，不编引擎名 -->
+        <div v-if="publicAgents.length" class="composer-pills" style="margin-bottom: 18px">
+          <span v-for="agent in publicAgents" :key="agent.id" class="mini-pill"><Cpu :size="13" /> {{ agent.name }}</span>
         </div>
 
         <form @submit.prevent="submit">
@@ -105,7 +141,7 @@ async function demo() {
           </label>
           <label v-if="mode !== 'magic'" class="field">
             <span>密码</span>
-            <div class="input-with-icon"><KeyRound :size="15" /><input v-model="password" type="password" required minlength="10" autocomplete="current-password" placeholder="至少 10 位" /></div>
+            <div class="input-with-icon"><KeyRound :size="15" /><input v-model="password" type="password" required :minlength="mode === 'register' ? 10 : undefined" autocomplete="current-password" :placeholder="mode === 'register' ? '至少 10 位' : '输入密码'" /></div>
           </label>
           <p v-if="error" class="form-error">{{ error }}</p>
           <button class="btn primary lg full" :disabled="loading">
@@ -124,13 +160,20 @@ async function demo() {
           </div>
         </div>
 
-        <div class="auth-divider"><span>或者</span></div>
-        <button class="btn ghost lg full" :disabled="loading" @click="demo">
-          <Sparkles :size="16" /> 用演示账号进入
-        </button>
+        <!-- 演示账号来自公开接口 `/api/public/demo`；后端没配时连入口都不出现 -->
+        <template v-if="demo">
+          <div class="auth-divider"><span>或者</span></div>
+          <button class="btn ghost lg full" :disabled="loading" @click="demoLogin">
+            <Sparkles :size="16" /> 用演示账号进入
+          </button>
+          <div class="auth-small">
+            <span>演示账号：{{ demo.displayName }} · {{ demo.email }} / {{ demo.password }}</span>
+            <RouterLink to="/center">先看网站中心 →</RouterLink>
+          </div>
+        </template>
 
-        <div class="auth-small">
-          <span>演示账号：lin@loom.local / loom1234</span>
+        <div v-else class="auth-small">
+          <span>还没有演示账号，注册一个就能开始。</span>
           <RouterLink to="/center">先看网站中心 →</RouterLink>
         </div>
       </div>

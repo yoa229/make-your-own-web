@@ -1,0 +1,83 @@
+server:
+  port: 8080
+  servlet:
+    session:
+      timeout: 7d
+      cookie:
+        http-only: true
+        same-site: lax
+
+spring:
+  application:
+    name: loom
+  jackson:
+    serialization:
+      write-dates-as-timestamps: false
+    default-property-inclusion: non_null
+
+  # ---------------------------------------------------------------- 数据源
+  # createDatabaseIfNotExist=true：库不存在时自动建（loom 是独立库，不与 acounting 混用）
+  datasource:
+    url: jdbc:mysql://localhost:3306/loom?useUnicode=true&characterEncoding=UTF-8&serverTimezone=Asia/Shanghai&allowMultiQueries=true&createDatabaseIfNotExist=true&allowPublicKeyRetrieval=true&useSSL=false
+    username: ${LOOM_DB_USER:root}
+    password: ${LOOM_DB_PASSWORD:1234}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    hikari:
+      maximum-pool-size: 10
+      minimum-idle: 2
+      connection-timeout: 10000
+
+  # 启动时执行 schema.sql（全部是 CREATE TABLE IF NOT EXISTS，可重复跑）
+  sql:
+    init:
+      mode: always
+      schema-locations: classpath:schema.sql
+      continue-on-error: false
+
+# ---------------------------------------------------------------- MyBatis-Plus
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+    # 开发期打印 SQL；生产改成 NoLoggingImpl
+    log-impl: org.apache.ibatis.logging.slf4j.Slf4jImpl
+  global-config:
+    banner: false
+    db-config:
+      # 业务自己生成带前缀的 id（u_ / site_ / ses_ ...），不用自增
+      id-type: input
+
+loom:
+  # ------------------------------------------------------------------ yml 里只剩两类配置
+  #  1) 密钥与机器位置：不该给管理员在后台改；
+  #  2) 演示账号：部署决策。
+  # 可调业务参数（免费额度 / 超时 / 站点上限 / 输出上限 / 新用户站点数）全部在数据库
+  # 的 app_settings 表里，管理员在后台改完立刻生效，不需要改这个文件、更不需要重启。
+  # 默认值与键名见 com.loom.common.settings.AppSetting，启动时只补缺、不覆盖。
+
+  # 数据根目录：站点工作区、发布产物、版本库仍在这里（这些是文件，不该进数据库）
+  data-dir: ${LOOM_DATA_DIR:./loom-data}
+  # API Key 加密主密钥（Base64 的 32 字节）。不配置则自动生成到 {data-dir}/.secret-key
+  secret-key: ${LOOM_SECRET_KEY:}
+  # 站点历史用的 git 可执行文件
+  git-exe: ${LOOM_GIT_EXE:git}
+  # 首次启动（用户表为空）时创建演示管理员；生产环境务必设为 false
+  demo-seed: ${LOOM_DEMO_SEED:true}
+  # 演示账号（前端从 /api/public/demo 读同一份，不需要再写一遍）
+  demo-email: ${LOOM_DEMO_EMAIL:lin@loom.local}
+  demo-password: ${LOOM_DEMO_PASSWORD:loom1234}
+  demo-display-name: 林知夏
+
+  # 模型接入
+  # 每一把 Key 都跟模型走：models.api_key_cipher（平台模型由管理员在后台填）。
+  # 平台不再有「按供应商配 Key」的配置项。
+  # 超时与单次输出上限是可调业务参数，在 app_settings 表里（model.timeout-seconds /
+  # model.connect-timeout-seconds / model.max-output-tokens），不在这里。
+  model:
+    # 需要时可按供应商覆盖 Base URL（模型自己填了 base_url 时以模型为准）
+    # base-urls:
+    #   DEEPSEEK: https://api.deepseek.com
+
+logging:
+  level:
+    root: INFO
+    com.loom: INFO

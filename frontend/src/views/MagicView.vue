@@ -29,7 +29,7 @@ onMounted(async () => {
     <div v-if="!error" class="magic-state">
       <Loader2 :size="24" class="spin" />
       <h1>正在打开你的工作台…</h1>
-      <p>验证一次性链接，只需要一秒钟。</p>
+      <p>正在验证一次性链接。</p>
     </div>
     <div v-else class="magic-state">
       <AlertTriangle :size="24" />

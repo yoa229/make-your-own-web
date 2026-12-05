@@ -13,12 +13,13 @@ export default defineConfig({
     port: 5173,
     strictPort: true,
     proxy: {
-      "/api": "http://127.0.0.1:8088",
-      "/s/": "http://127.0.0.1:8088"
+      "/api": "http://127.0.0.1:8080",
+      "/s/": "http://127.0.0.1:8080"
     }
   },
   build: {
-    outDir: "../src/main/resources/static",
+    // 前端不再打进后端 jar，产物由 Nginx 直接托管
+    outDir: "dist",
     emptyOutDir: true
   }
 });

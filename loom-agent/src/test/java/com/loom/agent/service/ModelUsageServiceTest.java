@@ -1,0 +1,288 @@
+package com.loom.agent.service;
+
+import com.loom.agent.AgentTestApplication;
+import com.loom.agent.dto.AgentDtos;
+import com.loom.agent.model.ModelDef;
+import com.loom.agent.model.ModelUsage;
+import com.loom.agent.repository.ModelUsageMapper;
+import com.loom.common.api.BizException;
+import com.loom.common.api.ErrorCode;
+import com.loom.common.settings.AppSetting;
+import com.loom.common.settings.SettingsService;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.util.ArrayList;
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * 平台免费额度的集成测试。
+ *
+ * <p>真实 Spring 上下文 + 真 MySQL（{@code loom_test}），{@code @Transactional} 让每个用例
+ * 结束时回滚，{@code model_usage} 里不留数据。
+ *
+ * <p>额度<b>不再来自 yml</b>：它是 {@code app_settings} 里的一行
+ * （{@code free-token-quota}），所以这里用 {@link SettingsService#update} 把它压到 1000，
+ * 这样"刚好够 / 超一点"都能用很小的数字讲清楚（生产值是 50 万，逻辑完全一样）。
+ * 用例结束（事务回滚 + {@link SettingsService#invalidate()}）后值回到默认的 500000。
+ *
+ * <p>盯住四件事：
+ * <ol>
+ *   <li>额度只对 {@code category='system'} 的平台模型生效；</li>
+ *   <li>用量是<b>原子累加</b>：一行一个 {@code (user, model)} 账本；</li>
+ *   <li>执行前校验用的是"已用 + 预计"，边界上取等号（正好用完）仍然允许；</li>
+ *   <li>平台模型归调用者本人（{@code owner_id == 我}，也就是这把 Key 是他自己出的）
+ *       时不限额 —— 花自己的钱，平台不该拦。</li>
+ * </ol>
+ */
+@SpringBootTest(classes = AgentTestApplication.class)
+@Transactional
+class ModelUsageServiceTest {
+
+    private static final String USER = "u_1";
+    private static final String OTHER = "u_2";
+    /** 平台模型的 owner：创建它、并且出的就是这把 Key 的管理员 */
+    private static final String ADMIN = "u_admin";
+    private static final String PLATFORM_MODEL = "deepseek-flash";
+    /** 用例里的额度（比 50 万小得多，便于讲清边界） */
+    private static final String TEST_QUOTA = "1000";
+
+    @Autowired
+    private ModelUsageService usage;
+
+    @Autowired
+    private ModelUsageMapper usageMapper;
+
+    @Autowired
+    private SettingsService settings;
+
+    @BeforeEach
+    void useSmallQuota() {
+        // update 会同时让缓存失效，所以后面的读一定是 1000 而不是上下文里缓存住的 500000
+        settings.update(AppSetting.FREE_TOKEN_QUOTA.key(), TEST_QUOTA);
+    }
+
+    @AfterEach
+    void forgetQuota() {
+        // 事务回滚后库里这行回到默认值，缓存也要跟着丢掉（上下文在同一次构建里被复用）
+        settings.invalidate();
+    }
+
+    // ------------------------------------------------------------ 校验
+
+    @Test
+    @DisplayName("★ 额度够：已用 0 + 预计 900 ≤ 1000，允许执行")
+    void allowsWhenQuotaRemains() {
+        usage.ensureQuota(USER, platformModel(), 900);
+
+        // 边界：正好用完也算够（不会因为差 1 个 token 就拒绝）
+        usage.addTokens(USER, PLATFORM_MODEL, 800);
+        usage.ensureQuota(USER, platformModel(), 200);
+    }
+
+    @Test
+    @DisplayName("★ 额度不够：已用 + 预计 超过免费额度 → FREE_QUOTA_EXHAUSTED")
+    void rejectsWhenQuotaExhausted() {
+        usage.addTokens(USER, PLATFORM_MODEL, 900);
+
+        assertThatThrownBy(() -> usage.ensureQuota(USER, platformModel(), 200))
+                .isInstanceOf(BizException.class)
+                .hasMessageContaining("平台免费额度已用完")
+                .hasMessageContaining("1000 tokens")
+                .hasMessageContaining("添加自己的模型")
+                .extracting(e -> ((BizException) e).errorCode())
+                .isEqualTo(ErrorCode.FREE_QUOTA_EXHAUSTED);
+    }
+
+    @Test
+    @DisplayName("★ 额度按「用户 + 模型」结算：别人的用量不算在我头上")
+    void quotaIsPerUserAndModel() {
+        usage.addTokens(OTHER, PLATFORM_MODEL, 1000);
+
+        // 别人用光了，我还能跑
+        usage.ensureQuota(USER, platformModel(), 900);
+        assertThat(usage.tokensUsed(USER, PLATFORM_MODEL)).isZero();
+        assertThat(usage.tokensUsed(OTHER, PLATFORM_MODEL)).isEqualTo(1000);
+
+        // 同一个用户换一个平台模型，是另一本账
+        usage.ensureQuota(USER, platformModel("deepseek-v4-pro"), 900);
+    }
+
+    @Test
+    @DisplayName("★ 用户自建模型不受平台额度限制")
+    void userModelsAreUnlimited() {
+        usage.addTokens(USER, PLATFORM_MODEL, 1000);
+
+        // 自己的模型：一分钱额度都不用，跑多大都行
+        usage.ensureQuota(USER, userModel("my-model"), 999_999);
+        assertThat(usage.tokensUsed(USER, "my-model")).isZero();
+    }
+
+    @Test
+    @DisplayName("★ 平台模型归调用者自己（owner_id == 我）：花自己的钱，不限额")
+    void platformModelOwnedByCallerIsUnlimited() {
+        // 账本先把 1000 额度用光：换成别的用户，下一轮一定被拦
+        usage.addTokens(ADMIN, PLATFORM_MODEL, 1000);
+
+        // 出这把 Key 的管理员自己调用：不该被自己付过费的额度挡住
+        usage.ensureQuota(ADMIN, platformModel(), 999_999);
+
+        AgentDtos.UsageView view = usage.viewsFor(ADMIN, List.of(platformModel())).get(0);
+        assertThat(view.unlimited()).isTrue();
+        assertThat(view.quotaTokens()).isNull();
+        assertThat(view.remainingTokens()).isNull();
+    }
+
+    @Test
+    @DisplayName("★ 平台模型归别人：其他用户照常按 50 万额度拦")
+    void platformModelOwnedBySomeoneElseIsLimited() {
+        usage.addTokens(USER, PLATFORM_MODEL, 1000);
+
+        assertThatThrownBy(() -> usage.ensureQuota(USER, platformModel(), 1))
+                .isInstanceOf(BizException.class)
+                .extracting(e -> ((BizException) e).errorCode())
+                .isEqualTo(ErrorCode.FREE_QUOTA_EXHAUSTED);
+
+        AgentDtos.UsageView view = usage.viewsFor(USER, List.of(platformModel())).get(0);
+        assertThat(view.unlimited()).isFalse();
+        assertThat(view.quotaTokens()).isEqualTo(1000);
+    }
+
+    @Test
+    @DisplayName("额度配成负数 = 不限（运维开关）：不拦截，视图里也标 unlimited")
+    void negativeQuotaMeansUnlimited() {
+        assertThat(usage.quotaTokens()).isEqualTo(1000);
+
+        // 同一条路径、同一个 Service：只是把设置项改成 -1（运维开关）
+        settings.update(AppSetting.FREE_TOKEN_QUOTA.key(), "-1");
+        try {
+            assertThat(usage.quotaTokens()).isEqualTo(-1);
+
+            usage.addTokens(USER, PLATFORM_MODEL, 999_999);
+            usage.ensureQuota(USER, platformModel(), 999_999);
+
+            AgentDtos.UsageView view = usage.viewsFor(USER, List.of(platformModel())).get(0);
+            assertThat(view.tokensUsed()).isEqualTo(999_999);
+            assertThat(view.unlimited()).isTrue();
+            assertThat(view.quotaTokens()).isNull();
+            assertThat(view.remainingTokens()).isNull();
+        } finally {
+            settings.update(AppSetting.FREE_TOKEN_QUOTA.key(), TEST_QUOTA);
+        }
+    }
+
+    // ------------------------------------------------------------ 记账
+
+    @Test
+    @DisplayName("★ 累加是原子的那种累加：多次记账合并成一行，last_used_at 更新")
+    void accumulatesInSingleRow() {
+        usage.addTokens(USER, PLATFORM_MODEL, 120);
+        usage.addTokens(USER, PLATFORM_MODEL, 30);
+        usage.addTokens(USER, PLATFORM_MODEL, 50);
+
+        assertThat(usage.tokensUsed(USER, PLATFORM_MODEL)).isEqualTo(200);
+        assertThat(usageMapper.selectList(null)).hasSize(1);
+
+        ModelUsage row = usageMapper.selectList(null).get(0);
+        assertThat(row.getUserId()).isEqualTo(USER);
+        assertThat(row.getModelId()).isEqualTo(PLATFORM_MODEL);
+        assertThat(row.getTokensUsed()).isEqualTo(200L);
+        assertThat(row.getLastUsedAt()).isNotNull();
+        assertThat(row.getCreatedAt()).isNotNull();
+        assertThat(row.getUpdatedAt()).isNotNull();
+    }
+
+    @Test
+    @DisplayName("没有用量时读出来是 0；<= 0 的用量与空 ids 一律忽略")
+    void ignoresInvalidWrites() {
+        assertThat(usage.tokensUsed(USER, PLATFORM_MODEL)).isZero();
+
+        usage.addTokens(USER, PLATFORM_MODEL, 0);
+        usage.addTokens(USER, PLATFORM_MODEL, -10);
+        usage.addTokens(null, PLATFORM_MODEL, 10);
+        usage.addTokens(USER, " ", 10);
+
+        assertThat(usageMapper.selectList(null)).isEmpty();
+    }
+
+    // ------------------------------------------------------------ 用量视图
+
+    @Test
+    @DisplayName("★ GET /api/users/me/usage 的数据：平台模型带额度，自建模型 unlimited")
+    void usageViews() {
+        usage.addTokens(USER, PLATFORM_MODEL, 250);
+
+        List<ModelDef> visible = new ArrayList<>();
+        visible.add(platformModel(PLATFORM_MODEL));
+        visible.add(platformModel("deepseek-v4-pro"));
+        visible.add(userModel("my-model"));
+
+        List<AgentDtos.UsageView> views = usage.viewsFor(USER, visible);
+
+        assertThat(views).hasSize(3);
+
+        AgentDtos.UsageView flash = views.get(0);
+        assertThat(flash.modelId()).isEqualTo(PLATFORM_MODEL);
+        assertThat(flash.modelName()).isEqualTo("平台模型 " + PLATFORM_MODEL);
+        assertThat(flash.tokensUsed()).isEqualTo(250);
+        assertThat(flash.quotaTokens()).isEqualTo(1000);
+        assertThat(flash.remainingTokens()).isEqualTo(750);
+        assertThat(flash.unlimited()).isFalse();
+
+        // 没跑过的平台模型：0 / 1000
+        AgentDtos.UsageView pro = views.get(1);
+        assertThat(pro.tokensUsed()).isZero();
+        assertThat(pro.remainingTokens()).isEqualTo(1000);
+
+        // 自建模型：不占平台额度
+        AgentDtos.UsageView mine = views.get(2);
+        assertThat(mine.unlimited()).isTrue();
+        assertThat(mine.quotaTokens()).isNull();
+        assertThat(mine.remainingTokens()).isNull();
+    }
+
+    @Test
+    @DisplayName("额度用完后剩余额度是 0，不会出现负数")
+    void remainingNeverNegative() {
+        usage.addTokens(USER, PLATFORM_MODEL, 1200);
+
+        AgentDtos.UsageView view = usage.viewsFor(USER, List.of(platformModel(PLATFORM_MODEL))).get(0);
+
+        assertThat(view.tokensUsed()).isEqualTo(1200);
+        assertThat(view.remainingTokens()).isZero();
+    }
+
+    // ------------------------------------------------------------ 辅助
+
+    private static ModelDef platformModel() {
+        return platformModel(PLATFORM_MODEL);
+    }
+
+    private static ModelDef platformModel(String id) {
+        ModelDef model = new ModelDef();
+        model.setId(id);
+        model.setName("平台模型 " + id);
+        model.setCategory(ModelDef.CATEGORY_SYSTEM);
+        model.setOwnerId("u_admin");
+        model.setProtocols(new ArrayList<>(List.of("OPENAI")));
+        return model;
+    }
+
+    private static ModelDef userModel(String id) {
+        ModelDef model = new ModelDef();
+        model.setId(id);
+        model.setName("我的模型 " + id);
+        model.setCategory(ModelDef.CATEGORY_USER);
+        model.setOwnerId(USER);
+        model.setProtocols(new ArrayList<>(List.of("OPENAI")));
+        return model;
+    }
+}
