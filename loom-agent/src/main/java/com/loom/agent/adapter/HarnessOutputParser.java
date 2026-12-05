@@ -33,7 +33,19 @@ final class HarnessOutputParser {
     interface Listener {
         void thinking(String text);
 
+        /** harness 正文（从 stream-json 的 assistant text 块解析出来的） */
         void text(String text);
+
+        /**
+         * 认不出的原文（非 JSON 行、解析失败的 JSON）。
+         *
+         * <p>和 {@link #text} 分开是为了让上层能区分"它真的回了一段话"与
+         * "它只是往 stdout 里打了点东西" —— 后者不该被当成对话轮的回复。
+         * 默认实现并入 {@code text}，老的实现与测试不用改。
+         */
+        default void raw(String line) {
+            text(line);
+        }
 
         void tool(String kind, String title, String detail);
 
@@ -49,14 +61,14 @@ final class HarnessOutputParser {
             return;
         }
         if (!line.startsWith("{")) {
-            listener.text(clip(line) + "\n");
+            listener.raw(clip(line) + "\n");
             return;
         }
         JsonNode node;
         try {
             node = JSON.readTree(line);
         } catch (Exception e) {
-            listener.text(clip(line) + "\n");
+            listener.raw(clip(line) + "\n");
             return;
         }
         String type = node.path("type").asText("");

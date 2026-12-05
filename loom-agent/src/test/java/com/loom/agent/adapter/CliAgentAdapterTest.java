@@ -100,8 +100,8 @@ class CliAgentAdapterTest {
     }
 
     @Test
-    @DisplayName("★ 假 harness 什么都不写 → 报「零改动」，并附输出尾部")
-    void reportsZeroChanges() throws IOException {
+    @DisplayName("★ 假 harness 只在 stdout 上打杂项、既不写文件也不回话 → 报「零改动」")
+    void reportsZeroChangesWhenNothingHappens() throws IOException {
         Path script = fakeHarness("noop",
                 "@echo off\r\necho nothing-to-do\r\nexit /b 0\r\n",
                 "#!/bin/sh\necho nothing-to-do\n");
@@ -109,11 +109,39 @@ class CliAgentAdapterTest {
         Sink sink = new Sink();
         assertThatThrownBy(() -> adapter.run(context(script, "随便改改"), sink))
                 .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("没有改动任何文件")
+                // ★ 这句是"没给出可供展示的回复"，不是"没有改动任何文件"：
+                //   stdout 上的杂项原文不算模型的回复，所以仍然要报错
+                .hasMessageContaining("没有给出可供展示的回复")
                 // 输出尾部要带上，否则用户没法排查
                 .hasMessageContaining("输出尾部");
 
         assertThat(sink.tools).noneMatch(event -> "write".equals(event.kind()));
+        assertThat(publicDir.toFile().list()).isEmpty();
+    }
+
+    @Test
+    @DisplayName("★ 对话轮：harness 回了话但没改文件（exit=0）→ 成功，不报错")
+    void conversationTurnWithoutChangesSucceeds() throws IOException {
+        // 真实场景：用户只发一句「你好」。claude 会正常回一段话、一个 tool_use 都不发。
+        // 以前这里被判成"改动没有生效"，等于告诉用户"你的问候失败了"。
+        //
+        // 注意：假 harness 的输出必须是 ASCII —— Windows 的 .cmd 走的是当前代码页，
+        // 中文会被 echo 成乱码，JSON 跟着坏掉，就测不到"解析出 assistant 正文"这条路了。
+        String json = "{\"type\":\"assistant\",\"message\":{\"content\":"
+                + "[{\"type\":\"text\",\"text\":\"hello there, tell me what to change\"}]}}";
+        Path script = fakeHarness("talker",
+                "@echo off\r\necho " + json + "\r\nexit /b 0\r\n",
+                "#!/bin/sh\necho '" + json + "'\n");
+
+        Sink sink = new Sink();
+        adapter.run(context(script, "hi"), sink);
+
+        // 回复要以 delta 推给前端
+        assertThat(sink.deltas).anyMatch(t -> t.contains("tell me what to change"));
+        // 并明确告诉用户这一轮没有改动文件
+        assertThat(sink.tools)
+                .anyMatch(event -> event.title().contains("本轮没有改动文件"));
+        // 站内确实没多出文件
         assertThat(publicDir.toFile().list()).isEmpty();
     }
 

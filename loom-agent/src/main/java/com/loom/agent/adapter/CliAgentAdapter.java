@@ -229,9 +229,36 @@ public class CliAgentAdapter implements AgentAdapter {
         WorkspaceDiff.Snapshot after = WorkspaceDiff.capture(siteRoot, publicDir, gitExe);
         List<String> changed = WorkspaceDiff.changed(before, after);
         if (changed.isEmpty()) {
-            // 注意：这里不能用 exit code 判断成败 —— harness 正常退出也可能什么都没写
-            throw new IllegalStateException("harness 运行结束但没有改动任何文件（退出码 " + exit
-                    + "），这次改动没有生效。它的输出尾部：\n" + capture.tail());
+            // 零改动**不等于失败** —— 要看它有没有说话。
+            //
+            // 实测（claude-code 2.1.201）：用户只发一句「你好」，harness 会正常回一段话、
+            // 一个 tool_use 都不发、`num_turns=1`、`permission_denials=[]`、exit=0。
+            // 这是**合法结果**：寒暄、提问、澄清需求本来就不该改文件。以前这里无条件抛
+            // 「没有改动任何文件」，等于告诉用户"你的问候失败了"。
+            //
+            // 所以判据改成三条同时满足才算成功：
+            //   ① exit == 0（harness 自己认为成功）
+            //   ② 它确实说了话（有可展示的回复，而不是闷头跑完什么都没发生）
+            //   ③ 没有站外改动（上面 checkOutsideChanges 已经过）
+            String said = capture.replyText();
+            if (exit == 0 && capture.sawAssistantText() && !said.isBlank()) {
+                sink.tool(event("check", "本轮没有改动文件",
+                        "harness 回复了内容，但没有修改站点文件（对话轮）", 60));
+                log.info("[agent] CLI 适配器完成（对话轮，无文件改动）：engine={} exit=0 回复 {} 字",
+                        agent.getId(), said.length());
+                return;
+            }
+            // 剩下的才是真失败：要么 harness 报错退出，要么它既没改文件也没说话
+            String why;
+            if (exit != 0) {
+                why = "harness 以退出码 " + exit + " 结束，且没有改动任何文件";
+            } else if (!capture.sawAssistantText()) {
+                why = "harness 正常结束，但没有改动文件、也没有给出可供展示的回复"
+                        + "（stdout 上只有杂项输出，可能是启动参数或鉴权有问题）";
+            } else {
+                why = "harness 正常结束，但既没有改动文件，也没有输出任何内容";
+            }
+            throw new IllegalStateException(why + "，这次改动没有生效。它的输出尾部：\n" + capture.tail());
         }
 
         int written = 0;
@@ -454,6 +481,8 @@ public class CliAgentAdapter implements AgentAdapter {
         private final EventSink sink;
         private final RunContext context;
         private final StringBuilder reply = new StringBuilder();
+        /** 是否收到过**解析出来的** assistant 正文（区别于 stdout 上的杂项原文） */
+        private boolean sawAssistantText;
         private final Deque<String> tail = new ArrayDeque<>();
         private int tailChars;
         private long lastHeartbeat = System.currentTimeMillis();
@@ -503,8 +532,16 @@ public class CliAgentAdapter implements AgentAdapter {
 
         @Override
         public void text(String text) {
+            sawAssistantText = true;
             reply.append(text);
             sink.delta(text);
+        }
+
+        /** 认不出的原文：照样给用户看，但**不算**"模型回了一段话" */
+        @Override
+        public void raw(String line) {
+            reply.append(line);
+            sink.delta(line);
         }
 
         @Override
@@ -518,6 +555,10 @@ public class CliAgentAdapter implements AgentAdapter {
         @Override
         public void usage(int totalTokens) {
             sink.usage(totalTokens);
+        }
+
+        private boolean sawAssistantText() {
+            return sawAssistantText;
         }
 
         private String replyText() {
