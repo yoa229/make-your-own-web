@@ -206,9 +206,24 @@ ARG DSH_VERSION=0.1.2-rc.1
 # 装完**当场**验证可执行：`claude --version` / `dsh --version` 只要有一个跑不起来，
 # 构建就失败（缺 glibc、原生包没下下来、软链没建对，都会在这一步暴露），
 # 而不是等服务器上用户点了"发送"才发现引擎不可用。
-# 收尾 `npm cache clean --force`：npm 的 tarball 缓存默认在 /root/.npm，
-# 不清掉就是白多几百 MB 镜像层（它对这个镜像没有任何用处）。
-RUN set -eu; \
+#
+# ★ npm 缓存挂载（--mount=type=cache,target=/root/.npm）
+#   这两个包合计约 460 MB（claude-code 里塞了个 ~235 MB 的 linux-x64 原生二进制，
+#   dsh 展开后 24945 个文件），2 核机器上光是下载+解包就要 3-8 分钟。
+#
+#   为什么必须挂缓存而不是靠层缓存：
+#     BuildKit 的层缓存只在"这条 RUN 之前的所有层都没变"时命中。而这条 RUN 的上游是
+#     COPY --from=node（稳定）——听起来够用，但只要 Dockerfile 里这条 RUN **之前**有任何
+#     一处改动（换 Node 版本、加一个 apt 包、调整注释以外的指令），整条链就作废，
+#     460 MB 要从头再下一遍。缓存挂载存在构建机的 /var/lib/docker/buildkit 里，
+#     **不受层失效影响**，下次最多只是重新解包。
+#
+#   所以这里不再 `npm cache clean --force`：
+#     缓存是挂载进来的临时目录，**不进镜像层**，镜像体积一分不涨；
+#     而清掉它等于每次重建都白下 460 MB。
+#     （真要清，`docker builder prune` 会连它一起清掉，见 deploy/DEPLOY.md 的运维章节。）
+RUN --mount=type=cache,target=/root/.npm \
+    set -eu; \
     if [ -n "${NPM_REGISTRY:-}" ]; then \
       REG="--registry=${NPM_REGISTRY}"; \
       echo "[build] npm registry = ${NPM_REGISTRY}"; \
@@ -219,7 +234,6 @@ RUN set -eu; \
     npm install -g --no-audit --no-fund ${REG} \
         "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
         "@deepseek-ai/dsh@${DSH_VERSION}"; \
-    npm cache clean --force; \
     echo "[build] node    = $(node --version)"; \
     echo "[build] npm     = $(npm --version)"; \
     echo "[build] claude  = $(claude --version)"; \

@@ -392,7 +392,9 @@ time docker compose build nginx       # 前端：npm ci + vite build
 ```
 
 > 机器是 2 核，构建期会把 CPU 打满，这期间别在上面跑别的重活。
-> 另外别随手 `docker builder prune` —— 它会把 Maven 的 jar 缓存一起清掉，下次构建又得重新下几十分钟。
+> 另外别随手 `docker builder prune` —— 它会把 Maven 的 jar 缓存（`/root/.m2`）
+> 和 npm 的 tarball 缓存（`/root/.npm`）一起清掉，下次构建得重新下约 0.5 GB
+> （Maven 依赖 + 两个 harness CLI），2 核机器上要 8-15 分钟。
 > 磁盘吃紧（§1 要求 ≥ 20 GB）时再清，清完心里有数就行。
 > 嫌慢就走 §5.2 的方案 A / B。
 
@@ -1307,7 +1309,7 @@ landlock/权限类错误，可以先给这个服务加 `security_opt: ["seccomp=
 | Node 22 运行时（`node` + npm） | ≈ 130 MB | 从 `node:22-bookworm-slim` COPY；只留 node 与 npm（corepack 已删） |
 | `@anthropic-ai/claude-code` | ≈ 235 MB | 平台原生二进制 ~230 MB，`install.cjs` 用**硬链接**放到 `bin/claude.exe`，只有一份实体（本机 `fsutil hardlink list` 确认两个路径同一个 inode） |
 | `@deepseek-ai/dsh` | ≈ 222 MB | 纯 JS，24945 个文件（本机实测目录大小） |
-| npm 缓存 | 0 | 构建时 `npm cache clean --force` 清掉了 |
+| npm 缓存 | 0（进镜像的部分） | 挂在 `--mount=type=cache,target=/root/.npm` 上，**不进镜像层**；但它会占构建机磁盘约 0.5 GB |
 | **合计** | **≈ +0.55–0.6 GB** | 比"预计 +200–400 MB"要高：主要是两个 CLI 各自的 200+ MB 原生/JS 负载 |
 
 > 所以构建机/服务器的磁盘按 §1 的 ≥20 GB 仍然够，但 `docker builder prune`
