@@ -76,7 +76,44 @@ public class SessionController {
         return runService.run(user, id, body.content());
     }
 
-    /** 取消正在运行的任务 */
+    /**
+     * 这一轮跑到哪儿了（运行快照）。
+     *
+     * <p>SSE 流归页面组件所有：切到别的页面 → 组件卸载 → 流断开，服务端的运行却继续。
+     * 这个接口让用户<b>回到页面时能补齐现场</b>（阶段 / 已累积的正文与思考 / 工具事件 /
+     * 已跑多少秒），而不是对着一个空对话干等。
+     *
+     * <p>没有正在运行、也没有刚结束的快照时返回 200 + {@code running=false}
+     * （<b>不是</b> 404）：前端拿它当"正常加载会话"的信号，少一种分支要处理。
+     */
+    @GetMapping("/{id}/run")
+    public ApiResponse<AgentDtos.RunStateView> run(@PathVariable String id) {
+        User user = authService.requireCurrent();
+        return ApiResponse.ok(runService.runState(user.getId(), id));
+    }
+
+    /**
+     * 请求停止正在跑的那一轮。
+     *
+     * <p>返回 200 只代表<b>请求已送出</b>：{@code RunRegistry.cancel} 置标志 + 中断工作线程，
+     * {@code CliAgentAdapter} 的看门狗在 200ms 内杀掉整棵进程树 —— 真正停下来要几秒，
+     * 所以前端接着轮询 {@link #run(String)} 直到 {@code running=false}。
+     *
+     * <p>没有在跑的任务时是 409（{@code 40015 RUN_NOT_ACTIVE}），不是静默成功：
+     * 页面据此把手上的"运行中"状态清掉，而不是一直显示一个早已结束的进度条。
+     */
+    @PostMapping("/{id}/run/cancel")
+    public ApiResponse<AgentDtos.CancelRunResponse> cancelRun(@PathVariable String id) {
+        User user = authService.requireCurrent();
+        return ApiResponse.ok(runService.cancelRun(user.getId(), id));
+    }
+
+    /**
+     * 取消正在运行的任务（旧口径：{@code cancelled=false} 表示当时没有在跑）。
+     *
+     * <p>保留它是因为 README / 系统设计文档里写着这个路径；新前端一律走
+     * {@link #cancelRun(String)} —— 那个在没有在跑时给 409，界面能直接说清"已经停了"。
+     */
     @PostMapping("/{id}/cancel")
     public ApiResponse<AgentDtos.CancelResponse> cancel(@PathVariable String id) {
         User user = authService.requireCurrent();

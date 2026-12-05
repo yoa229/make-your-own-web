@@ -749,6 +749,31 @@ h1, h2, h3, h4, p { margin: 0; }
 .agent-thinking { display: flex; align-items: center; gap: 7px; margin-top: 10px; font-size: 10px; color: var(--muted); }
 .thinking-dots { animation: blink 1.2s infinite; }
 @keyframes blink { 50% { opacity: .25; } }
+/* ---------- 运行进度卡（切走页面再回来时接续的那一路） ----------
+   它回答三个问题：跑了多久、现在在做什么、怎么停。粘在对话区顶部：
+   正文再长也不该让这张卡滚出视野 —— 用户是回来找它的。 */
+.run-progress {
+  position: sticky; top: 0; z-index: 2;
+  border: 1px solid var(--line); border-radius: 10px;
+  background: var(--paper-2);
+  padding: 10px 12px; margin-bottom: 18px;
+  box-shadow: 0 6px 18px rgba(21,23,19,.06);
+}
+.run-progress-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.run-progress-title { display: flex; align-items: center; gap: 6px; font-size: 10px; color: var(--muted); }
+.run-progress-title b { font-family: var(--mono); font-size: 10px; font-weight: 500; color: var(--ink); letter-spacing: .02em; }
+.run-progress-top .btn.sm { padding: 3px 8px; font-size: 9px; }
+.run-progress-phase { margin: 6px 0 8px; font-size: 10.5px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.run-progress-track { height: 2px; border-radius: 99px; background: var(--line); overflow: hidden; }
+/* 进度条不表示百分比（谁也不知道 harness 还要多久）：来回滑动表示"还活着" */
+.run-progress-track i { display: block; height: 100%; width: 38%; border-radius: 99px; background: var(--moss); animation: run-progress-slide 1.4s var(--ease) infinite; }
+@keyframes run-progress-slide {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(320%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .run-progress-track i { animation: none; width: 100%; opacity: .5; }
+}
 .composer { border-top: 1px solid var(--line); padding: 12px 16px 14px; background: var(--paper-2); }
 .composer textarea { width: 100%; border: 0; outline: 0; background: transparent; resize: none; font-size: 12.5px; line-height: 1.7; min-height: 42px; }
 .composer textarea::placeholder { color: #a4a294; }

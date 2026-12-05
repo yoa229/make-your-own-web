@@ -113,6 +113,17 @@ public enum ErrorCode {
     HARNESS_OUTSIDE_WRITE(40013, HttpStatus.INTERNAL_SERVER_ERROR,
             "外部 harness 修改了站点目录之外的文件"),
 
+    /**
+     * 请求停止，但这一刻已经没有在跑的任务了（{@code POST /api/sessions/{id}/run/cancel}）。
+     *
+     * <p>和 {@link #RUN_ALREADY_ACTIVE} 互为镜像：那个是"想开始却没有空闲"，
+     * 这个是"想停下却已经结束"。两者都是 409 —— 冲突点在会话的运行状态，不是参数写错。
+     *
+     * <p>它<b>不是</b>失败：多半是运行刚好在这几百毫秒里跑完了（前端轮询间隔就是 1.5 秒）。
+     * 前端拿到它应当当作"已经停了"处理，而不是弹一个红色错误。
+     */
+    RUN_NOT_ACTIVE(40015, HttpStatus.CONFLICT, "当前没有正在运行的任务"),
+
     // ---------------- 4xxxx 平台开关（管理员关掉的功能入口）
     /**
      * 自助注册被管理员关掉了（设置项 {@code registration.enabled=false}，默认就是关）。

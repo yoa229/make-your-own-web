@@ -1,4 +1,4 @@
-import type { Site, StreamHandlers } from "@/types";
+import type { RunState, Site, StreamHandlers } from "@/types";
 
 /**
  * 后端统一响应信封。
@@ -118,6 +118,39 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
 
   // DELETE 之类返回 {ok:true} / {deleted:true} 的也要落到 data 上
   return body.data as T;
+}
+
+/**
+ * `GET /api/sessions/{id}/run`：这一轮跑到哪儿了（运行快照）。
+ *
+ * <p>何时调它：**只有"进来时发现已经在跑"这条路**（`onMounted` / 切换会话）。
+ * 本页自己发起的运行走 SSE，事件直接到手上，不需要也不该再轮询 —— 两条路同时跑，
+ * 同一段正文会被渲染两遍。
+ *
+ * <p>三种返回值：`running=true`（还在跑，用 `text` / `thinking` / `tools` 渲染现场）、
+ * `running=false` + `startedAt`（刚跑完，重新拉会话）、
+ * `running=false` + `startedAt===null`（从没跑过，正常加载）。
+ * 会话不存在或不属于自己时抛 404 的 {@link ApiError}（后端不区分这两种情况）。
+ */
+export function fetchRunState(sessionId: string): Promise<RunState> {
+  return api<RunState>(`/api/sessions/${sessionId}/run`);
+}
+
+/**
+ * `POST /api/sessions/{id}/run/cancel`：请求停止正在跑的那一轮。
+ *
+ * <p>200 只代表**请求已送出**：服务端置取消标志 + 中断工作线程，harness 的整棵进程树
+ * 由看门狗杀掉 —— 真正停下来要几秒。所以调用方必须接着轮询 {@link fetchRunState}
+ * 直到 `running=false`，别在这里就当它已经停了。
+ *
+ * <p>没有在跑的任务时后端给 409（`40015 RUN_NOT_ACTIVE`）：那多半是这一轮刚好自己
+ * 跑完了，按"已经停了"处理即可，不是失败。
+ */
+export function cancelRun(sessionId: string): Promise<{ ok: boolean; message: string }> {
+  return api<{ ok: boolean; message: string }>(`/api/sessions/${sessionId}/run/cancel`, {
+    method: "POST",
+    body: "{}"
+  });
 }
 
 /**

@@ -443,6 +443,37 @@ export interface Message {
   events: ToolEvent[];
 }
 
+/**
+ * 一轮运行的现场快照（`GET /api/sessions/{id}/run`）。
+ *
+ * <p>为什么需要它：**SSE 流归页面组件所有** —— 切到别的页面，组件卸载、流就断了，
+ * 而服务端的 harness 还在跑（一次真运行要 60-120 秒）。回到页面时先问这个接口：
+ * `running === true` 就用它渲染现场并轮询，`false` 就按正常加载会话。
+ *
+ * <p>三种状态共用同一份结构，前端不需要区分 404 与空状态：
+ * - `running === true`：`text` / `thinking` / `tools` 是**到目前为止累积的**现场；
+ * - `running === false` 且 `startedAt !== null`：刚跑完，其余字段是最终状态
+ *   （`error` 非空表示失败或被取消）；
+ * - `running === false` 且 `startedAt === null`：这个会话从没跑过。
+ */
+export interface RunState {
+  running: boolean;
+  /** 开始时间（ISO-8601）；从没跑过时为 null */
+  startedAt: string | null;
+  /** 已经跑了多少秒（结束之后冻结在那个值） */
+  elapsedSeconds: number;
+  /** 当前阶段，例如「harness 正在处理 styles.css」 */
+  phase: string | null;
+  /** 累积的正文（`delta` 拼起来的） */
+  text: string;
+  /** 累积的思考内容（只用于展示，后端不持久化） */
+  thinking: string;
+  /** 累积的工具事件；服务端每轮最多保留 50 条（超出丢最早的） */
+  tools: ToolEvent[];
+  /** 失败 / 被取消的原因；正常结束或还在跑时为 null */
+  error: string | null;
+}
+
 export interface Session {
   id: string;
   siteId: string;

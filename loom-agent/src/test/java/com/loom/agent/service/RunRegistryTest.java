@@ -78,4 +78,80 @@ class RunRegistryTest {
         assertThat(interrupted.await(3, TimeUnit.SECONDS)).isTrue();
         worker.join();
     }
+
+    // ------------------------------------------------------------ 运行快照
+
+    @Test
+    @DisplayName("★ 结束后仍能取到快照：running=false、正文还在、耗时被冻结")
+    void finishedSnapshotOutlivesTheRun() throws Exception {
+        RunRegistry registry = new RunRegistry();
+        RunRegistry.ActiveRun run = registry.register("ses_1");
+        run.phase("harness 正在处理 styles.css");
+        run.appendText("先说一句");
+        run.appendThinking("想一想");
+
+        Thread.sleep(1_100);
+        registry.remove("ses_1");
+
+        RunRegistry.Snapshot snapshot = registry.latest("ses_1");
+        assertThat(snapshot).isNotNull();
+        // 页面回来时最要紧的就是这个 false：它表示"可以重新加载会话了"
+        assertThat(snapshot.running()).isFalse();
+        assertThat(snapshot.phase()).isEqualTo("harness 正在处理 styles.css");
+        assertThat(snapshot.text()).isEqualTo("先说一句");
+        assertThat(snapshot.thinking()).isEqualTo("想一想");
+        // 冻结：再等一会儿也不该继续涨
+        long frozen = snapshot.elapsedSeconds();
+        assertThat(frozen).isGreaterThanOrEqualTo(1);
+        Thread.sleep(150);
+        assertThat(registry.latest("ses_1").elapsedSeconds()).isEqualTo(frozen);
+    }
+
+    @Test
+    @DisplayName("从没跑过的会话取不到快照（接口据此回 running=false，而不是 404）")
+    void neverRanHasNoSnapshot() {
+        assertThat(new RunRegistry().latest("ses_nope")).isNull();
+    }
+
+    @Test
+    @DisplayName("取消只认正在跑的：结束快照不是可取消对象")
+    void cancelIgnoresFinishedSnapshot() {
+        RunRegistry registry = new RunRegistry();
+        registry.register("ses_1");
+        registry.remove("ses_1");
+
+        assertThat(registry.latest("ses_1")).isNotNull();
+        assertThat(registry.cancel("ses_1")).isFalse();
+        assertThat(registry.isRunning("ses_1")).isFalse();
+    }
+
+    @Test
+    @DisplayName("新一轮开始会顶掉上一轮的结束快照")
+    void newRunReplacesFinishedSnapshot() {
+        RunRegistry registry = new RunRegistry();
+        RunRegistry.ActiveRun first = registry.register("ses_1");
+        first.appendText("第一轮说的话");
+        registry.remove("ses_1");
+
+        RunRegistry.ActiveRun second = registry.register("ses_1");
+
+        RunRegistry.Snapshot snapshot = registry.latest("ses_1");
+        assertThat(snapshot.running()).isTrue();
+        // 拿到的必须是新一轮的空快照，不能把上一轮的正文当成本轮的现场
+        assertThat(snapshot.text()).isEmpty();
+        assertThat(registry.isRunning("ses_1")).isTrue();
+        assertThat(second.isCancelled()).isFalse();
+    }
+
+    @Test
+    @DisplayName("失败原因记在快照里，供回来晚了的页面显示")
+    void failureReasonIsKept() {
+        RunRegistry registry = new RunRegistry();
+        RunRegistry.ActiveRun run = registry.register("ses_1");
+        run.fail("harness 未安装：命令「dsh」找不到");
+        registry.remove("ses_1");
+
+        assertThat(registry.latest("ses_1").error())
+                .isEqualTo("harness 未安装：命令「dsh」找不到");
+    }
 }

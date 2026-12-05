@@ -5,6 +5,7 @@ import com.loom.agent.adapter.AgentAdapterRegistry;
 import com.loom.agent.adapter.EventSink;
 import com.loom.agent.adapter.RunCancelledException;
 import com.loom.agent.adapter.RunContext;
+import com.loom.agent.dto.AgentDtos;
 import com.loom.agent.model.AgentDef;
 import com.loom.agent.model.ChatMessage;
 import com.loom.agent.model.ChatSession;
@@ -91,7 +92,17 @@ public class RunService {
      */
     public SseEmitter run(User owner, String sessionId, String content) {
         // 同步段：互斥检查 + 落用户消息 + 置 RUNNING（失败直接抛给控制器的统一异常处理）
-        ChatSession session = sessions.beginRun(owner.getId(), sessionId, content);
+        ChatSession session;
+        try {
+            session = sessions.beginRun(owner.getId(), sessionId, content);
+        } catch (BizException e) {
+            if (e.errorCode() != ErrorCode.RUN_ALREADY_ACTIVE) {
+                throw e;
+            }
+            // 「上一轮还在跑」必须能自解释：多久了 / 在做什么 / 我现在能干什么。
+            // 光说"请等它结束或先取消"等于让用户干等 —— 他连"取消"在哪儿都看不到。
+            throw new BizException(ErrorCode.RUN_ALREADY_ACTIVE, busyMessage(sessionId));
+        }
 
         AgentDef agent = catalog.requireAgent(session.getAgentId());
         ModelDef model = catalog.requireModel(session.getModelId());
@@ -110,6 +121,9 @@ public class RunService {
         long timeoutMs = Math.max(30, settings.intValue(AppSetting.RUN_TIMEOUT_SECONDS)) * 1000L;
         SseEmitter emitter = new SseEmitter(timeoutMs);
         RunRegistry.ActiveRun active = registry.register(sessionId);
+        // 初始阶段：适配器第一个 status 之前（排查 / 加载目录 / 起进程）也能说出"在干什么"，
+        // 否则快照上的 phase 会空几百毫秒到几秒，界面只能显示一句干巴巴的"正在生成"
+        active.phase("正在准备这一轮");
 
         // 超时由框架触发，这里把取消信号打给工作线程
         emitter.onTimeout(() -> {
@@ -127,6 +141,80 @@ public class RunService {
     public boolean cancel(String ownerId, String sessionId) {
         sessions.requireOwned(ownerId, sessionId);
         return registry.cancel(sessionId);
+    }
+
+    // ------------------------------------------------------------ 运行快照
+
+    /**
+     * 这一轮跑到哪儿了（{@code GET /api/sessions/{id}/run}）。
+     *
+     * <p>三种结果都由同一个返回值表达，前端不需要区分 404 与空状态：
+     * <ul>
+     *   <li>正在跑 → {@code running=true} + 阶段 / 已累积的正文、思考、工具事件；</li>
+     *   <li>刚跑完 → {@code running=false} + 最终正文 / 失败原因（页面据此重新拉会话）；</li>
+     *   <li>从没跑过 → {@code running=false} 且 {@code startedAt=null}（{@link AgentDtos.RunStateView#idle()}）。</li>
+     * </ul>
+     *
+     * <p><b>别人的会话与不存在的会话一样，都是 404</b>：{@code requireOwned} 不区分
+     * "没这个会话"和"不是你的" —— 区分了就等于告诉别人某个 id 是存在的。
+     *
+     * @throws BizException {@link ErrorCode#SESSION_NOT_FOUND} 会话不存在或不属于调用者
+     */
+    public AgentDtos.RunStateView runState(String ownerId, String sessionId) {
+        sessions.requireOwned(ownerId, sessionId);
+        RunRegistry.Snapshot snapshot = registry.latest(sessionId);
+        if (snapshot == null) {
+            return AgentDtos.RunStateView.idle();
+        }
+        return new AgentDtos.RunStateView(
+                snapshot.running(),
+                snapshot.startedAt() == null ? null : snapshot.startedAt().toString(),
+                snapshot.elapsedSeconds(),
+                snapshot.phase(),
+                snapshot.text(),
+                snapshot.thinking(),
+                snapshot.tools().stream().map(AgentDtos.ToolEventView::of).toList(),
+                snapshot.error());
+    }
+
+    /**
+     * 请求停止正在跑的那一轮（{@code POST /api/sessions/{id}/run/cancel}）。
+     *
+     * <p>走 {@link RunRegistry#cancel}：置取消标志 + 中断工作线程，{@code CliAgentAdapter}
+     * 的看门狗会在 200ms 内杀掉<b>整棵进程树</b>（harness 自己起的子进程也不放过）。
+     * 所以这个接口只是"请求停止"，真正停下来要几秒 —— 前端接着轮询 {@code run} 直到
+     * {@code running=false}。
+     *
+     * <p>不落 {@code audit_logs}：停掉自己发起的运行不是管理动作，记一行应用日志即可。
+     *
+     * @throws BizException {@link ErrorCode#SESSION_NOT_FOUND} 会话不存在或不属于调用者
+     * @throws BizException {@link ErrorCode#RUN_NOT_ACTIVE} 当前没有正在运行的任务
+     */
+    public AgentDtos.CancelRunResponse cancelRun(String ownerId, String sessionId) {
+        sessions.requireOwned(ownerId, sessionId);
+        if (!registry.cancel(sessionId)) {
+            throw new BizException(ErrorCode.RUN_NOT_ACTIVE);
+        }
+        log.info("[agent] 会话 {} 收到停止请求（owner={}），已通知工作线程终止整棵进程树",
+                sessionId, ownerId);
+        return new AgentDtos.CancelRunResponse(true, "已请求停止");
+    }
+
+    /**
+     * 「上一轮还在跑」的自解释文案。
+     *
+     * <p>注册表里查不到（进程重启过、但库里的 {@code status} 还是 RUNNING）时退回一句
+     * 不带上下文的提示 —— 编不出耗时，就不编。
+     */
+    private String busyMessage(String sessionId) {
+        RunRegistry.Snapshot snapshot = registry.latest(sessionId);
+        if (snapshot == null) {
+            return ErrorCode.RUN_ALREADY_ACTIVE.defaultMessage() + "。";
+        }
+        String phase = snapshot.phase() == null || snapshot.phase().isBlank()
+                ? "正在处理" : snapshot.phase();
+        return "上一轮还在运行（已 " + snapshot.elapsedSeconds() + " 秒，当前：" + phase
+                + "）。可以点「停止」先结束它，或者等它跑完。";
     }
 
     // ------------------------------------------------------------ 异步执行
@@ -151,7 +239,7 @@ public class RunService {
         TokenTally tally = new TokenTally();
         AtomicInteger thinkingChars = new AtomicInteger();
 
-        EventSink sink = new EventSink() {
+        EventSink sse = new EventSink() {
             @Override
             public void status(String message) {
                 send(clientGone, emitter, "status", Map.of(
@@ -189,6 +277,10 @@ public class RunService {
             }
         };
 
+        // 记录 + 转发：同一个事件既推给 SSE，也写进运行快照。
+        // 用户切走页面时 SSE 会断，但快照不断 —— 他回来时靠它补齐现场。
+        EventSink sink = new RecordingEventSink(sse, active);
+
         try {
             // 平台免费额度：必须在"可能花 token、可能写文件"之前判断。
             // 超了就抛 FREE_QUOTA_EXHAUSTED，适配器根本不会被调用 —— 一个文件都不会写。
@@ -225,7 +317,13 @@ public class RunService {
                     sessionId, events.size(), tokenDelta, thinkingChars.get());
 
         } catch (RunCancelledException e) {
-            sessions.markIdle(sessionId);
+            // 用户点了「停止」/ 超时：中断的就是这个工作线程，先把中断标志清掉再碰数据库。
+            // 带着中断标志写库会让 MySQL 驱动把连接判成 broken（实测 SQLSTATE 08S01），
+            // 于是后面"把「运行已取消」推给前端"这一步会被跳过 ——
+            // 浏览器那边就一直等到 emitter 超时，用户看到的是永远转圈的页面（正是这个功能的初衷）。
+            Thread.interrupted();
+            active.fail(ErrorCode.RUN_CANCELLED.defaultMessage());
+            markSession(sessionId, "标记为空闲", () -> sessions.markIdle(sessionId));
             log.info("[agent] 会话 {} 运行已取消", sessionId);
             send(clientGone, emitter, "error", Map.of(
                     "code", ErrorCode.RUN_CANCELLED.code(),
@@ -235,21 +333,26 @@ public class RunService {
         } catch (BizException e) {
             // 业务性失败（最典型的是没有可用 Key）要原样把错误码带给前端，
             // 不能被下面的兜底 catch 洗成"运行失败"，否则用户看到的是一句没说清的话
-            log.warn("[agent] 会话 {} 无法运行: {}", sessionId, e.getMessage());
-            sessions.markError(sessionId);
-            notifySiteFailed(siteId, e.getMessage());
+            String reason = e.getMessage() == null ? e.errorCode().defaultMessage() : e.getMessage();
+            // 先记到运行快照上：万一下面写库失败，切走又回来的用户仍然看得到失败原因
+            active.fail(reason);
+            log.warn("[agent] 会话 {} 无法运行: {}", sessionId, reason);
+            markSession(sessionId, "标记为失败", () -> sessions.markError(sessionId));
+            notifySiteFailed(siteId, reason);
             send(clientGone, emitter, "error", Map.of(
                     "code", e.errorCode().code(),
-                    "message", e.getMessage() == null ? e.errorCode().defaultMessage() : e.getMessage()));
+                    "message", reason));
             emitter.complete();
 
         } catch (Exception e) {
             log.error("[agent] 会话 {} 运行失败", sessionId, e);
-            sessions.markError(sessionId);
-            notifySiteFailed(siteId, e.getMessage());
+            String reason = e.getMessage() == null ? "运行失败" : e.getMessage();
+            active.fail(reason);
+            markSession(sessionId, "标记为失败", () -> sessions.markError(sessionId));
+            notifySiteFailed(siteId, reason);
             send(clientGone, emitter, "error", Map.of(
                     "code", ErrorCode.RUN_FAILED.code(),
-                    "message", e.getMessage() == null ? "运行失败" : e.getMessage()));
+                    "message", reason));
             emitter.complete();
 
         } finally {
@@ -261,6 +364,27 @@ public class RunService {
     }
 
     // ------------------------------------------------------------ 辅助
+
+    /**
+     * 收尾时改会话状态：<b>失败只打 WARN</b>。
+     *
+     * <p>为什么不能让它抛：这些调用在 {@code catch} 块里，而 catch 块后面还有
+     * "把错误事件推给前端 + complete 掉 SSE" 两步。一次写库失败就会把那两步跳过，
+     * 浏览器那边只能等到 emitter 超时 —— 用户看到的是一个永远转圈的页面。
+     * 触发它的真实场景已经遇到过：取消时工作线程带着中断标志写库，
+     * MySQL 驱动把连接判成 broken（SQLSTATE 08S01）。
+     *
+     * <p>何况会话状态只是一份"给人看的现状"：这一轮的结论（成功 / 取消 / 失败）
+     * 已经由运行快照和 SSE 事件表达了，不该被一次写库拖成"什么都没发生"。
+     */
+    private void markSession(String sessionId, String what, Runnable action) {
+        try {
+            action.run();
+        } catch (Exception e) {
+            log.warn("[agent] 会话 {} {} 失败（运行已经结束，不影响这一轮的结论）：{}",
+                    sessionId, what, e.getMessage());
+        }
+    }
 
     /**
      * 记账。写失败只打 WARN：额度统计出错不应该让一次已经成功的运行变成失败。

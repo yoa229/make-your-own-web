@@ -1,16 +1,30 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRoute } from "vue-router";
 import {
   ArrowLeft, ExternalLink, Globe2, Lock, GitBranch, RotateCcw, RefreshCw,
   Monitor, Smartphone, Send, Loader2, Check, ShieldCheck, FileCode2,
-  Terminal, ChevronRight, Sparkles, ArrowUpRight, Copy, Circle, Ban
+  Terminal, ChevronRight, Sparkles, ArrowUpRight, Copy, Circle, Ban, Square
 } from "lucide-vue-next";
 import { app } from "@/stores/app";
-import { api, ApiError, streamChat } from "@/lib/api";
+import { api, ApiError, cancelRun, fetchRunState, streamChat } from "@/lib/api";
 import { isSiteEmpty } from "@/types";
-import type { Session, Site, ToolEvent, Version } from "@/types";
+import type { RunState, Session, Site, ToolEvent, Version } from "@/types";
 import ThinkingRow from "@/components/ThinkingRow.vue";
+
+/**
+ * 轮询间隔（毫秒）。
+ *
+ * <p>1.5 秒是"够实时"和"够省"之间的取舍：一次 harness 运行 60-120 秒，这个频率下
+ * 一共产出几十个请求，而用户看到的最坏延迟也就 1.5 秒。再快没有意义（harness 的
+ * 心跳本身就是 2 秒一次），再慢会让人以为卡住了。
+ */
+const RUN_POLL_MS = 1500;
+
+/** 后端 `ErrorCode.RUN_ALREADY_ACTIVE`：上一轮还在跑，这一条发不出去 */
+const RUN_ALREADY_ACTIVE = 40004;
+/** 后端 `ErrorCode.RUN_NOT_ACTIVE`：想停下，但它已经结束了 */
+const RUN_NOT_ACTIVE = 40015;
 
 const route = useRoute();
 const session = ref<Session | null>(null);
@@ -18,8 +32,34 @@ const site = ref<Site | null>(null);
 const versions = ref<Version[]>([]);
 const input = ref("");
 const sending = ref(false);
+/**
+ * 正在"接续"一个**本页没有发起**的运行（进来时它就已经在跑）。
+ *
+ * <p>这条路上没有 SSE：流归发起它的那个页面组件所有，早就随卸载断掉了，
+ * 所以改成轮询 `GET /api/sessions/{id}/run` 直到它跑完。
+ * **两条路互斥** —— 同时跑会把同一段正文渲染两遍。
+ */
+const resuming = ref(false);
+/** 那一轮的服务端快照（只在 `resuming` 时有值） */
+const runState = ref<RunState | null>(null);
+/** 已跑秒数：以快照为准，本地每秒 +1，轮询回来再对齐（不凭空编数字） */
+const elapsed = ref(0);
+/** 用户点过「停止」，正在等进程树被清理 */
+const stopping = ref(false);
+/** 用户点过「停止」：收尾时把「运行已取消」当提示而不是红色错误 */
+const stopRequested = ref(false);
+let pollTimer: number | undefined;
+let elapsedTimer: number | undefined;
+
+/**
+ * 这一轮还在跑（本页发起的 SSE，或回来接续的轮询）。
+ *
+ * <p>输入框、发送按钮、预览上的「Agent 正在改动…」都按它禁用 —— 不是按 `sending`，
+ * 否则回来接续时输入框是活的，用户一发就撞上 40004。
+ */
+const running = computed(() => sending.value || resuming.value);
 const statusLabel = computed(() => {
-  if (sending.value) return "Agent 正在工作";
+  if (running.value) return "Agent 正在工作";
   return app.statusLabel(site.value?.status ?? "");
 });
 const status = ref("");
@@ -168,6 +208,10 @@ const needsOwnModel = computed(() =>
  * token 额度（剩余额度提示）。
  *
  * <p>换会话（路由参数变化）时先把上一台的快照清掉，不要把 A 的对话当成 B 的。
+ *
+ * <p><b>顺序上多了一步</b>：先问一句 `GET /api/sessions/{id}/run`（"这一轮还在跑吗"）。
+ * 在跑就<b>接续现场 + 轮询</b>，不在跑才按正常流程加载 —— 这就是"切走页面再回来"
+ * 能看到输出的全部秘密，因为 SSE 那条流早就随组件卸载断掉了。
  */
 async function load() {
   loading.value = true;
@@ -182,13 +226,28 @@ async function load() {
   runThinking.value = "";
   thinkingOpen.value = false;
   thinkingMessageId.value = "";
+  // 换会话 = 换一条运行：上一台的轮询必须立刻停，别把它的快照刷到新页面上
+  stopPolling();
+  resuming.value = false;
+  stopping.value = false;
+  stopRequested.value = false;
+  runState.value = null;
+  elapsed.value = 0;
   void Promise.all([app.loadSessions(), app.loadAgents(), app.loadModels(), app.loadUsage()]);
   try {
+    // 先问"还在跑吗"。拿不到（404 / 网络抖动）就当没在跑：正常流程自己会报错
+    const state = await fetchRunState(id.value).catch(() => null);
     session.value = app.session(id.value) ?? await api<Session>(`/api/sessions/${id.value}`);
     site.value = app.site(session.value.siteId) ?? await api<Site>(`/api/sites/${session.value.siteId}`);
     versions.value = await api<Version[]>(`/api/sites/${session.value.siteId}/versions`);
     await nextTick();
     scrollBottom();
+    if (state?.running) {
+      // 有正在跑的一轮：用快照渲染现场，然后轮询到它结束。
+      // 建站时存在 sessionStorage 里的那句想法先留着 —— 这一轮还没跑完，现在发也发不出去。
+      beginResume(state);
+      return;
+    }
     const key = `loom.autostart.${id.value}`;
     const idea = sessionStorage.getItem(key);
     if (idea) {
@@ -202,11 +261,133 @@ async function load() {
   }
 }
 
+// ------------------------------------------------------------ 接续运行（轮询）
+
+/**
+ * 把服务端快照铺到页面上。
+ *
+ * <p>复用 SSE 那一套渲染（思考折叠行 / 工具卡 / 正文 / 阶段行）：`live` 就是渲染载体，
+ * 轮询只是<b>整块刷新</b>它。这样两条路看到的东西长得一模一样，也不用写第二套模板。
+ */
+function applyRunSnapshot(state: RunState) {
+  runState.value = state;
+  elapsed.value = state.elapsedSeconds;
+  live.value = { content: state.text, events: state.tools };
+  // 快照里的 thinking 是**全文**而不是增量：覆盖，绝不能拼接（否则每秒翻倍）
+  runThinking.value = state.thinking;
+}
+
+/** 进来时发现这一轮还在跑：接续现场 + 开始轮询 */
+function beginResume(state: RunState) {
+  resuming.value = true;
+  stopRequested.value = false;
+  // 阶段显示在下面那张进度卡上，正文块里不要再重复一行
+  status.value = "";
+  applyRunSnapshot(state);
+  startPolling();
+}
+
+/**
+ * 主动问一次"还在跑吗"，在跑就接上。
+ *
+ * <p>用在撞到 40004 之后：用户刚写了一句话却发现上一轮没跑完 ——
+ * 这时候停在红色报错上是不对的，得把他"接过去"看见现场、并且能点停止。
+ */
+async function resumeRun() {
+  const state = await fetchRunState(id.value).catch(() => null);
+  if (state?.running) beginResume(state);
+}
+
+function startPolling() {
+  stopPolling();
+  pollTimer = window.setInterval(() => { void pollRunState(); }, RUN_POLL_MS);
+  elapsedTimer = window.setInterval(() => {
+    if (resuming.value) elapsed.value += 1;
+  }, 1000);
+}
+
+function stopPolling() {
+  if (pollTimer !== undefined) {
+    window.clearInterval(pollTimer);
+    pollTimer = undefined;
+  }
+  if (elapsedTimer !== undefined) {
+    window.clearInterval(elapsedTimer);
+    elapsedTimer = undefined;
+  }
+}
+
+async function pollRunState() {
+  if (!resuming.value) return;
+  const state = await fetchRunState(id.value).catch(() => null);
+  // 一次请求失败不等于跑完了：把它当成"再等等"，否则会把半截正文当成结果
+  if (!state) return;
+  if (state.running) {
+    applyRunSnapshot(state);
+    scrollBottom();
+    return;
+  }
+  await finishResume(state);
+}
+
+/** 轮询到 `running=false`：收尾并重新加载会话（正文与工具事件这时才落库） */
+async function finishResume(state: RunState) {
+  stopPolling();
+  resuming.value = false;
+  runState.value = null;
+  live.value = null;
+  status.value = "";
+  if (state.error) {
+    // 后端给的原文原样展示；自己点的停止不是"错误"，别用红色弹窗回敬用户
+    errorText.value = state.error;
+    app.notify(state.error, stopRequested.value ? "info" : "error");
+  }
+  await reloadSession();
+  if (!state.error && runThinking.value) {
+    // 落库之后把思考行挂到刚生成的那条 assistant 消息上（后端不存思考内容）
+    thinkingMessageId.value = lastAssistantId.value;
+  }
+  await app.refresh();
+  // 一轮跑完 tokens 变了，额度提示要跟着更新
+  void app.loadUsage(true);
+  previewKey.value = Date.now();
+  stopRequested.value = false;
+  scrollBottom();
+}
+
+/**
+ * 请求停止这一轮。
+ *
+ * <p>拿到 200 不等于已经停了：服务端置取消标志、看门狗杀整棵进程树要几秒。
+ * 所以这里只提示"已请求停止"，真正的收尾交给下一次轮询（`running=false`）。
+ */
+async function stopRun() {
+  if (stopping.value) return;
+  stopping.value = true;
+  stopRequested.value = true;
+  try {
+    const res = await cancelRun(id.value);
+    app.notify(res?.message ? `${res.message}，正在清理进程` : "已请求停止，正在清理进程", "success");
+  } catch (e) {
+    // 409 = 这一轮刚好自己跑完了：不是失败，下一次轮询会正常收尾
+    if (e instanceof ApiError && e.code === RUN_NOT_ACTIVE) {
+      app.notify("这一轮已经结束了", "info");
+    } else {
+      app.notify(e instanceof ApiError ? e.message : "停止失败", "error");
+      stopRequested.value = false;
+    }
+  } finally {
+    stopping.value = false;
+  }
+}
+
 onMounted(load);
 /** 在会话之间直接跳转时组件会被复用，必须跟着 `sessionId` 路由参数重新加载 */
 watch(id, () => {
   void load();
 });
+/** 离开页面就把定时器停掉：轮询不该在已经卸载的组件上继续烧请求 */
+onUnmounted(stopPolling);
 
 function scrollBottom() {
   nextTick(() => {
@@ -216,7 +397,8 @@ function scrollBottom() {
 
 async function send(text?: string) {
   const content = (text ?? input.value).trim();
-  if (!content || sending.value || !session.value) return;
+  // 运行中也拦在这里：按钮已置灰，但 Ctrl+Enter 走同一条路，必须同一道闸
+  if (!content || running.value || !session.value) return;
   // 模型没配 Key 时直接不发：按钮已置灰，但 Ctrl+Enter 也走这里，必须同一道闸
   if (modelUnusable.value) {
     errorText.value = `模型「${modelName.value}」还没有配置 Key，这一轮发不出去。`
@@ -238,6 +420,8 @@ async function send(text?: string) {
   sending.value = true;
   status.value = "正在理解你的想法";
   scrollBottom();
+  // 40004（上一轮还在跑）：收尾之后不要停在报错上，而是把那一轮的现场接过来
+  let resumeAfterSend = false;
   try {
     await streamChat(session.value.id, content, {
       onStatus: (m) => { status.value = m; scrollBottom(); },
@@ -266,6 +450,8 @@ async function send(text?: string) {
     errorText.value = message;
     app.notify(message, "error");
     status.value = "";
+    // 「上一轮还在运行」不是终点：把那一轮的现场接过来（能看到在做什么、能点停止）
+    resumeAfterSend = e instanceof ApiError && e.code === RUN_ALREADY_ACTIVE;
   } finally {
     sending.value = false;
     pendingUser.value = "";
@@ -276,6 +462,7 @@ async function send(text?: string) {
     void app.loadUsage(true);
     previewKey.value = Date.now();
     scrollBottom();
+    if (resumeAfterSend) await resumeRun();
   }
 }
 
@@ -383,7 +570,7 @@ function toolIcon(kind: string) {
           class="session-item"
           :class="{ active: s.id === session.id }"
         >
-          <span class="session-dot" :class="{ live: sending }" />
+          <span class="session-dot" :class="{ live: running }" />
           <div><b>{{ s.title }}</b><small>{{ new Date(s.updatedAt).toLocaleDateString("zh-CN") }}</small></div>
         </RouterLink>
         <div class="session-files">
@@ -417,6 +604,29 @@ function toolIcon(kind: string) {
         </div>
 
         <div ref="messagesEl" class="chat-scroll">
+          <!--
+            运行中（回来接续的那条路）：一张明显的进度卡 —— 已跑多少秒、现在在做什么、
+            以及一个能真正止损的「停止」。没有它，用户就只能盯着一个不动的页面干等。
+          -->
+          <div v-if="resuming" class="run-progress">
+            <div class="run-progress-top">
+              <span class="run-progress-title">
+                <Loader2 :size="13" class="spin" />
+                <b>⏳ 正在生成 · 已 {{ elapsed }} 秒</b>
+              </span>
+              <button
+                class="btn ghost sm"
+                :disabled="stopping"
+                :title="'请求停止这一轮运行（会杀掉 harness 的整棵进程树）'"
+                @click="stopRun"
+              >
+                <Square :size="11" /> {{ stopping ? "停止中…" : "停止" }}
+              </button>
+            </div>
+            <p class="run-progress-phase">{{ runState?.phase || "Agent 正在工作" }}</p>
+            <div class="run-progress-track"><i /></div>
+          </div>
+
           <div v-if="!session.messages.length && !pendingUser" class="chat-empty">
             <span class="chat-empty-mark">✦</span>
             <h3>先说一句你想造什么。</h3>
@@ -493,7 +703,7 @@ function toolIcon(kind: string) {
             v-model="input"
             rows="2"
             placeholder="描述你想改的地方，或者继续说说这个网站…"
-            :disabled="sending"
+            :disabled="running"
             @keydown.ctrl.enter="send()"
             @keydown.meta.enter="send()"
           />
@@ -506,7 +716,7 @@ function toolIcon(kind: string) {
             </div>
             <button
               class="send-button"
-              :disabled="!input.trim() || sending || agentUnavailable || modelUnusable"
+              :disabled="!input.trim() || running || agentUnavailable || modelUnusable"
               :title="agentUnavailable
                 ? '这个引擎的 harness 没装在这台服务器上'
                 : modelUnusable
@@ -515,10 +725,17 @@ function toolIcon(kind: string) {
               aria-label="发送"
               @click="send()"
             >
-              <Loader2 v-if="sending" :size="17" class="spin" />
+              <Loader2 v-if="running" :size="17" class="spin" />
               <Send v-else :size="17" />
             </button>
           </div>
+          <!--
+            运行中不再只丢一句"上一轮还在跑"：说清现在能做什么（上面那张卡上有「停止」），
+            否则用户只会反复点发送、反复看到同一个报错。
+          -->
+          <p v-if="resuming" class="muted small">
+            上一轮还在跑{{ runState?.phase ? `（${runState.phase}）` : "" }}，可以点上面的「停止」先结束它，或者等它跑完。
+          </p>
           <p v-if="agentUnavailable" class="muted small">
             引擎「{{ agentName }}」的 harness 还没装在这台服务器上，这一轮发不出去。请联系管理员安装，或换一个引擎。
           </p>
@@ -565,7 +782,7 @@ function toolIcon(kind: string) {
               <h3>还没有页面。</h3>
               <p>发第一句话，AI 就会开始写这个站点的第一版。</p>
             </div>
-            <div v-if="sending" class="preview-building"><Loader2 :size="14" class="spin" /> Agent 正在改动…</div>
+            <div v-if="running" class="preview-building"><Loader2 :size="14" class="spin" /> Agent 正在改动…</div>
           </div>
           <!-- 脚注只放算得出来的真实值：预览来源、提交数（版本列表长度）、部署版本号 -->
           <div class="preview-foot">

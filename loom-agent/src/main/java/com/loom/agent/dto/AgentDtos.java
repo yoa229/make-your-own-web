@@ -242,6 +242,54 @@ public final class AgentDtos {
         public static final String REASON_BYOK = "byok";
     }
 
+    // ------------------------------------------------------------ 运行快照
+
+    /**
+     * 正在跑（或刚跑完）的那一轮的对外快照 —— {@code GET /api/sessions/{id}/run}。
+     *
+     * <p>它回答的是「我离开这一页之后，Agent 到底干了什么」：已经跑了多久、现在卡在
+     * 哪个阶段、已经说出了哪些话、调了哪些工具。没有它，用户切回页面只能看着一个
+     * 空对话 + 一句「上一轮还在运行」干等 —— 一次真 harness 运行要 60-120 秒。
+     *
+     * <p>三种状态由同一份结构表达，前端不需要区分 404 与空状态：
+     * <ul>
+     *   <li>{@code running=true} —— 还在跑，{@code text} / {@code thinking} / {@code tools}
+     *       是<b>到目前为止累积的</b>现场；</li>
+     *   <li>{@code running=false} 且 {@code startedAt!=null} —— 刚跑完，其余字段是最终状态
+     *       （{@code error} 非空表示这次失败或被取消）；</li>
+     *   <li>{@code running=false} 且 {@code startedAt=null} —— 这个会话从没跑过（{@link #idle()}）。</li>
+     * </ul>
+     *
+     * <p>字段一律序列化（含 {@code null}）：这份投影是前端与文档共同遵守的契约，
+     * {@code "phase": null} 明确表示"还没有阶段可说"，比字段消失更好懂。
+     *
+     * @param startedAt      开始时间（ISO-8601）；从没跑过时为 {@code null}
+     * @param elapsedSeconds 已经跑了多少秒（结束之后冻结在那个值，前端拿它显示「已 N 秒」）
+     * @param phase          当前阶段，来自 {@code sink.status(...)} 的原文
+     * @param tools          累积的工具事件；服务端每轮最多保留
+     *                       {@code RunRegistry.ActiveRun.MAX_TOOLS} 条（超出丢最早的）
+     * @param error          失败 / 被取消的原因；正常结束或还在跑时为 {@code null}
+     */
+    @JsonInclude(JsonInclude.Include.ALWAYS)
+    public record RunStateView(
+            boolean running, String startedAt, long elapsedSeconds, String phase,
+            String text, String thinking, List<ToolEventView> tools, String error
+    ) {
+        /** 这个会话从没跑过（也用于"结束快照已经过期"）：字段全空，{@code running=false} */
+        public static RunStateView idle() {
+            return new RunStateView(false, null, 0L, null, "", "", List.of(), null);
+        }
+    }
+
+    /**
+     * 停止请求的结果（{@code POST /api/sessions/{id}/run/cancel}）。
+     *
+     * <p>{@code ok=true} 只表示<b>请求已送出</b>：真正停下来要几秒（看门狗杀整棵进程树），
+     * 所以前端要接着轮询 {@code GET .../run} 直到 {@code running=false}。
+     */
+    public record CancelRunResponse(boolean ok, String message) {
+    }
+
     // ------------------------------------------------------------ 请求
 
     public record SendMessageRequest(
