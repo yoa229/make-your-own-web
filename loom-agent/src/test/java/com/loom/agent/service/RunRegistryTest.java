@@ -154,4 +154,31 @@ class RunRegistryTest {
         assertThat(registry.latest("ses_1").error())
                 .isEqualTo("harness 未安装：命令「dsh」找不到");
     }
+
+    // ------------------------------------------------------------ 站点级租约
+
+    @Test
+    @DisplayName("★ runningSiteIds 只报持有站点锁的那些：抢到就出现、释放就消失")
+    void runningSiteIdsFollowsLeases() {
+        RunRegistry registry = new RunRegistry();
+        registry.register("ses_1");
+        registry.register("ses_2");
+
+        assertThat(registry.runningSiteIds()).isEmpty();
+
+        assertThat(registry.acquireSite("site_a", "ses_1")).isNull();
+        assertThat(registry.acquireSite("site_b", "ses_2")).isNull();
+        assertThat(registry.runningSiteIds()).containsExactlyInAnyOrder("site_a", "site_b");
+
+        // 只有持有者能放：别的会话放不掉
+        registry.releaseSite("site_a", "ses_2");
+        assertThat(registry.runningSiteIds()).contains("site_a");
+
+        registry.releaseSite("site_a", "ses_1");
+        assertThat(registry.runningSiteIds()).containsExactly("site_b");
+
+        // 站点 id 为空 = 不跟踪（也不该污染这份清单）
+        registry.acquireSite(" ", "ses_1");
+        assertThat(registry.runningSiteIds()).containsExactly("site_b");
+    }
 }

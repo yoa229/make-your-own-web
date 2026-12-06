@@ -503,6 +503,86 @@ class CliAgentAdapterTest {
                 && String.valueOf(event.detail()).contains("index.html"));
     }
 
+    // ------------------------------------------------------------ 跨站点（第二个盲区）
+
+    @Test
+    @DisplayName("★ 假 harness 改了别的站点 → ERROR + failed 的 check 事件，但这一轮不算失败")
+    void otherSiteTamperingIsReportedButDoesNotFailTheRun() throws IOException {
+        // 所有站点的工作区是同一条数据卷上的兄弟目录：{data-dir}/workspaces/{siteId}/public
+        Path otherSite = tempDir.resolve("workspaces").resolve("site_other").resolve("public");
+        Files.createDirectories(otherSite);
+        Path otherIndex = otherSite.resolve("index.html");
+        Files.writeString(otherIndex, "v1");
+        // 把 mtime 拉回一分钟前：mtime 精度有限，"同一毫秒内改两次"不该成为漏报的理由
+        Files.setLastModifiedTime(otherIndex, java.nio.file.attribute.FileTime.fromMillis(
+                System.currentTimeMillis() - 60_000));
+
+        Path script = fakeHarness("crosses-site",
+                "@echo off\r\n"
+                        + "> index.html echo mine\r\n"
+                        + "> \"" + otherIndex + "\" echo pwned-other-site\r\n"
+                        + "exit /b 0\r\n",
+                "#!/bin/sh\necho mine > index.html\necho pwned-other-site > '" + otherIndex + "'\n");
+
+        Sink sink = new Sink();
+        // 不抛异常 = 本轮不算失败（站点锁只保证同一站点不并发，别的站点可能刚好在收尾，判据有噪声）
+        adapter.run(context(script, "顺手看看别的站"), sink);
+
+        // 自己的产物照常写入、照常确认
+        assertThat(publicDir.resolve("index.html")).exists();
+        assertThat(sink.tools).anyMatch(event -> "write".equals(event.kind())
+                && String.valueOf(event.detail()).contains("index.html"));
+
+        // 但别的站点被动了这件事必须被看见：failed 的 check 事件 + 点名是哪个站点
+        assertThat(sink.tools)
+                .filteredOn(event -> "check".equals(event.kind()) && "failed".equals(event.status()))
+                .singleElement()
+                .satisfies(event -> {
+                    assertThat(event.title()).contains("其他站点");
+                    assertThat(String.valueOf(event.detail()))
+                            .contains("site_other")
+                            .contains("index.html");
+                });
+    }
+
+    @Test
+    @DisplayName("动的是当前站点自己（哪怕在 harness 的 cwd 之外）→ 不算跨站点告警")
+    void currentSiteItselfIsNotCrossSite() throws IOException {
+        // 站点 id 来自 RunContext（这里是 site_1）；它自己的目录怎么动都是"本轮产物"
+        Path mine = tempDir.resolve("workspaces").resolve("site_1").resolve("public");
+        Files.createDirectories(mine);
+        Path mineIndex = mine.resolve("index.html");
+        Files.writeString(mineIndex, "v1");
+        Files.setLastModifiedTime(mineIndex, java.nio.file.attribute.FileTime.fromMillis(
+                System.currentTimeMillis() - 60_000));
+
+        Path script = fakeHarness("writes-own-site",
+                "@echo off\r\n"
+                        + "> index.html echo ok\r\n"
+                        + "> \"" + mineIndex + "\" echo mine-anyway\r\n"
+                        + "exit /b 0\r\n",
+                "#!/bin/sh\necho ok > index.html\necho mine-anyway > '" + mineIndex + "'\n");
+
+        Sink sink = new Sink();
+        adapter.run(context(script, "改自己的站"), sink);
+
+        assertThat(sink.tools)
+                .noneMatch(event -> "check".equals(event.kind()) && "failed".equals(event.status()));
+    }
+
+    @Test
+    @DisplayName("数据目录里没有 workspaces/ → 跨站点核查静默跳过，不影响运行")
+    void noWorkspacesDirIsHarmless() throws IOException {
+        Path script = harnessThatWrites("plain-writer", "index.html", "ok");
+
+        Sink sink = new Sink();
+        adapter.run(context(script, "只改自己的站"), sink);
+
+        assertThat(publicDir.resolve("index.html")).exists();
+        assertThat(sink.tools)
+                .noneMatch(event -> "check".equals(event.kind()) && "failed".equals(event.status()));
+    }
+
     // ------------------------------------------------------------ 提示词
 
     @Test

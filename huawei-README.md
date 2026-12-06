@@ -752,6 +752,7 @@ category='system' 且 owner_id 是别人    → 有效额度封顶
 | 7 | 看门狗 200ms 轮询：超时 / 取消 → **杀整棵进程树** | `ProcessTree` |
 | 8 | 逐行解析 stream-json → `thinking` / `delta` / `tool`；**每条 assistant 各报一次 usage** | `HarnessOutputParser` |
 | 9 | 站外改动核查（`harness.outside-check`）→ 越界即 `40013` | `OutsideChangeGuard` |
+| 9.5 | **跨站点核查**：别的站点的工作区这一轮有没有被动过 → ERROR + `failed` 事件，**不判失败** | `OutsideChangeGuard#otherSitesSnapshot` / `CliAgentAdapter#checkOtherSites` |
 | 10 | 快照 B − A = 本轮改动（**三路并集**） | `WorkspaceDiff.detect` |
 
 **三路并集为什么是必须的**：真 harness 会自己 `git add` + `commit`，提交之后工作区干净 —— 只信 `git status`
@@ -767,6 +768,32 @@ category='system' 且 owner_id 是别人    → 有效额度封顶
 
 > 一句话：**`acceptEdits` 守边界、`OutsideChangeGuard` 事后兜**，而 `--settings` 里 `permissions.deny`
 > 的**路径规则在 claude-code 2.1.201 上一条都不生效**（工具名有效），所以那份 JSON 里干脆不写路径规则。
+
+#### 这两道防线各自到底覆盖什么（别把它们当内核隔离）
+
+| 防线 | 执行者 | 覆盖范围 | 性质 |
+|---|---|---|---|
+| `--tools` / `--permission-mode acceptEdits` / `--strict-mcp-config` | `claude-code` 自己 | 它自己工具的出入口：`cwd` 之外读写被拒、没有 Bash | **约定层** —— 版本升级、配置漂移、用户级 `hooks`、MCP 都能绕 |
+| `dsh` 的 `workspace-write` 文件沙箱 | `dsh` 自己 | 写不出 `cwd`，**但能执行命令** | **约定层**（同上） |
+| `OutsideChangeGuard` 主路径 | **平台**（事后） | **产品源码**：`loom-*/src`、`frontend/src`、`docs`、`deploy`、`scripts`。命中 → ERROR + `40013` | 事后核查，绕不过但只能事后知道 |
+| `OutsideChangeGuard` 跨站点路径（新增） | **平台**（事后） | **别的站点**的 `workspaces/<siteId>/`（`大小+mtime`，不读内容）。命中 → ERROR + `failed` 事件，**不失败** | 事后核查，**有噪声**（别的站点可能刚好在收尾） |
+| 容器 | **内核** | 只挡"打到宿主机"（`loom-data` 一个卷、非 root、`no-new-privileges`、无 `privileged` / `docker.sock` / `*: host` / `cap_add`） | 唯一硬边界 |
+
+**站点之间没有边界**：`{data-dir}/workspaces/<siteId>/public` 全是同一层下的兄弟目录，同一个 uid
+（容器里 1001）、同一块卷。`cwd` 不是沙箱，所以 `dsh` 一条
+`cat ../<别的siteId>/public/index.html` 就能读到别人的站点，写也一样；读甚至是**静默**的
+（写至少有上面那条跨站点告警）。跨站点核查的三条排除规则：当前站点、`RunRegistry.runningSiteIds()`
+里正在跑的站点、以及上一份快照排除过的站点（防止"中途开始跑"被当成文件凭空消失）。
+
+**为什么不判失败、也不做成开关**：站点锁只保证"同一站点不并发"，不同站点可以并行，另一个站点
+的一轮运行完全可能在这期间收尾或开始 —— 判据有噪声，就不该拥有"废掉一整轮成果"的权限；
+而它不消耗任何人的运行，做成开关只会让盲区重新变回黑洞（会判失败的那一路才有开关的需求，
+即 `harness.outside-check`，**它管不到跨站点告警**）。
+
+> 要真隔离只有三条路（**都还没实现**）：每次运行套 mount namespace（`bwrap` / `nsjail`，只挂当前站点的
+> `public/`）；每个站点一个 uid + per-site ACL；每次运行起一个一次性容器、只挂一个站点目录。
+> 代价分别是"要给容器 `--cap-add SYS_ADMIN` 或 `seccomp=unconfined`（等于削弱容器本身）"、
+> "要改属主 + 容器里得能切用户"、"平台要开始自己管容器生命周期"。见 README「四.5 安全边界」。
 
 ---
 

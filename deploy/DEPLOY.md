@@ -1346,6 +1346,12 @@ SQL
   `--profile headless --patch` 之类的 dsh 侧白名单（需要按 dsh 文档自己写），
   或者干脆只启用 `claude-code`。
 
+> **"别人的站点源码"这一条要说透**：`/data/workspaces/<siteId>/public` 全是**兄弟目录**，
+> 同一个 uid（1001）、同一块卷。dsh 能 `cat ../<别的siteId>/public/index.html`，
+> 也能写进去。平台现在跑完会核一遍（跨站点告警，`grep '★'` 能看到，但不判失败），
+> **但它不阻止、也不回滚**。多用户 / 多租户部署前请读 README 的「四.5 安全边界」一节
+> 与下面的附录 B 开头那段。
+
 **未验证项（如实列在这里，不假装验过）**：dsh 的 Linux 文件沙箱用 landlock
 （依赖内核 ≥5.13 且 Docker 的默认 seccomp 配置文件放行相关系统调用）。
 Docker 新版本默认放行，但**本机没有 Docker，无法实测**。如果 §10.5.3 第 ④ 步报
@@ -1485,6 +1491,16 @@ GET /s/real-ai/index.html
 ```
 
 ## 附录 B：安全加固（可选，但建议）
+
+> **⚠ 多用户部署前必读**：README 的 [「四.5 安全边界：容器挡住什么、挡不住什么」](../README.md#四五-安全边界容器挡住什么挡不住什么)。
+> 最短结论：**容器挡住"打到宿主机"，没挡住"站点之间互相看见"**。所有站点的工作区是同一块
+> `loom-data` 卷上的兄弟目录、harness 以同一个 **uid 1001** 跑，`cwd=public/` 只是"从哪开始"、
+> **不是沙箱** —— `dsh` 能读也能改**别人**的站点源码（`claude-code` 的 Read/Write 出不了自己的
+> workspace，但那是 CLI 的约定，不是内核限制）。
+> 跨站点篡改现在**会被记下来**（ERROR 日志带 `★` + 一条 `failed` 的 check 事件，
+> `docker compose logs loom | grep '★'`），**但不会自动回滚、也不会让那一轮失败**。
+> 不同租户互不信任时，要么上真隔离（mount namespace / 独立 uid + ACL / 一次性容器，代价见 README 那三条），
+> 要么至少只启用 `claude-code`（没有 Bash）并保持自助注册关闭（默认就是关的）。
 
 1. **换掉 root 连库**：
    ```bash

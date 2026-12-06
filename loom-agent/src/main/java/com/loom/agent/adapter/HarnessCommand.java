@@ -8,7 +8,6 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
 import java.util.Optional;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -64,6 +63,15 @@ import java.util.regex.Pattern;
  *       经 shell 转一手就会变成 {@code Invalid JSON provided to --settings}，实测如此）；</li>
  *   <li>两个都不写 → 提示词写进子进程 stdin。</li>
  * </ul>
+ *
+ * <h3>子进程环境：白名单，不是继承</h3>
+ * 起进程时由 {@link HarnessEnv} 把环境<b>清空后按名单重建</b>：harness 只拿得到调用模型
+ * 必需的凭据；数据库密码、加密主密钥、平台 Key、管理员密码一律不传
+ * （{@code SPRING_*} / {@code LOOM_*} / {@code MYSQL_*} / {@code JAVA_*} / {@code MAVEN_*}
+ * 都不在名单里）。名单本身、以及"为什么每一项非在不可"，写在 {@link HarnessEnv}。
+ * <p>
+ * 为什么不是"继承父环境再删几个危险项"：黑名单会漏（后端明天多一个变量就悄悄漏一次），
+ * 而白名单漏了只会让 harness 起不来 —— 失败是可见的，泄漏不是。
  */
 public final class HarnessCommand {
 
@@ -334,11 +342,12 @@ public final class HarnessCommand {
 
         builder.directory(cwd.toFile());
         builder.redirectErrorStream(true);
-        // 关掉交互：harness 不该等一个永远不会来的 TTY 输入
-        Map<String, String> env = builder.environment();
-        env.put("CI", "1");
-        env.put("NO_COLOR", "1");
-        env.put("TERM", "dumb");
+        // ★ 环境必须<b>先清空再按白名单放回</b>（见 {@link HarnessEnv}）：
+        //   ProcessBuilder.environment() 是父进程环境的一份**副本**，只 put 不 clear
+        //   就等于把后端的整份环境（数据库密码 / 加密主密钥 / 平台 Key / 管理员密码）
+        //   原样交给一个外部进程。CI / NO_COLOR / TERM 这三个"关掉交互"的开关也由
+        //   HarnessEnv 统一写入（父环境里的同名值会被覆盖）。
+        HarnessEnv.apply(builder.environment());
         return builder;
     }
 

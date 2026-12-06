@@ -12,6 +12,15 @@ import java.util.Optional;
 /**
  * 起外部 harness 子进程时<b>平台自己补</b>的环境变量（目前只有 {@code DSH_HOME}）。
  *
+ * <h3>和 {@link HarnessEnv} 的关系</h3>
+ * {@code DSH_HOME} 在 harness 子进程的白名单里（{@link HarnessEnv#PLATFORM_KEYS}）。
+ * 那个白名单会<b>先清空</b>继承来的环境，所以本类的两条判定必须仍然成立：
+ * <ul>
+ *   <li>管理员显式设了（非空白）→ 值从父环境透传下来，本类看到它就<b>不覆盖</b>；</li>
+ *   <li>没设（或只有空串）→ 本类注入 {@code {数据目录}/.dsh}。</li>
+ * </ul>
+ * 换句话说：白名单不决定 {@code DSH_HOME} 是什么，只保证"这个键允许出现在子进程环境里"。
+ *
  * <h3>为什么 DSH_HOME 要落到数据目录</h3>
  * dsh 按 {@code $DSH_HOME} → {@code ~/.dsh} 的顺序解析自己的家目录，在里面搭 profile
  * （{@code profiles/headless/{package.json,cordis.yml,cordis.patch.yml,pnpm-workspace.yaml}}）

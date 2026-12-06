@@ -27,6 +27,8 @@ import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -52,6 +54,10 @@ import java.util.concurrent.atomic.AtomicReference;
  *       而失败时用户最需要看到的恰恰是它；</li>
  *   <li>{@code DSH_HOME} 没被显式设置时，平台注入 {@code {数据目录}/.dsh}
  *       （见 {@link HarnessEnvironment}）—— 不依赖 {@code $HOME} 可写，profile 也跟着数据卷走；</li>
+ *   <li>子进程环境是<b>白名单</b>（{@link HarnessEnv}）：清空继承来的环境后只放回系统变量、
+ *       {@code DSH_HOME}、以及调模型必需的 {@code ANTHROPIC_*} / {@code DEEPSEEK_*}。
+ *       harness 只拿得到调用模型必需的凭据；数据库密码、加密主密钥、平台 Key、管理员密码
+ *       一律不传（{@link HarnessEnv} 的注释里写清了每一项的理由）；</li>
  *   <li>命令只来自管理员配置的 {@code engines.command}，<b>绝不</b>由用户输入拼成。</li>
  * </ul>
  *
@@ -66,6 +72,11 @@ import java.util.concurrent.atomic.AtomicReference;
  *       "动过"包含<b>harness 自己 {@code git commit} 的情形</b>（{@link WorkspaceDiff} 三路并集）——
  *       不受限的 harness 提交之后工作区是干净的，别把它的成果判成零改动。</li>
  * </ol>
+ *
+ * <p><b>另有一条不参与成败的判定</b>：这一轮运行期间<b>别的站点</b>的工作区有没有被动过
+ * （{@link #checkOtherSites}）。它只记 ERROR + 推一条 {@code failed} 的 check 事件，
+ * <b>不让本轮失败</b> —— 站点之间互相看不见是当前容器隔离的真实缺口，
+ * 但那个信号有竞态噪声，不该有废掉一整轮成果的权限。详见 {@code OutsideChangeGuard} 的类注释。
  *
  * <p><b>但零改动本身不等于失败</b>：{@code exit == 0} 且解析出了 assistant 正文时，
  * 那是<b>合法的对话轮</b>（寒暄 / 提问 / 澄清需求本来就不该改文件），这里只推一张
@@ -186,6 +197,12 @@ public class CliAgentAdapter implements AgentAdapter {
             log.warn("[agent] 站外核查没找到可观察的对象（被监视的根 {} 上既没有 .git 也没有源码目录），"
                     + "这一轮只有 harness 自己的权限在拦", guard.projectRoot());
         }
+        // ★ 第二路站外核查：同一数据卷上的**兄弟站点**（{data-dir}/workspaces/*）。
+        //   产品源码那一路盯的是 Loom 自己的代码树，而所有站点的工作区在同一块卷上、
+        //   以同一个 uid 跑 —— dsh 一条 `cat ../<别的siteId>/public/index.html` 就能跨站。
+        //   这一路只报警、不让本轮失败（理由见 OutsideChangeGuard 的类注释）。
+        OutsideChangeGuard.OtherSites otherSitesBefore =
+                guard.otherSitesSnapshot(dataDir(), context.siteId(), Set.of());
 
         sink.status("正在启动 " + agent.getName() + " harness");
         log.info("[agent] 启动 harness：engine={} cwd={} command={} timeout={}s sandbox={}",
@@ -282,6 +299,9 @@ public class CliAgentAdapter implements AgentAdapter {
                 .explain(exit, capture.tail(), dataDir == null ? null : dataDir.toString(), dshHome)
                 .map(text -> "\n\n" + text)
                 .orElse("");
+
+        // 第二路：别的站点的工作区在这一轮里有没有被动过（只报警，不失败）
+        checkOtherSites(otherSitesBefore, context, sink);
 
         // 最后一道防线：这一轮有没有动到站点目录之外的东西
         checkOutsideChanges(outsideBefore, agent);
@@ -437,6 +457,47 @@ public class CliAgentAdapter implements AgentAdapter {
                 "外部 harness 修改了站点目录之外的文件：" + OutsideChangeGuard.describe(touched)
                         + "。请检查并考虑停用该引擎；如果是你自己同时在改代码造成的误报，"
                         + "可以把设置项 " + AppSetting.HARNESS_OUTSIDE_CHECK.key() + " 关掉");
+    }
+
+    /**
+     * 跨站点核查：这一轮运行期间，<b>别的站点</b>的工作区有没有被动过 → ERROR 日志 + 一条
+     * {@code failed} 的 check 事件，<b>但这次运行不算失败</b>。
+     *
+     * <h3>为什么需要它</h3>
+     * 所有站点的工作区是同一个数据卷上的兄弟目录（{@code {data-dir}/workspaces/{siteId}/public}），
+     * harness 以同一个 uid 跑、{@code cwd} 只是"从哪儿开始"。所以 {@code dsh}
+     * 一条 {@code cat ../<另一个siteId>/public/index.html} 就能读到别人的站点，
+     * 写也一样 —— 而上面那道产品源码核查<b>根本扫不到站点工作区</b>（见
+     * {@link OutsideChangeGuard}）。这次改动之前，跨站点篡改<b>连一条日志都没有</b>。
+     *
+     * <h3>为什么只报警、不让本轮失败</h3>
+     * 判据本身有噪声：站点锁只保证"同一个站点不并发"，<b>不同站点可以同时跑</b>，
+     * 另一个站点的一轮运行完全可能正好在这期间结束或开始（那些站点已经在
+     * {@link OutsideChangeGuard#otherSitesSnapshot} 里排除，但竞态窗口消不掉）。
+     * 一个可能误报的信号不该有"废掉用户一整轮成果"的权限。
+     * 也<b>刻意不做成设置项</b>：它不花任何人的运行、关掉它只会让盲区重新变回黑洞
+     * （会失败的那一路才有开关的必要，即 {@code harness.outside-check}）。
+     */
+    private void checkOtherSites(OutsideChangeGuard.OtherSites before, RunContext context, EventSink sink) {
+        if (before == null) {
+            return;
+        }
+        Map<String, List<String>> touched = guard.otherSitesChanged(
+                before, guard.otherSitesSnapshot(dataDir(), context.siteId(), before.excludedSiteIds()));
+        if (touched.isEmpty()) {
+            return;
+        }
+        String detail = OutsideChangeGuard.describeSites(touched);
+        log.error("[agent] ★ 本轮运行期间其他站点的工作区被改动：engine={} 当前站点={} 被改动的站点={} 文件=[{}]",
+                context.agent() == null ? "?" : context.agent().getId(),
+                context.siteId(), touched.keySet(), detail);
+        sink.tool(new ToolEvent(IdGen.of("e"), ToolEvent.KIND_CHECK, "★ 其他站点被改动",
+                "本次运行期间，这些站点的工作区被改动了：" + detail
+                        + "。平台没有拦住它（同一块数据卷、同一个运行用户），"
+                        + "这一轮也不判定失败（另一个站点可能刚好在跑完收尾）。"
+                        + "请人工核对这些文件不是你或别的会话改的；"
+                        + "需要真隔离请见 README 的「安全边界」一节。",
+                "failed", 90));
     }
 
     // ------------------------------------------------------------ 提示词

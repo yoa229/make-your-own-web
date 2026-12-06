@@ -10,6 +10,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -174,6 +175,18 @@ public class RunRegistry {
         }
         SiteLease lease = siteLeases.get(siteId);
         return lease == null ? null : occupancyOf(lease);
+    }
+
+    /**
+     * 正在运行的<b>站点</b> id（= 当前持有站点锁的那些）。
+     *
+     * <p>用途只有跨站点改动核查一个：那些站点本来就在合法地写自己的
+     * {@code workspaces/{siteId}/}，把它们算成"别的站点被篡改"就是纯噪声
+     * （见 {@code OutsideChangeGuard#otherSitesSnapshot}）。
+     * 刻意只回答 id、不给租约对象：外部没有任何理由需要知道"是谁占着"。
+     */
+    public Set<String> runningSiteIds() {
+        return Set.copyOf(siteLeases.keySet());
     }
 
     /** 把"谁占着"与"跑到哪儿了"拼成一份快照：阶段 / 耗时一律取运行自己的那一份 */
