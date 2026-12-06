@@ -370,8 +370,11 @@ class AdminCatalogServiceTest {
         assertThat(view.protocols()).containsExactly("OPENAI", "ANTHROPIC");
         assertThat(view.baseUrl()).isEqualTo("https://api.deepseek.com");
         assertThat(view.contextWindow()).isEqualTo(64000);
-        assertThat(view.supportsVision()).isFalse();
-        assertThat(view.note()).isEqualTo("响应快，适合日常改版");
+        // supportsVision 这次没传（null）= 不改，保持种子里的值。
+        // 种子里 deepseek-flash 现在是 **true**（官方《图像理解》指南说明它支持图片输入），
+        // 这条断言验的正是"没传的字段不动" —— 值本身由 CatalogServiceTest 把关
+        assertThat(view.supportsVision()).isTrue();
+        assertThat(view.note()).isEqualTo("响应快，适合日常改版，支持识图");
         assertThat(view.enabled()).isFalse();
 
         ModelDef after = modelMapper.selectById("deepseek-flash");

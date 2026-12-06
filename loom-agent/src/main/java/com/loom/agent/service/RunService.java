@@ -7,6 +7,7 @@ import com.loom.agent.adapter.RunCancelledException;
 import com.loom.agent.adapter.RunContext;
 import com.loom.agent.dto.AgentDtos;
 import com.loom.agent.model.AgentDef;
+import com.loom.agent.model.AttachmentFile;
 import com.loom.agent.model.ChatMessage;
 import com.loom.agent.model.ChatSession;
 import com.loom.agent.model.ModelDef;
@@ -103,6 +104,15 @@ public class RunService {
      * 抢到之后任何一步失败（目录不合法、落库失败）都要在 {@code finally} 里还回去。
      */
     public SseEmitter run(User owner, String sessionId, String content) {
+        return run(owner, sessionId, content, List.of());
+    }
+
+    /**
+     * 开始一轮运行（带图片），立即返回 SSE 流。
+     *
+     * @param attachmentIds 这一轮要带的图片 id（可为空 = 纯文字一轮，行为与从前完全一致）
+     */
+    public SseEmitter run(User owner, String sessionId, String content, List<String> attachmentIds) {
         ChatSession owned = sessions.requireOwned(owner.getId(), sessionId);
         String siteId = owned.getSiteId();
 
@@ -119,9 +129,12 @@ public class RunService {
         boolean handedOver = false;
         try {
             ChatSession session;
-            // 同步段：会话级互斥检查 + 落用户消息 + 置 RUNNING（失败直接抛给控制器的统一异常处理）
+            SessionService.BeginRun begin;
+            // 同步段：会话级互斥检查 + 落用户消息 + 绑定图片 + 置 RUNNING
+            //（失败直接抛给控制器的统一异常处理；事务在 SessionService.beginRun 上）
             try {
-                session = sessions.beginRun(owner.getId(), sessionId, content);
+                begin = sessions.beginRun(owner.getId(), sessionId, content, attachmentIds);
+                session = begin.session();
             } catch (BizException e) {
                 if (e.errorCode() != ErrorCode.RUN_ALREADY_ACTIVE) {
                     throw e;
@@ -155,7 +168,8 @@ public class RunService {
             emitter.onTimeout(() -> timeout(sessionId));
 
             executor.submit(() -> execute(
-                    emitter, active, session, agent, model, finalHistory, content, siteId, publicDir));
+                    emitter, active, session, agent, model, finalHistory, content, siteId, publicDir,
+                    begin.images()));
 
             handedOver = true;
             return emitter;
@@ -295,7 +309,8 @@ public class RunService {
             List<ChatMessage> history,
             String content,
             String siteId,
-            Path publicDir
+            Path publicDir,
+            List<AttachmentFile> images
     ) {
         String sessionId = session.getId();
         active.bind(Thread.currentThread());
@@ -381,7 +396,7 @@ public class RunService {
                     brief == null ? null : brief.category(),
                     publicDir, agent, model,
                     session.getSystemPrompt(), history, content,
-                    session.getContextUsed(), active::isCancelled);
+                    session.getContextUsed(), active::isCancelled, images);
 
             log.info("[agent] 会话 {} 开始运行 agent={} model={} adapter={}",
                     sessionId, agent.getId(), model.getId(), adapter.id());

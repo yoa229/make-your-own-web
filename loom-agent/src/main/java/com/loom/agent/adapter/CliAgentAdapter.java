@@ -489,6 +489,31 @@ public class CliAgentAdapter implements AgentAdapter {
         prompt.append("- 不要创建 node_modules、.npm-cache、package.json、.gitignore 这类工程文件，\n");
         prompt.append("  它们不属于站点内容。\n\n");
 
+        /*
+         * ★ 用户随这条消息附了图片。
+         *
+         * harness（dsh / claude-code）走的是**命令行**，平台和它之间没有"带图的请求体"
+         * 这条通道 —— 它自己的工具才读得到文件。所以这里能做、而且只能做一件事：
+         * 把图片的<b>本地绝对路径</b>告诉它，让它自己去读。
+         *
+         * 为什么给绝对路径而不是相对路径：harness 的工作目录是 public/，而这些图在
+         * {dataRoot}/uploads/{sessionId}/ 下 —— 相对路径会解析到站点目录里去（那里没有图）。
+         * 为什么可以给：这些文件本来就是<b>这个用户自己传进自己的会话</b>的，
+         * 让它读不越权；而上传目录不在站点目录里，harness 的写入限制仍然有效
+         * （只能读、不能改，它也就没法把原图变成站点产物）。
+         */
+        if (context.hasImages()) {
+            prompt.append("用户随这条消息附了 ").append(context.images().size())
+                    .append(" 张图片，文件在这台机器上：\n");
+            for (com.loom.agent.model.AttachmentFile image : context.images()) {
+                prompt.append("· ").append(image.path())
+                        .append("（").append(image.mime()).append("，")
+                        .append(image.bytes()).append(" 字节）\n");
+            }
+            prompt.append("需要看清内容就用你的读文件工具去读这些路径。它们<b>只读</b>：")
+                    .append("不要修改、移动或复制进站点目录，站点里要用图请在 public/ 下另存一份。\n\n");
+        }
+
         prompt.append("这次的要求：\n").append(context.userContent()).append('\n');
         return prompt.toString();
     }

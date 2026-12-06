@@ -317,6 +317,25 @@ public class AnthropicMessagesClient extends AbstractModelClient {
      *
      * <p>assistant 的工具调用则放进 assistant 消息的 {@code content} 块数组：
      * {@code [{type:"text"}, {type:"tool_use", id, name, input}, …]}。
+     *
+     * <h3>带图的消息：{@code content} 是块数组</h3>
+     * Anthropic <b>没有</b> {@code image_url}，图片是独立的 {@code image} 块：
+     * <pre>
+     *   "content": [
+     *     {"type": "text",  "text": "图里有什么？"},
+     *     {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "…"}}
+     *   ]
+     * </pre>
+     * {@code media_type} 是<b>服务器按文件头判出来的</b>那个 MIME（不是上传时声明的），
+     * 只可能是 {@code image/jpeg} / {@code image/png} / {@code image/gif} / {@code image/webp}。
+     *
+     * <p>注意 Anthropic 的 base64 图片块<b>没有</b> {@code detail} 级别：OpenAI 那边
+     * "多图自动降成 {@code low}" 的省 token 手段在这里不存在，缩图完全由上游自己做
+     * （每张同样有 1024 token 的上限）。所以这一段不做任何降档判断 —— 编一个上游不认的
+     * 字段只会换来 400。
+     *
+     * <p>图片同样只取 {@link Message#effectiveImages()}：{@code assistant} 带图会被
+     * 上游直接 400，而回灌历史时 assistant 消息是我们每轮都要发的。
      */
     private void writeMessages(ArrayNode messages, List<Message> source) {
         // 当前正在合并的那条 user 消息的 content 数组；null = 没有正在合并的
@@ -332,12 +351,14 @@ public class AnthropicMessagesClient extends AbstractModelClient {
                 result.put("type", "tool_result");
                 result.put("tool_use_id", message.toolCallId());
                 result.put("content", message.content());
+                appendImages(openToolResults, message);
                 continue;
             }
             openToolResults = null;
 
             ObjectNode node = messages.addObject();
             node.put("role", message.role());
+            List<ImagePart> images = message.effectiveImages();
             if (message.hasToolCalls()) {
                 ArrayNode blocks = node.putArray("content");
                 if (!message.content().isBlank()) {
@@ -350,9 +371,27 @@ public class AnthropicMessagesClient extends AbstractModelClient {
                     use.put("name", call.name());
                     use.set("input", parseArguments(call.arguments()));
                 }
+            } else if (!images.isEmpty()) {
+                ArrayNode blocks = node.putArray("content");
+                if (!message.content().isBlank()) {
+                    blocks.addObject().put("type", "text").put("text", message.content());
+                }
+                appendImages(blocks, message);
             } else {
                 node.put("content", message.content());
             }
+        }
+    }
+
+    /** 往一个 content 块数组里追加 {@code image} 块（{@code source.type = base64}） */
+    private static void appendImages(ArrayNode blocks, Message message) {
+        for (ImagePart image : message.effectiveImages()) {
+            ObjectNode block = blocks.addObject();
+            block.put("type", "image");
+            ObjectNode source = block.putObject("source");
+            source.put("type", "base64");
+            source.put("media_type", image.mime());
+            source.put("data", image.base64());
         }
     }
 

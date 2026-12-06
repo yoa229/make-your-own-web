@@ -4,6 +4,7 @@ import com.fasterxml.jackson.annotation.JsonInclude;
 import com.loom.agent.adapter.EngineSandbox;
 import com.loom.agent.adapter.HarnessCommand;
 import com.loom.agent.model.AgentDef;
+import com.loom.agent.model.Attachment;
 import com.loom.agent.model.ChatMessage;
 import com.loom.agent.model.ChatSession;
 import com.loom.agent.model.ModelDef;
@@ -12,6 +13,7 @@ import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
 
 import java.util.List;
+import java.util.Map;
 
 /** Agent 模块的请求 / 响应载体。 */
 public final class AgentDtos {
@@ -188,16 +190,46 @@ public final class AgentDtos {
         }
     }
 
+    /**
+     * 一条消息身上的一张图片（对外投影）。
+     *
+     * <p><b>为什么不直接下发 base64</b>：图片最大 8 MB，编成 base64 是 10.7 MB ——
+     * 一次会话加载（可能几百条消息）就把整张表的图片全塞进 JSON，浏览器会直接卡死。
+     * 所以这里只给<b>一个地址</b>（{@link #url}），由浏览器自己按需去取：
+     * {@code <img src="/api/attachments/att_...">}，走浏览器缓存，刷新也还在。
+     *
+     * @param url 读图地址（{@code /api/attachments/{id}}）；它<b>不是</b>公开链接 ——
+     *            那个接口每次都要过会话归属校验，别人的会话一律 404
+     */
+    public record AttachmentView(String id, String filename, String mime, long bytes, String url) {
+
+        /** 读图接口的路径（唯一的一处拼接，前端不自己拼） */
+        public static String urlOf(String id) {
+            return "/api/attachments/" + id;
+        }
+
+        public static AttachmentView of(Attachment attachment) {
+            return new AttachmentView(attachment.getId(), attachment.getFilename(),
+                    attachment.getMime(), attachment.getBytes(), urlOf(attachment.getId()));
+        }
+    }
+
     public record MessageView(
             String id, int seq, String role, String content, String createdAt,
-            List<ToolEventView> events
+            List<ToolEventView> events, List<AttachmentView> attachments
     ) {
         public static MessageView of(ChatMessage message) {
+            return of(message, List.of());
+        }
+
+        public static MessageView of(ChatMessage message, List<Attachment> attachments) {
             return new MessageView(message.getId(), message.getSeq(), message.getRole(),
                     message.getContent(),
                     message.getCreatedAt() == null ? null : message.getCreatedAt().toString(),
                     message.getEvents() == null ? List.of()
-                            : message.getEvents().stream().map(ToolEventView::of).toList());
+                            : message.getEvents().stream().map(ToolEventView::of).toList(),
+                    attachments == null ? List.of()
+                            : attachments.stream().map(AttachmentView::of).toList());
         }
     }
 
@@ -207,17 +239,31 @@ public final class AgentDtos {
             String createdAt, String updatedAt, List<MessageView> messages
     ) {
         public static SessionView of(ChatSession session, List<ChatMessage> messages) {
+            return of(session, messages, Map.of());
+        }
+
+        /**
+         * @param attachments 消息 id → 这条消息带的图片；没有的键表示没有图
+         */
+        public static SessionView of(
+                ChatSession session, List<ChatMessage> messages,
+                Map<String, List<Attachment>> attachments
+        ) {
+            Map<String, List<Attachment>> images = attachments == null ? Map.of() : attachments;
             return new SessionView(session.getId(), session.getSiteId(), session.getTitle(),
                     session.getAgentId(), session.getModelId(), session.getSystemPrompt(),
                     session.getStatus().name(), session.getTokens(), session.getContextUsed(),
                     session.getCreatedAt() == null ? null : session.getCreatedAt().toString(),
                     session.getUpdatedAt() == null ? null : session.getUpdatedAt().toString(),
                     messages == null ? List.of()
-                            : messages.stream().map(MessageView::of).toList());
+                            : messages.stream()
+                            .map(message -> MessageView.of(message,
+                                    images.getOrDefault(message.getId(), List.of())))
+                            .toList());
         }
 
         public static SessionView of(ChatSession session) {
-            return of(session, List.of());
+            return of(session, List.of(), Map.of());
         }
     }
 
@@ -346,8 +392,21 @@ public final class AgentDtos {
 
     public record SendMessageRequest(
             @NotBlank(message = "内容不能为空")
-            @Size(max = 12000, message = "单条消息最长 12000 字") String content
+            @Size(max = 12000, message = "单条消息最长 12000 字") String content,
+
+            /**
+             * 这一轮要带的图片 id（先走 {@code POST /api/sessions/{id}/attachments} 拿到的）。
+             *
+             * <p><b>可为空</b>：不带它就是一条普通文字消息，行为与加图片之前完全一样。
+             * <p>服务端会校验：都属于这个会话、都还没绑到别的消息、最多 4 张，
+             * 且当前模型 {@code supports_vision = 1}（否则 40017）。
+             */
+            @Size(max = 4, message = "一条消息最多带 4 张图片")
+            List<String> attachmentIds
     ) {
+        public SendMessageRequest {
+            attachmentIds = attachmentIds == null ? List.of() : List.copyOf(attachmentIds);
+        }
     }
 
     public record UpdateSessionRequest(

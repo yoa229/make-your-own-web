@@ -86,7 +86,20 @@ class RunServiceSiteLockTest {
         catalog = mock(CatalogService.class);
         when(catalog.requireAgent("dsh")).thenReturn(agent());
         when(catalog.requireModel("deepseek-flash")).thenReturn(model());
-        sessions = new SessionService(sessionMapper, messageMapper, catalog);
+        sessions = new SessionService(sessionMapper, messageMapper, catalog, attachmentService());
+    }
+
+    /**
+     * 附件服务替身：这些用例跑的都是<b>纯文字</b>的一轮，附件那一段不该参与。
+     *
+     * <p>stub 掉 {@code requireBindable} 是为了让"一次都没带图"这条路真的什么都不做 ——
+     * 没人 stub 时 Mockito 返回 {@code null}，虽然下游都挡得住 null，
+     * 但那属于"碰巧没炸"，不是我们要断言的契约。
+     */
+    private AttachmentService attachmentService() {
+        AttachmentService attachments = mock(AttachmentService.class);
+        when(attachments.requireBindable(any(), any())).thenReturn(List.of());
+        return attachments;
     }
 
     @AfterEach

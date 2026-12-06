@@ -165,7 +165,9 @@ class QuotaControllerTest {
         private final long counted;
 
         FakeSessions(long counted) {
-            super(null, null, null);
+            // 最后一个参数是 AttachmentService：这个替身只回答"会话数"，
+            // 附件那一路在这些断言里根本不会被走到，所以给 null
+            super(null, null, null, null);
             this.counted = counted;
         }
 

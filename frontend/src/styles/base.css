@@ -1394,4 +1394,141 @@ h1, h2, h3, h4, p { margin: 0; }
   color: var(--moss);
 }
 
+/* ==========================================================================
+   识图（图片附件） —— 追加段
+   --------------------------------------------------------------------------
+   共同的前提是"图片只给地址，不给 base64"：
+     .composer-images / .msg-images  输入区与气泡里的缩略图（<img src="/api/attachments/...">）
+     .image-lightbox                点开的大图（覆盖整页，点任意处或 Esc 关闭）
+     .composer-hint                 "当前模型不支持识图"的那一句
+
+   缩略图用 object-fit: cover 裁成正方形：用户的图有横有竖，按原比例排会把
+   输入区高度撑得忽高忽低；裁成方块之后一行永远是一个高度，删掉一张也不会跳。
+   ========================================================================== */
+
+/* 隐藏的原生文件选择框：只用它选文件，不用它展示 */
+.file-input-hidden { display: none; }
+
+/* ---------------------------------------------------------------- 输入区待发图片 */
+.composer-images {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 9px;
+}
+.composer-image {
+  position: relative;
+  width: 56px;
+  height: 56px;
+  margin: 0;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--paper-3);
+}
+.composer-image img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 8px;
+  cursor: zoom-in;
+  display: block;
+}
+.composer-image-remove {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  width: 18px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  border: 1px solid var(--paper-2);
+  background: var(--ink);
+  color: var(--paper);
+  cursor: pointer;
+  padding: 0;
+  line-height: 1;
+}
+.composer-image-remove:hover { background: var(--coral); border-color: var(--coral); }
+.composer-image-uploading {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--mono);
+  font-size: 9px;
+  color: var(--muted);
+}
+
+/* 「图片」按钮：和 composer-meta 里那些 mini-pill 排在同一行 */
+.image-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+.image-button:disabled { opacity: .45; cursor: not-allowed; }
+
+.composer-hint { margin: 6px 0 0; }
+
+/* ---------------------------------------------------------------- 气泡里的图片 */
+.msg-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.msg-images img {
+  width: 96px;
+  height: 96px;
+  object-fit: cover;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  cursor: zoom-in;
+  display: block;
+}
+.msg-user .msg-images { justify-content: flex-end; }
+
+/* ---------------------------------------------------------------- 大图 */
+.image-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 32px;
+  background: rgba(12, 13, 10, .82);
+  cursor: zoom-out;
+}
+.image-lightbox > img {
+  max-width: min(92vw, 1400px);
+  max-height: 82vh;
+  object-fit: contain;
+  border-radius: 10px;
+  background: var(--paper);
+  cursor: default;
+  box-shadow: 0 20px 60px rgba(0, 0, 0, .45);
+}
+.image-lightbox-bar {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  font-family: var(--mono);
+  font-size: 10px;
+  color: rgba(255, 255, 255, .82);
+  cursor: default;
+}
+.image-lightbox-bar a {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: rgba(255, 255, 255, .82);
+  text-decoration: underline;
+}
+
 

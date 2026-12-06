@@ -525,6 +525,31 @@ export interface ToolEvent {
   duration?: number;
 }
 
+/**
+ * 一张随消息发出去的图片（后端 `AgentDtos.AttachmentView`）。
+ *
+ * <p>**只有 `url`，没有 base64。** 一张图最大 8 MB（base64 后 10.7 MB），
+ * 一个会话可能有几十张 —— 把它们塞进会话 JSON 里，浏览器打开页面就会卡死。
+ * 所以后端只下发一个地址，由 `<img src>` 自己按需去取：
+ * 那个接口带一年 + immutable 的缓存头，翻历史消息不会重复下载。
+ *
+ * <p>`url` 不是公开链接：`GET /api/attachments/{id}` 每次都要过会话归属校验，
+ * 别人的会话一律 404。所以**不要**把 uploads 目录当成静态站点用。
+ *
+ * <p>`mime` 是后端**按文件头判出来**的类型（jpeg/png/gif/webp），不是上传时声明的那个；
+ * 拿它填 `Content-Type` 才有意义。
+ */
+export interface Attachment {
+  id: string;
+  /** 用户上传时的文件名，仅用于展示（不参与任何路径） */
+  filename: string;
+  /** 判定出来的 MIME，例如 `image/png` */
+  mime: string;
+  bytes: number;
+  /** 读图地址，例如 `/api/attachments/att_ab12cd34ef56` */
+  url: string;
+}
+
 export interface Message {
   id: string;
   seq: number;
@@ -532,6 +557,13 @@ export interface Message {
   content: string;
   createdAt: string;
   events: ToolEvent[];
+  /**
+   * 这条消息带的图片。
+   *
+   * <p>后端**只会在 `role === 'user'` 的消息上下发它**：厂商对 `assistant` 带图直接回 400，
+   * 回灌历史时 assistant 的附件一律被忽略。所以这里拿到非空值时，那个气泡一定是用户的。
+   */
+  attachments?: Attachment[];
 }
 
 /**

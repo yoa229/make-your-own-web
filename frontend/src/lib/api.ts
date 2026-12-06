@@ -1,4 +1,4 @@
-import type { RunState, Site, StreamHandlers } from "@/types";
+import type { Attachment, RunState, Site, StreamHandlers } from "@/types";
 
 /**
  * 后端统一响应信封。
@@ -165,12 +165,53 @@ export function cancelRun(sessionId: string): Promise<{ ok: boolean; message: st
  * `usage` 是**这一次模型调用**的 token 数，payload 是 `{"tokens": 12345}`。
  * agent 每循环一次推一条（多轮 harness 会推很多条），所以它同时是上下文占用的实时值。
  */
+/**
+ * `POST /api/sessions/{id}/attachments`：上传一张图片，拿到 `id`。
+ *
+ * <p>为什么是**先上传、后发送**两步：图片要落盘、要按文件头判真实格式、要算数量上限，
+ * 这些都得在"这一轮开始跑"之前做完。用户点发送时只带一串 `attachmentIds`，
+ * 服务端据此把它们绑定到刚从库里长出来的那条用户消息上。
+ *
+ * <p>**不要**手动设置 `Content-Type`：`multipart/form-data` 的 boundary 由浏览器生成，
+ * 自己写死一个会把报文切坏。
+ *
+ * <p>失败原因由后端给（40019 会带上"这张图 9.2 MB，超过单张 8 MB 的上限"这类可执行文案），
+ * 调用方原样展示即可，不要自己编一句"上传失败"。
+ */
+export function uploadAttachment(sessionId: string, file: File): Promise<Attachment> {
+  return (async () => {
+    const token = await ensureCsrf();
+    const form = new FormData();
+    // 字段名固定是 file（后端 @RequestParam("file")）
+    form.append("file", file);
+    const res = await fetch(`/api/sessions/${sessionId}/attachments`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "X-XSRF-TOKEN": token },
+      body: form
+    });
+    const body = await readBody(res);
+    if (!res.ok) {
+      if (res.status === 401) clearCsrf();
+      throw new ApiError(res.status, messageOf(body, "上传失败"), codeOf(body), traceOf(body));
+    }
+    if (!isEnvelope(body) || body.code !== 0) {
+      throw new ApiError(res.status, messageOf(body, "上传失败"), codeOf(body), traceOf(body));
+    }
+    return body.data as Attachment;
+  })();
+}
+
 export async function streamChat(
   sessionId: string,
   content: string,
+  attachmentIds: string[] = [],
   handlers: StreamHandlers = {}
 ): Promise<void> {
   const token = await ensureCsrf();
+  const payload: { content: string; attachmentIds?: string[] } = { content };
+  // 空数组就不发这个字段：没有附件的请求体与加图片之前一字不差
+  if (attachmentIds.length) payload.attachmentIds = attachmentIds;
   const res = await fetch(`/api/sessions/${sessionId}/messages`, {
     method: "POST",
     credentials: "include",
@@ -179,7 +220,7 @@ export async function streamChat(
       Accept: "text/event-stream",
       "X-XSRF-TOKEN": token
     },
-    body: JSON.stringify({ content })
+    body: JSON.stringify(payload)
   });
   if (!res.ok) {
     // 出错时后端返回的是普通 JSON 信封，不是事件流

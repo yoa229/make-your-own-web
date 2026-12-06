@@ -1,8 +1,11 @@
 package com.loom.agent.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.loom.agent.model.Attachment;
+import com.loom.agent.model.AttachmentFile;
 import com.loom.agent.model.ChatMessage;
 import com.loom.agent.model.ChatSession;
+import com.loom.agent.model.ModelDef;
 import com.loom.agent.model.RunStatus;
 import com.loom.agent.model.ToolEvent;
 import com.loom.agent.repository.MessageMapper;
@@ -47,11 +50,16 @@ public class SessionService {
     private final SessionMapper sessions;
     private final MessageMapper messages;
     private final CatalogService catalog;
+    private final AttachmentService attachments;
 
-    public SessionService(SessionMapper sessions, MessageMapper messages, CatalogService catalog) {
+    public SessionService(
+            SessionMapper sessions, MessageMapper messages, CatalogService catalog,
+            AttachmentService attachments
+    ) {
         this.sessions = sessions;
         this.messages = messages;
         this.catalog = catalog;
+        this.attachments = attachments;
     }
 
     // ------------------------------------------------------------ 创建与查询
@@ -235,16 +243,85 @@ public class SessionService {
      */
     @Transactional
     public ChatSession beginRun(String ownerId, String sessionId, String content) {
+        return beginRun(ownerId, sessionId, content, List.of()).session();
+    }
+
+    /**
+     * 带图片的一轮：在上面那三步之外，还要<b>校验并绑定</b>这一轮的附件。
+     *
+     * <h3>为什么绑定必须和"写消息"在同一个事务里</h3>
+     * 图片是"先上传、后发送"两步走的（见 {@code AttachmentService}）。如果绑定独立成一个事务，
+     * 就会出现两种脏状态：
+     * <ul>
+     *   <li>消息写进去了、绑定失败 → 界面上那条消息没有图，用户以为图丢了；</li>
+     *   <li>绑定成功、消息写失败（例如 {@code (session_id, seq)} 撞车）→ 图片挂到一条
+     *       不存在的消息上，从此既发不出去也删不掉。</li>
+     * </ul>
+     * 放进同一个事务，要么两张表一起成立，要么一起撤销。
+     *
+     * <h3>三条校验的顺序是有讲究的</h3>
+     * <ol>
+     *   <li>{@code catalog.validate}：引擎 + 模型的组合本身成不成立（协议有没有交集）；</li>
+     *   <li><b>模型支不支持识图</b>：{@code 40017 MODEL_NO_VISION}。这一条必须<b>先于</b>
+     *       附件校验 —— 它是"换个模型就能继续"的用户级决定，而附件 id 有问题是客户端的锅。
+     *       把后者先说出口，用户会先去删图再加回来，然后才发现白折腾；</li>
+     *   <li>附件归属 / 数量 / 是否已发过。</li>
+     * </ol>
+     *
+     * @param attachmentIds 这一轮要带的附件 id（可为空 = 纯文字一轮）
+     * @return 会话本体 + 这一轮真正要发出去的图片
+     * @throws BizException {@link ErrorCode#MODEL_NO_VISION} 模型不支持识图但带了图
+     */
+    @Transactional
+    public BeginRun beginRun(
+            String ownerId, String sessionId, String content, List<String> attachmentIds
+    ) {
         ChatSession session = requireOwned(ownerId, sessionId);
         if (session.getStatus() == RunStatus.RUNNING) {
             throw new BizException(ErrorCode.RUN_ALREADY_ACTIVE);
         }
         catalog.validate(session.getAgentId(), session.getModelId(), session.getOwnerId());
-        appendMessage(sessionId, ChatMessage.ROLE_USER, content, List.of());
+
+        boolean wantsImages = attachmentIds != null && !attachmentIds.isEmpty();
+        if (wantsImages) {
+            ModelDef model = catalog.requireModel(session.getModelId());
+            if (!model.isSupportsVision()) {
+                // 明确拒绝，不静默丢图：用户传图是明确的意图，把它吞掉会让模型答非所问，
+                // 而用户完全不知道图片根本没送到 —— 那种"看起来成功了"的失败最难排查。
+                throw new BizException(ErrorCode.MODEL_NO_VISION,
+                        "模型「" + model.getName() + "」不支持识图，换一个支持识图的模型，或者去掉图片");
+            }
+        }
+
+        // 校验"这些图属于这个会话、还没发过、不超过 4 张"，并按用户给的顺序排好
+        List<Attachment> rows = attachments.requireBindable(sessionId, attachmentIds);
+
+        ChatMessage message = appendMessage(sessionId, ChatMessage.ROLE_USER, content, List.of());
+        attachments.bindToMessage(message.getId(), rows);
+
         session.setStatus(RunStatus.RUNNING);
         session.setUpdatedAt(Timestamps.now());
         sessions.updateById(session);
-        return session;
+        return new BeginRun(session, attachments.filesOf(rows));
+    }
+
+    /**
+     * 一轮的开始状态：会话 + 这一轮的图片。
+     *
+     * <p>图片是<b>句柄</b>（路径 + mime），不是 base64 —— 见 {@code AttachmentFile}。
+     *
+     * @param session 已经在 RUNNING 的会话
+     * @param images  这一轮要发给模型的图片；空 = 纯文字一轮
+     */
+    public record BeginRun(ChatSession session, List<AttachmentFile> images) {
+
+        public BeginRun {
+            images = images == null ? List.of() : List.copyOf(images);
+        }
+
+        public boolean hasImages() {
+            return !images.isEmpty();
+        }
     }
 
     /**

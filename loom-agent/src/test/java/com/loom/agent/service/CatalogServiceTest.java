@@ -405,6 +405,19 @@ class CatalogServiceTest {
         assertThat(List.copyOf(CatalogService.PROTOCOLS)).hasSize(2);
     }
 
+    @Test
+    @DisplayName("★ 种子的识图标记按官方文档：flash 支持、v4-pro 不支持（不是两个都标 true）")
+    void seedsVisionFlagsFromOfficialDocs() {
+        // DeepSeek《图像理解》指南第一句就说 deepseek-flash 支持图片输入；
+        // 而《模型 & 价格》表的「图像理解」一行里，deepseek-v4-pro 明确是"不支持"。
+        assertThat(catalog.requireModel("deepseek-flash").isSupportsVision())
+                .as("标 false 会让上传按钮永远置灰 —— 明明能用却用不了")
+                .isTrue();
+        assertThat(catalog.requireModel("deepseek-v4-pro").isSupportsVision())
+                .as("标 true 更糟：用户传了图，模型看不到内容却照样编一段话，平台上没有任何地方会报错")
+                .isFalse();
+    }
+
     // ------------------------------------------------------------ 辅助
 
     private static ModelDef userModel(String ownerId, String id) {

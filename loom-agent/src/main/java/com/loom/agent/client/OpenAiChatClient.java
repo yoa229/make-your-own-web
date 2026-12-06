@@ -214,6 +214,25 @@ public class OpenAiChatClient extends AbstractModelClient {
      *   <li>工具结果：{@code {role:"tool", tool_call_id, content}}；</li>
      *   <li>其余：{@code {role, content}}。</li>
      * </ul>
+     *
+     * <h3>带图的消息：{@code content} 从字符串变成<b>块数组</b></h3>
+     * <pre>
+     *   "content": [
+     *     {"type": "text", "text": "图里有什么？"},
+     *     {"type": "image_url", "image_url": {"url": "data:image/png;base64,...", "detail": "auto"}}
+     *   ]
+     * </pre>
+     * 这是厂商文档规定的形状：<b>带图就必须用数组</b>，字符串里塞不下图片。
+     *
+     * <p><b>{@code detail} 怎么选</b>：一张图用 {@code auto}（文档说它当前等价于
+     * {@code original}，也就是保留原图，识别效果最好）；<b>两张及以上降成 {@code low}</b>
+     * —— 每张图的 token 上限是 1024，4 张就是 4096，已经顶得上一大段提示词了；
+     * {@code low} 会先把图缩到 512×512，多图场景（参考图、风格图、"按这几张的配色来"）
+     * 要的是整体印象，不是某个角落的像素，用更低的成本换同样够用的信息。
+     * 只有一张时用户通常是在问细节（"图里写了什么字"），那一张就别省。
+     *
+     * <p>形状的分支只有一处：{@link #writeContent}。三种消息形态其余部分完全不变，
+     * 所以"无附件的普通消息"走出来的报文与加图片之前<b>一字不差</b>。
      */
     private static void writeMessage(ArrayNode messages, Message message) {
         ObjectNode node = messages.addObject();
@@ -234,9 +253,37 @@ public class OpenAiChatClient extends AbstractModelClient {
             }
         } else if (message.isToolResult()) {
             node.put("tool_call_id", message.toolCallId());
-            node.put("content", message.content());
+            writeContent(node, message);
         } else {
+            writeContent(node, message);
+        }
+    }
+
+    /**
+     * 写 {@code content}：没有图就是普通字符串，有图就是 {@code [text?, image_url...]}。
+     *
+     * <p>用的是 {@link Message#effectiveImages()} 而不是 {@code message.images()}：
+     * {@code assistant} 上的图片在这里被<b>物理丢掉</b>（厂商对 assistant 带图直接 400，
+     * 而 assistant 回灌历史是我们每轮都在做的事）。这不是"信任调用方"，是最后一道闸。
+     */
+    private static void writeContent(ObjectNode node, Message message) {
+        List<ImagePart> images = message.effectiveImages();
+        if (images.isEmpty()) {
             node.put("content", message.content());
+            return;
+        }
+        ArrayNode blocks = node.putArray("content");
+        if (!message.content().isBlank()) {
+            blocks.addObject().put("type", "text").put("text", message.content());
+        }
+        // 多图降档：见 writeMessage 的说明
+        String detail = images.size() >= 2 ? "low" : "auto";
+        for (ImagePart image : images) {
+            ObjectNode block = blocks.addObject();
+            block.put("type", "image_url");
+            ObjectNode url = block.putObject("image_url");
+            url.put("url", image.dataUrl());
+            url.put("detail", detail);
         }
     }
 

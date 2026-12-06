@@ -11,6 +11,12 @@
 --      这样 H2 跑测试时 schema 可以完全复用
 --
 --  增量变更（CREATE TABLE IF NOT EXISTS 不会改已有表，老库需手工执行一次）：
+--    v0.8 识图（会话附件）：
+--      新增 attachments 表 —— 本文件后面就有 CREATE TABLE IF NOT EXISTS，
+--      老库启动时会自动建好，<b>无需手工执行</b>。
+--      另外 models.supports_vision 里两个平台模型的旧种子值写错了 0，
+--      <b>无需手工执行</b>：启动时的 ModelVisionFlagMigration 会把
+--      "id 与显示名都与种子逐字相同、且仍是 0"的行改成 1（条件极窄，手改过的不碰）。
 --    v0.7 额度可覆盖（管理员能给单个用户开小灶，不必动全平台默认值）：
 --      ALTER TABLE users ADD COLUMN quota_limit BIGINT NULL
 --        COMMENT '该用户在单个平台模型上的 token 额度；NULL = 用全局默认（app_settings.free-token-quota）';
@@ -155,7 +161,7 @@ CREATE TABLE IF NOT EXISTS models (
     api_key_cipher   VARCHAR(1024) NULL COMMENT 'API Key 的 AES-256-GCM 密文；NULL = 未配置',
     context_window   INT          NULL COMMENT '上下文窗口 token 数；NULL = 未填写',
     max_output_tokens INT         NULL,
-    supports_vision  TINYINT(1)   NOT NULL DEFAULT 0,
+    supports_vision  TINYINT(1)   NOT NULL DEFAULT 0 COMMENT '是否支持识图（图片输入）；标准是官方文档，不是猜的',
     note             VARCHAR(255) NULL,
     enabled          TINYINT(1)   NOT NULL DEFAULT 1,
     sort_order       INT          NOT NULL DEFAULT 0,
@@ -222,6 +228,37 @@ CREATE TABLE IF NOT EXISTS messages (
     UNIQUE KEY uk_messages_session_seq (session_id, seq),
     KEY idx_messages_session (session_id)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COMMENT '会话消息';
+
+-- ---------------------------------------------------------------- 会话附件（图片）
+-- ★ 为什么单独一张表，而不是 messages.attachments 这个 JSON 列：
+--   图片的生命周期比消息**长半步** —— 它是"先上传、后发送"两段式的：
+--     1) POST /api/sessions/{id}/attachments 先把文件落盘、返回一个 id，
+--        此刻**还没有 message 行**可以挂（message_id 为 NULL 就是表达这个中间态）；
+--     2) 用户点发送时才把 message_id 补上。
+--   一个 JSON 列只能表达"已经发出去的消息带了哪些图"，
+--   表达不了"这个会话还攒着几张没发的图" —— 那"每条消息最多 4 张"就无处判断。
+--   另一条理由：读图 GET /api/attachments/{id} 要按 id 定位并校验会话归属，
+--   存 JSON 里就得把整张 messages 表扫一遍。
+-- ★ path 存的是**相对 dataRoot 的路径**（uploads/{sessionId}/{uuid}.png），不是绝对路径 ——
+--   换机器、改 data-dir 之后老记录还指得对。磁盘名是 uuid + 服务端判定的扩展名，
+--   用户原始文件名只进 filename 做展示，**永不参与路径拼接**（那是路径穿越的经典入口）。
+-- ★ mime 是**按文件头魔数判出来的**，不是客户端声明的 content-type：
+--   JPEG / PNG / GIF / WebP 之外一律拒绝（见 ImageTypes）。
+-- ★ uploads 目录**不是**静态资源目录：它既不是站点内容（不该被发布出去），
+--   也不能绕过权限 —— 唯一的读法是走接口，那里每次校验会话归属。
+CREATE TABLE IF NOT EXISTS attachments (
+    id         VARCHAR(32)  NOT NULL,
+    session_id VARCHAR(32)  NOT NULL COMMENT '会话 id（权限校验走 session -> owner）',
+    message_id VARCHAR(32)  NULL COMMENT '挂在哪条消息上；NULL = 已上传但还没发出去',
+    filename   VARCHAR(255) NOT NULL COMMENT '用户上传时的文件名，仅用于展示',
+    mime       VARCHAR(64)  NOT NULL COMMENT '按文件头判出来的 MIME（image/png 等）',
+    bytes      BIGINT       NOT NULL COMMENT '文件真实字节数',
+    path       VARCHAR(512) NOT NULL COMMENT '相对 dataRoot 的路径：uploads/{sessionId}/{uuid}.{ext}',
+    created_at DATETIME(3)  NOT NULL,
+    PRIMARY KEY (id),
+    KEY idx_attachments_session (session_id),
+    KEY idx_attachments_message (message_id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COMMENT '会话附件（用户上传的图片）';
 
 -- ---------------------------------------------------------------- 部署记录
 CREATE TABLE IF NOT EXISTS deployments (

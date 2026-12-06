@@ -218,8 +218,21 @@ public class LlmAgentAdapter implements AgentAdapter {
                 settings.intValue(AppSetting.MAX_SITE_SIZE_MB));
 
         List<ModelClient.Message> messages = new ArrayList<>();
+        /*
+         * ★ 图片挂在这一条用户消息上（提示词 + 图）。
+         *
+         * 为什么是"同一条消息"而不是单独再发一条只带图的消息：模型要看到的是
+         * 「这张图 + 这句话」的组合。"先发图、再问话"会把一次请求拆成两轮，
+         * 而这两轮之间多出来的那一次调用纯属浪费（图的 token 已经花了两遍）。
+         *
+         * 这条消息在整个工具循环里一直留在 {@code messages[0]}，所以第 2、3… 轮
+         * 模型仍然看得见图 —— 它并没有"记得图片"，只是每一轮都重发了这条消息。
+         * 代价是每轮请求都带一次 base64（请求体大），换来的是"改到第三轮还知道图长什么样"，
+         * 这笔交易在视觉改版场景里是划算的。
+         */
         messages.add(ModelClient.Message.user(
-                buildPrompt(context, existing, promptMode(context))));
+                buildPrompt(context, existing, promptMode(context)),
+                imageParts(context)));
 
         int written = 0;
         long tokens = 0;
@@ -363,6 +376,29 @@ public class LlmAgentAdapter implements AgentAdapter {
         }
         streamText(sink, out.toString());
         log.info("[agent] 自研 loop 完成：{} 轮、写入 {} 个文件、{} tokens", round, written, tokens);
+    }
+
+    /**
+     * 这一轮的图片 → 协议无关的 {@link ModelClient.ImagePart}。
+     *
+     * <p>base64 在<b>这里</b>读（而不是更早）：一张 8 MB 的图编成 base64 是 10.7 MB，
+     * 而这个方法的返回值只活在一次请求里。提前读等于让"用户在输入框里打字"的那几秒
+     * 一直占着几十 MB 内存。
+     *
+     * <p>格式（{@code mime}）来自 {@code AttachmentFile}，那是<b>上传时按文件头判出来的</b>：
+     * 客户端声明的 content-type 从来没有被信任过。
+     */
+    private static List<ModelClient.ImagePart> imageParts(RunContext context) {
+        if (!context.hasImages()) {
+            return List.of();
+        }
+        List<ModelClient.ImagePart> parts = new ArrayList<>();
+        for (com.loom.agent.model.AttachmentFile image : context.images()) {
+            parts.add(new ModelClient.ImagePart(image.mime(), image.base64()));
+        }
+        log.info("[agent] 这一轮带 {} 张图（共 {} 字节）一起发给模型", parts.size(),
+                context.images().stream().mapToLong(com.loom.agent.model.AttachmentFile::bytes).sum());
+        return parts;
     }
 
     /** 一次请求里那些"跟这一轮内容无关"的参数（协议、地址、上限、Key） */
@@ -530,6 +566,10 @@ public class LlmAgentAdapter implements AgentAdapter {
      *
      * <p>系统提示词那份格式约定（{@link #INSTRUCTIONS}）保持不变 —— 重试要改的是
      * "这次别啰嗦"，不是把整站规则推翻重来。
+     *
+     * <p><b>图片必须原样带过去</b>：重试的是同一次请求的第二次尝试，用户没有重新选图。
+     * 如果这里只重建正文，第二次尝试就变成"没有图片的文字请求"——
+     * 模型会开始凭空编页面，而那正是重试要避免的结果。
      */
     static List<ModelClient.Message> retryMessages(List<ModelClient.Message> messages) {
         if (messages == null || messages.isEmpty()) {
@@ -546,7 +586,8 @@ public class LlmAgentAdapter implements AgentAdapter {
         for (int i = 0; i < messages.size(); i++) {
             ModelClient.Message message = messages.get(i);
             retried.add(i == lastUser
-                    ? ModelClient.Message.user(RETRY_INSTRUCTION + "\n\n" + message.content())
+                    ? ModelClient.Message.user(RETRY_INSTRUCTION + "\n\n" + message.content(),
+                    message.images())
                     : message);
         }
         return retried;

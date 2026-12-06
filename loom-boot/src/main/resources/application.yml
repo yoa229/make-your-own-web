@@ -34,6 +34,20 @@ spring:
       schema-locations: classpath:schema.sql
       continue-on-error: false
 
+  # ---------------------------------------------------------------- 上传（会话图片）
+  # ★ 这两个数必须比 AttachmentService.MAX_BYTES（8 MB）**大**，不能正好等于它。
+  #   Spring 的 multipart 上限是在进入 Controller 之前生效的：一旦超了，
+  #   请求根本到不了我们的校验，用户拿到的是一句跟"图片太大"无关的框架错误
+  #   （而且错误码不是 40019，前端没法按它显示"这张图多大、上限是多少"）。
+  #   所以这里放到 10 MB 当**外层护栏**，真正的 8 MB 业务上限在 Service 里判，
+  #   Service 给出的才是带尺寸的、可执行的提示。
+  servlet:
+    multipart:
+      max-file-size: 10MB
+      max-request-size: 12MB
+      # 低于这个大小的文件不落临时盘、直接在内存里处理 —— 用户的参考图基本都在这个量级
+      file-size-threshold: 1MB
+
 # ---------------------------------------------------------------- MyBatis-Plus
 mybatis-plus:
   configuration:

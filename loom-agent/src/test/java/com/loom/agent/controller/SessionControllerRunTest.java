@@ -4,6 +4,7 @@ import com.loom.agent.AgentTestApplication;
 import com.loom.agent.adapter.AgentAdapterRegistry;
 import com.loom.agent.model.ChatSession;
 import com.loom.agent.model.ToolEvent;
+import com.loom.agent.service.AttachmentService;
 import com.loom.agent.service.CatalogService;
 import com.loom.agent.service.ModelUsageService;
 import com.loom.agent.service.RunRegistry;
@@ -82,7 +83,8 @@ class SessionControllerRunTest {
         AuthService auth = mock(AuthService.class);
         when(auth.requireCurrent()).thenReturn(user(OWNER));
         mvc = MockMvcBuilders
-                .standaloneSetup(new SessionController(auth, sessions, runs))
+                .standaloneSetup(new SessionController(auth, sessions, runs,
+                        mock(AttachmentService.class)))
                 .setControllerAdvice(new GlobalExceptionHandler())
                 .build();
     }

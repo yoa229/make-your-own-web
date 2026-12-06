@@ -128,6 +128,42 @@ public interface ModelClient {
     }
 
     /**
+     * 消息里的一段图片（协议无关）。
+     *
+     * <p>两个协议的报文形状完全不同，但语义只有两件事：<b>是什么格式</b>、<b>字节是什么</b>。
+     * <ul>
+     *   <li>OpenAI：{@code {"type":"image_url","image_url":{"url":"data:<mime>;base64,<b64>",
+     *       "detail":"..."}}}；</li>
+     *   <li>Anthropic：{@code {"type":"image","source":{"type":"base64",
+     *       "media_type":"<mime>","data":"<b64>"}}}。</li>
+     * </ul>
+     * 所以这里只留 {@code mime} + {@code base64}，翻译交给两个客户端各自做。
+     *
+     * <p><b>不带 {@code data:} 前缀</b>：那个前缀是 OpenAI 的 URI 形态，Anthropic 要的是裸
+     * base64。把前缀存在这里，Anthropic 那边就得再剥一次 —— 两边各写一份字符串处理，
+     * 迟早有一边漏掉。谁需要前缀谁自己拼（{@code dataUrl()}）。
+     *
+     * @param mime   {@code image/jpeg} / {@code image/png} / {@code image/gif} / {@code image/webp}
+     * @param base64 图片内容的 base64（<b>不含</b> {@code data:...;base64,} 前缀）
+     */
+    record ImagePart(String mime, String base64) {
+
+        public ImagePart {
+            if (mime == null || mime.isBlank()) {
+                throw new IllegalArgumentException("图片必须声明 mime");
+            }
+            if (base64 == null || base64.isBlank()) {
+                throw new IllegalArgumentException("图片内容为空");
+            }
+        }
+
+        /** OpenAI 的 {@code image_url.url} 形态 */
+        public String dataUrl() {
+            return "data:" + mime + ";base64," + base64;
+        }
+    }
+
+    /**
      * 一条对话消息。
      *
      * <p>三种形态全部由这一个记录表达（多出两个可选字段），而不是拆成三个类型：
@@ -138,21 +174,38 @@ public interface ModelClient {
      *   <li>工具结果：{@code role="tool"} + {@code toolCallId} + {@code content}（结果正文）。</li>
      * </ul>
      *
+     * <h3>{@link #images()}：这条消息带图</h3>
+     * 只有 {@code user} / {@code system} / {@code tool} 能带。厂商对
+     * <b>{@code assistant} 消息里的图片直接回 400</b>（DeepSeek 图像理解文档「使用限制」），
+     * 而"assistant 回灌历史"恰恰是我们每轮都在做的事 —— 所以这一条不能只靠调用方自觉：
+     * 两个客户端在编码时都会按 {@link #acceptsImages()} 再挡一次，
+     * {@code assistant} 上的图片<b>连编码都不会进入</b>。
+     *
      * @param role        system / user / assistant / tool
      * @param content     正文；工具结果消息里就是结果文本
      * @param toolCalls   assistant 消息里携带的工具调用；其它消息为空
      * @param toolCallId  工具结果消息对应的调用 id；其它消息为 {@code null}
+     * @param images      这条消息附带的图片；空 = 纯文本消息（绝大多数消息都是）
      */
-    record Message(String role, String content, List<ToolCall> toolCalls, String toolCallId) {
+    record Message(
+            String role, String content, List<ToolCall> toolCalls, String toolCallId,
+            List<ImagePart> images
+    ) {
 
         public Message {
             content = content == null ? "" : content;
             toolCalls = toolCalls == null ? List.of() : List.copyOf(toolCalls);
+            images = images == null ? List.of() : List.copyOf(images);
+        }
+
+        /** 不带图片的四参形态（工具调用 / 工具结果走这里） */
+        public Message(String role, String content, List<ToolCall> toolCalls, String toolCallId) {
+            this(role, content, toolCalls, toolCallId, List.of());
         }
 
         /** 普通消息（旧的三参调用点走这里） */
         public Message(String role, String content) {
-            this(role, content, List.of(), null);
+            this(role, content, List.of(), null, List.of());
         }
 
         public static Message system(String content) {
@@ -161,6 +214,11 @@ public interface ModelClient {
 
         public static Message user(String content) {
             return new Message("user", content);
+        }
+
+        /** 带图的用户消息（唯一该被用来发图的入口） */
+        public static Message user(String content, List<ImagePart> images) {
+            return new Message("user", content, List.of(), null, images);
         }
 
         public static Message assistant(String content) {
@@ -198,6 +256,28 @@ public interface ModelClient {
         /** 是不是工具结果消息 */
         public boolean isToolResult() {
             return "tool".equals(role) && toolCallId != null;
+        }
+
+        /** 这条消息带了图（要不要把 {@code content} 写成块数组就取决于它） */
+        public boolean hasImages() {
+            return !images.isEmpty();
+        }
+
+        /**
+         * 这条消息的角色<b>允许</b>带图吗。
+         *
+         * <p>厂商只对 {@code assistant} 硬性拒绝，其余三种（{@code user} / {@code system} /
+         * {@code tool}）都收。所以这条判据就是"不是 assistant"。
+         * <b>客户端必须按它过滤</b>，不能只依赖调用方没往 assistant 上放图 ——
+         * 一次误放就是整个请求 400，而错误信息里不会告诉你"是历史里那条 assistant 带的图"。
+         */
+        public boolean acceptsImages() {
+            return !"assistant".equals(role);
+        }
+
+        /** 真正该被编码进请求的图片（assistant 上一律为空） */
+        public List<ImagePart> effectiveImages() {
+            return acceptsImages() ? images : List.of();
         }
     }
 

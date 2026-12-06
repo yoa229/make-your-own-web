@@ -5,12 +5,16 @@ import {
   ArrowLeft, ExternalLink, Globe2, Lock, GitBranch, RotateCcw, RefreshCw,
   Monitor, Smartphone, Send, Loader2, Check, ShieldCheck, FileCode2,
   Ban, Square, Sparkles, ArrowUpRight, Copy, ArrowDown,
-  ChevronDown, Plus, MessagesSquare
+  ChevronDown, Plus, MessagesSquare, ImagePlus, X
 } from "lucide-vue-next";
 import { app } from "@/stores/app";
-import { api, ApiError, cancelRun, fetchRunState, streamChat } from "@/lib/api";
+import {
+  api, ApiError, cancelRun, fetchRunState, streamChat, uploadAttachment
+} from "@/lib/api";
 import { isSiteEmpty } from "@/types";
-import type { RunState, Session, Site, SiteSession, ToolEvent, Version } from "@/types";
+import type {
+  Attachment, RunState, Session, Site, SiteSession, ToolEvent, Version
+} from "@/types";
 import RunBlocks from "@/components/RunBlocks.vue";
 
 /**
@@ -242,6 +246,132 @@ const modelUnusable = computed(() => !!currentModel.value && !app.isModelUsable(
 /** 平台模型没 Key 时用户帮不上忙，只有管理员能填 */
 const modelUnusableIsPlatform = computed(() => app.isSystemModel(currentModel.value));
 
+/* ---------------------------------------------------------------- 识图（图片附件）
+ *
+ * 一段话 + 一张参考图，是"照着这张图改"最自然的表达。链路上有三段，缺一段都用不了：
+ *   1. 选文件 → **立刻上传**（`POST /api/sessions/{id}/attachments`）拿到 id；
+ *   2. 发送时把这些 id 放进 `attachmentIds`，后端在同一个事务里把它们绑到
+ *      刚落库的那条用户消息上；
+ *   3. 气泡里用 `GET /api/attachments/{id}` 显示（那条接口带一年缓存，刷新也在）。
+ *
+ * ★ 图片**不是** base64 塞进消息里：一张最大 8 MB，编成 base64 是 10.7 MB，
+ *   一个会话几十张就能让页面卡死。所以只传 id、只显示 url。
+ */
+
+/** 这条消息最多几张图（与后端 `AttachmentService.MAX_PER_MESSAGE` 同一个数） */
+const MAX_IMAGES = 4;
+
+/** 已经上传好、等着随下一条消息发出去的图片 */
+const pendingImages = ref<Attachment[]>([]);
+/** 正在上传（按钮转圈 + 禁止再点） */
+const uploadingImage = ref(false);
+/** 隐藏的文件选择框（点「图片」按钮去触发它） */
+const filePicker = ref<HTMLInputElement | null>(null);
+/** 点开的大图；null = 没在看大图 */
+const zoomedImage = ref<Attachment | null>(null);
+/** 「正在发送」那条待发气泡上的缩略图（发送时 pendingImages 会被清空） */
+const pendingUserImages = ref<Attachment[]>([]);
+
+/**
+ * 当前模型支不支持识图。
+ *
+ * <p>`undefined` / 缺字段都按**不支持**处理：宁可让用户看不到上传按钮，
+ * 也不要在点发送之后才从后端拿到一句 {@code 40017}。
+ * 判据只有一个 —— 后端 `models.supports_vision`（种子里 deepseek-flash 是 true、
+ * deepseek-v4-pro 是 false，因为官方只给 Flash 开了图像理解）。
+ */
+const modelSupportsVision = computed(() => currentModel.value?.supportsVision === true);
+/** 还能不能再加一张 */
+const imageRoom = computed(() => MAX_IMAGES - pendingImages.value.length);
+/** 现在能不能点「图片」 */
+const canAttachImage = computed(() =>
+  modelSupportsVision.value && !running.value && !uploadingImage.value && imageRoom.value > 0);
+const attachTitle = computed(() => {
+  if (!currentModel.value) return "还没有选择模型";
+  if (!modelSupportsVision.value) return `模型「${modelName.value}」不支持识图`;
+  if (imageRoom.value <= 0) return `一条消息最多带 ${MAX_IMAGES} 张图片`;
+  return "上传一张参考图（也可以直接粘贴截图）";
+});
+
+/** 点「图片」：开系统文件选择框 */
+function pickImages() {
+  if (!canAttachImage.value) return;
+  errorText.value = "";
+  filePicker.value?.click();
+}
+
+/** 文件选择框的回调 */
+async function onImagesPicked(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const files = Array.from(input.files ?? []);
+  // 立刻清空：否则同一个文件再选一次不会触发 change
+  input.value = "";
+  await uploadImages(files);
+}
+
+/** 文本框里粘贴图片（截图直接粘进来，比找文件快） */
+async function onComposerPaste(event: ClipboardEvent) {
+  const files = Array.from(event.clipboardData?.files ?? [])
+    .filter((file) => file.type.startsWith("image/"));
+  if (!files.length) return;
+  event.preventDefault();
+  await uploadImages(files);
+}
+
+/**
+ * 逐张上传。
+ *
+ * <p>为什么逐张而不是 `Promise.all`：上传要算"这个会话还挂着几张"，并发时
+ * 两张都能通过检查，第 5 张就混进去了。串行最坏也只是慢一点。
+ *
+ * <p>失败文案**原样用后端给的**（40019 会写清"这张图 9.2 MB，上限 8 MB"/
+ * "这个文件不是图片"），不在这里改写成一句没用的"上传失败"。
+ */
+async function uploadImages(files: File[]) {
+  if (!session.value || !files.length) return;
+  if (!modelSupportsVision.value) {
+    errorText.value = `模型「${modelName.value}」不支持识图，换一个支持识图的模型，或者去掉图片`;
+    return;
+  }
+  const room = imageRoom.value;
+  if (room <= 0) {
+    errorText.value = `一条消息最多带 ${MAX_IMAGES} 张图片。`;
+    return;
+  }
+  uploadingImage.value = true;
+  errorText.value = "";
+  try {
+    let uploaded = 0;
+    for (const file of files.slice(0, room)) {
+      pendingImages.value.push(await uploadAttachment(session.value.id, file));
+      uploaded += 1;
+    }
+    if (files.length > uploaded) {
+      const message = `一条消息最多带 ${MAX_IMAGES} 张图片，多出来的 ${files.length - uploaded} 张没有上传。`;
+      errorText.value = message;
+      app.notify(message, "info");
+    }
+  } catch (e) {
+    const message = e instanceof ApiError ? e.message : "图片上传失败";
+    errorText.value = message;
+    app.notify(message, "error");
+  } finally {
+    uploadingImage.value = false;
+  }
+}
+
+/** 从待发列表里去掉一张（它还在服务器上，只是这一次不发了） */
+function removePendingImage(attachmentId: string) {
+  pendingImages.value = pendingImages.value.filter((item) => item.id !== attachmentId);
+}
+
+/** 换会话时把待发图片清掉：它们属于上一个会话，带过去只会得到 404 */
+function resetPendingImages() {
+  pendingImages.value = [];
+  pendingUserImages.value = [];
+  uploadingImage.value = false;
+}
+
 /*
  * ---------------------------------------------------------------- 上下文占用
  *
@@ -374,6 +504,8 @@ async function load() {
   errorCode.value = undefined;
   live.value = null;
   pendingUser.value = "";
+  // 换会话 = 换一个附件空间：上一台攒的待发图片带过来只会得到 404（不属于这个会话）
+  resetPendingImages();
   // 换会话时把上一轮的思考行也清掉（思考内容后端不持久化，本来就带不过来）
   runThinking.value = "";
   thinkingMessageId.value = "";
@@ -584,6 +716,21 @@ watch(id, () => {
 /** 离开页面就把定时器停掉：轮询不该在已经卸载的组件上继续烧请求 */
 onUnmounted(stopPolling);
 
+/**
+ * 大图的 Esc 关闭。
+ *
+ * <p>为什么要一条全局键盘监听：大图是覆盖整页的层，用户的第一反应就是按 Esc ——
+ * 这时候焦点在哪颗按钮上都说不准，靠元素自己的 keydown 接不住。
+ * 只在真的开着大图时才看这个事件，其余时候什么都不做。
+ */
+function onGlobalKeydown(event: KeyboardEvent) {
+  if (event.key === "Escape" && zoomedImage.value) {
+    zoomedImage.value = null;
+  }
+}
+onMounted(() => window.addEventListener("keydown", onGlobalKeydown));
+onUnmounted(() => window.removeEventListener("keydown", onGlobalKeydown));
+
 /* ------------------------------------------------------------ 对话区滚动（粘底）
  *
  * 流式输出（delta / thinking / tool）几十毫秒就往对话区追加一次内容。这里<b>不能</b>
@@ -718,6 +865,18 @@ async function send(text?: string) {
     return;
   }
   if (!text) input.value = "";
+  /*
+   * 图片：上传阶段已经拿到 id，这里只把它们带上。
+   *
+   * ★ 先快照、再清空 `pendingImages`：气泡要立刻显示缩略图（`pendingUserImages`），
+   *   而"还没发出去"的列表必须马上变空 —— 否则用户会在等待期间以为还能再带一批。
+   *   如果请求在"服务器真正接住"之前就失败了（40019 / 40017 / 网络错误），
+   *   下面 catch 里会把快照还回去，用户不用重新选一遍图。
+   */
+  const imagesToSend = pendingImages.value;
+  const attachmentIds = imagesToSend.map((item) => item.id);
+  pendingImages.value = [];
+  pendingUserImages.value = imagesToSend;
   pendingUser.value = content;
   live.value = { content: "", events: [] };
   // 新一轮：上一轮的思考行/错误都清掉，别让旧内容挂在新回复上
@@ -744,7 +903,7 @@ async function send(text?: string) {
   // 40004（上一轮还在跑）：收尾之后不要停在报错上，而是把那一轮的现场接过来
   let resumeAfterSend = false;
   try {
-    await streamChat(session.value.id, content, {
+    await streamChat(session.value.id, content, attachmentIds, {
       // 下面几个回调都是「有新内容到达」：贴底才跟着滚，用户翻上去了就一点不动
       onStatus: (m) => { status.value = m; followNewContent(); },
       onTool: (event) => { live.value?.events.push(event); followNewContent("tool"); },
@@ -779,6 +938,12 @@ async function send(text?: string) {
     errorText.value = message;
     app.notify(message, "error");
     status.value = "";
+    // 请求在"服务器接住这一轮"之前就失败了（40017 模型不识图 / 40019 图不合法 /
+    // 40004 上一轮还在跑 / 网络抖动）：把图片还给输入区，用户不用重新选一遍。
+    // 这些图在后端仍然是"未发送"状态，重发是合法的。
+    if (imagesToSend.length) {
+      pendingImages.value = [...imagesToSend, ...pendingImages.value].slice(0, MAX_IMAGES);
+    }
     // 「上一轮还在运行」不是终点：把那一轮的现场接过来（能看到在做什么、能点停止）
     resumeAfterSend = e instanceof ApiError && e.code === RUN_ALREADY_ACTIVE;
     // 「这个站点正在另一个会话里运行」：刷新会话列表，让切换器上那个 ● 亮起来 ——
@@ -794,6 +959,7 @@ async function send(text?: string) {
     stopRequested.value = false;
     stopElapsedTicker();
     pendingUser.value = "";
+    pendingUserImages.value = [];
     live.value = null;
     await reloadSession();
     await app.refresh();
@@ -1053,6 +1219,21 @@ function time(value: string) {
 
           <template v-for="message in session.messages" :key="message.id">
             <div v-if="message.role === 'user'" class="msg-user">
+              <!--
+                用户这一条带的图片。`src` 是 `GET /api/attachments/{id}`（带一年缓存），
+                不是 base64 —— 刷新页面、翻历史消息都还在，而且不会重复下载。
+              -->
+              <div v-if="message.attachments?.length" class="msg-images">
+                <img
+                  v-for="image in message.attachments"
+                  :key="image.id"
+                  :src="image.url"
+                  :alt="image.filename"
+                  :title="`${image.filename} · 点击看大图`"
+                  loading="lazy"
+                  @click="zoomedImage = image"
+                />
+              </div>
               <p>{{ message.content }}</p>
               <span>{{ time(message.createdAt) }}</span>
             </div>
@@ -1071,6 +1252,17 @@ function time(value: string) {
           </template>
 
           <div v-if="pendingUser" class="msg-user pending">
+            <!-- 发送中的图片：直接给缩略图，用户能确认"我确实带了这几张" -->
+            <div v-if="pendingUserImages.length" class="msg-images">
+              <img
+                v-for="image in pendingUserImages"
+                :key="image.id"
+                :src="image.url"
+                :alt="image.filename"
+                :title="image.filename"
+                @click="zoomedImage = image"
+              />
+            </div>
             <p>{{ pendingUser }}</p>
             <span>正在发送</span>
           </div>
@@ -1116,16 +1308,66 @@ function time(value: string) {
         </div>
 
         <div class="composer">
+          <!--
+            待发图片区：上传成功后立刻出现在这里，可以逐张删掉。
+            藏着的 file input 挂在这里，由底部的「图片」按钮去 click() ——
+            原生的 <input type=file> 长得难看，但我们只用它选文件，不用它展示。
+          -->
+          <div v-if="pendingImages.length || uploadingImage" class="composer-images">
+            <figure v-for="image in pendingImages" :key="image.id" class="composer-image">
+              <img
+                :src="image.url"
+                :alt="image.filename"
+                :title="`${image.filename} · 点击看大图`"
+                @click="zoomedImage = image"
+              />
+              <button
+                type="button"
+                class="composer-image-remove"
+                :title="`移除 ${image.filename}`"
+                @click="removePendingImage(image.id)"
+              >
+                <X :size="11" />
+              </button>
+            </figure>
+            <span v-if="uploadingImage" class="composer-image-uploading">
+              <Loader2 :size="13" class="spin" /> 上传中…
+            </span>
+          </div>
+          <input
+            ref="filePicker"
+            class="file-input-hidden"
+            type="file"
+            accept="image/jpeg,image/png,image/gif,image/webp"
+            multiple
+            @change="onImagesPicked"
+          />
           <textarea
             v-model="input"
             rows="2"
-            placeholder="描述你想改的地方，或者继续说说这个网站…"
+            placeholder="描述你想改的地方，或者继续说说这个网站…（可以粘贴截图）"
             :disabled="running"
             @keydown.ctrl.enter="send()"
             @keydown.meta.enter="send()"
+            @paste="onComposerPaste"
           />
           <div class="composer-foot">
             <div class="composer-meta">
+              <!--
+                ★ 模型不支持识图时按钮是禁用的，标题里说清原因。
+                判据来自后端 models.supports_vision，前端不自己猜。
+              -->
+              <button
+                type="button"
+                class="btn ghost sm image-button"
+                :disabled="!canAttachImage"
+                :title="attachTitle"
+                @click="pickImages"
+              >
+                <Loader2 v-if="uploadingImage" :size="13" class="spin" />
+                <ImagePlus v-else :size="13" />
+                图片<template v-if="pendingImages.length"> {{ pendingImages.length }}/{{ MAX_IMAGES }}</template>
+              </button>
               <span class="mini-pill"><span class="agent-dot" :style="{ background: currentAgent?.accent }" /> {{ agentName }}</span>
               <span class="mini-pill muted">{{ app.engineKindLabel(currentAgent?.kind) }}</span>
               <!-- 引擎限制程度：文案来自后端（sandboxNote），前端不自己编 -->
@@ -1187,6 +1429,15 @@ function time(value: string) {
             模型「{{ modelName }}」还没有配置 Key，这一轮发不出去。
             <template v-if="modelUnusableIsPlatform">它是平台模型，需要管理员在管理台填写（或用 <code>LOOM_PLATFORM_API_KEY</code> 部署时注入）。</template>
             <template v-else>请到设置页把它自己的 Key 填上。</template>
+          </p>
+          <!--
+            模型不支持识图：上传按钮已置灰，这里说清"为什么"和"怎么办"。
+            ★ 别在这里编一句"这个模型看不见图片"—— 文案跟后端 40017 保持一致：
+              换一个支持识图的模型，或者去掉图片。
+          -->
+          <p v-if="currentModel && !modelSupportsVision" class="muted small composer-hint">
+            当前模型「{{ modelName }}」不支持识图，所以不能上传图片。换一个支持识图的模型
+            （例如 DeepSeek Flash）就能带参考图。
           </p>
         </div>
       </section>
@@ -1254,4 +1505,19 @@ function time(value: string) {
     </div>
   </div>
   <div v-else class="page-loading"><Loader2 :size="20" class="spin" /> 正在打开铸造台…</div>
+
+  <!--
+    大图：点气泡里 / 待发区里的缩略图打开，点任意处或按 Esc 关掉。
+    `src` 还是同一个 `GET /api/attachments/{id}` —— 浏览器已经有缓存，不会再下一次。
+  -->
+  <div v-if="zoomedImage" class="image-lightbox" @click="zoomedImage = null">
+    <img :src="zoomedImage.url" :alt="zoomedImage.filename" @click.stop />
+    <div class="image-lightbox-bar" @click.stop>
+      <span>{{ zoomedImage.filename }}</span>
+      <a :href="zoomedImage.url" target="_blank" rel="noreferrer">
+        在新标签打开 <ArrowUpRight :size="12" />
+      </a>
+      <button class="btn ghost sm" @click="zoomedImage = null">关闭</button>
+    </div>
+  </div>
 </template>

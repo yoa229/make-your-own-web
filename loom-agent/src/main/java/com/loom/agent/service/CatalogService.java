@@ -473,6 +473,19 @@ public class CatalogService {
      * {@code protocols} 都是 {@code ["OPENAI","ANTHROPIC"]}：同一个模型既能被
      * {@code dsh}（OpenAI）驱动，也能被 {@code claude-code}（Anthropic）驱动。
      *
+     * <h3>{@code supportsVision} 的依据（逐条对过官方文档，不是猜的）</h3>
+     * <ul>
+     *   <li>{@code deepseek-flash} → <b>true</b>。官方《图像理解》指南第一句就是
+     *       "「deepseek-flash」模型支持在文本之外输入图片"；《模型 &amp; 价格》表里
+     *       「图像理解」这一行它也是<b>支持</b>。</li>
+     *   <li>{@code deepseek-v4-pro} → <b>false</b>。同一张《模型 &amp; 价格》表里，
+     *       「图像理解」这一行它明确写着<b>不支持</b>（只有 Flash 那一列是"支持"）。
+     *       这一条<b>不能</b>顺手改成 true：标错了用户就会上传图片、模型看不到内容却照样
+     *       编出一段话，而平台上没有任何地方会报错 —— 那是比"功能缺失"更糟的假成功。
+     *       等官方把 Pro 也开放了再改这一行（改完 {@code ModelVisionFlagMigration}
+     *       会负责把老库升级上来，见那个类的注释）。</li>
+     * </ul>
+     *
      * <p><b>Key 不在这里写</b>：{@code api_key_cipher} 留空，由管理员在后台填。
      * 没填之前运行会明确报 {@code KEY_NOT_CONFIGURED}，不做任何假的兜底。
      */
@@ -480,9 +493,9 @@ public class CatalogService {
         return List.of(
                 // DeepSeek 当前 API 认的模型名就是这两个（写错会被上游 400 拒绝）
                 model(0, "deepseek-flash", "DeepSeek Flash", "DEEPSEEK",
-                        List.of("OPENAI", "ANTHROPIC"), false, "响应快，适合日常改版"),
+                        List.of("OPENAI", "ANTHROPIC"), true, "响应快，适合日常改版，支持识图"),
                 model(1, "deepseek-v4-pro", "DeepSeek V4 Pro", "DEEPSEEK",
-                        List.of("OPENAI", "ANTHROPIC"), false, "推理更强，适合复杂改版")
+                        List.of("OPENAI", "ANTHROPIC"), false, "推理更强，适合复杂改版（官方未开放识图）")
         );
     }
 
