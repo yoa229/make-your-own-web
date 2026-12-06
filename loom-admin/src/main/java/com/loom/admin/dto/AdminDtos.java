@@ -1,5 +1,6 @@
 package com.loom.admin.dto;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.loom.admin.model.AdminAuditLog;
 import com.loom.agent.model.ChatMessage;
 import com.loom.agent.model.ChatSession;
@@ -21,6 +22,15 @@ import java.util.List;
 
 /** 管理模块的请求 / 响应载体。 */
 public final class AdminDtos {
+
+    /**
+     * 单个用户 token 额度的硬上限（1 亿）。
+     *
+     * <p>为什么要有上限：额度是"平台替你出多少钱"的承诺，无限大等于没有这条规则；
+     * 而 {@code users.quota_limit} 是 {@code BIGINT}，不设界就能写进天文数字，
+     * 界面上也显示成一串让人没法核对的 0。需要更多就分批加（grant 接口）。
+     */
+    public static final long MAX_QUOTA_LIMIT = 100_000_000L;
 
     private AdminDtos() {
     }
@@ -98,23 +108,91 @@ public final class AdminDtos {
      * 改某个用户的账号参数（{@code PATCH /api/admin/users/{id}}）。
      *
      * <p><b>每一字段都是"没传 = 不改"</b>：只传 {@code siteLimit} 就只动上限，
-     * 只传 {@code nickname} 就只动昵称。两个都不传是 400（一次什么都没改的
+     * 只传 {@code nickname} 就只动昵称。一个都不传是 400（一次什么都没改的
      * "更新"没有意义，也不该落一条空审计）。
      *
      * <p>为什么上限要单独走这条接口，而不是让人去改 {@code users} 表：
      * 建用户时能设上限（{@link CreateUserRequest#siteLimit}），但建完之后原来<b>没有任何入口</b>
      * 能改它 —— 用户多要一个位置，管理员只能重建账号。
      *
+     * <h3>★ {@code quotaLimit} 为什么是 {@link JsonNode} 而不是 {@code Long}</h3>
+     * 它是<b>三态</b>的，而 {@code Long} 只能表达两态：
+     * <ul>
+     *   <li><b>没传这个键</b> → 不改额度（例如只改昵称时）；</li>
+     *   <li>{@code "quotaLimit": null} → <b>恢复用全局默认</b>（清掉专属额度）；</li>
+     *   <li>{@code "quotaLimit": 2000000} → 设成这个数。</li>
+     * </ul>
+     * 如果声明成 {@code Long}，"没传"和"传了 null"在 Jackson 里都变成 {@code null}，
+     * 于是一次 {@code {"nickname":"阿萝"}} 会顺手把专属额度清掉 —— 一个安静的破坏性副作用。
+     * {@code JsonNode} 能区分两者：键不存在时字段是 {@code null}，
+     * 显式传 {@code null} 时是 {@link com.fasterxml.jackson.databind.node.NullNode}。
+     * 范围校验（0-1e8）仍在服务层做，并且有测试锁住。
+     *
      * @param siteLimit 站点数上限，<b>0-1000 的整数</b>；另外还要求
      *                  <b>不小于该用户当前的站点数</b>（否则他的现有站点就已经超额了），
      *                  这条读站点的规则只有服务层能判（见 {@code AdminService#updateUser}）
      * @param nickname  昵称 / 显示名，最长 40 字（与建用户、自助改资料同一套规则）
+     * @param quotaLimit token 额度（每个平台模型一份）：见上面的三态说明；
+     *                   另有"不能低于该用户已用量"这条读账本的规则，同样在服务层判
      */
     public record UpdateUserRequest(
             @Min(value = 0, message = "站点上限不能为负数")
             @Max(value = 1000, message = "站点上限最大 1000")
             Integer siteLimit,
-            @Size(max = 40, message = "昵称最长 40 字") String nickname
+            @Size(max = 40, message = "昵称最长 40 字") String nickname,
+            JsonNode quotaLimit
+    ) {
+
+        /** 请求体里<b>有没有</b>这个键（显式传 {@code null} 也算有） */
+        public boolean hasQuotaLimit() {
+            return quotaLimit != null;
+        }
+
+        /** 显式传了 {@code null}：恢复"跟随全局默认" */
+        public boolean clearsQuotaLimit() {
+            return quotaLimit != null && quotaLimit.isNull();
+        }
+
+        /**
+         * 传进来的额度值；没传 / 传了 {@code null} 时返回 {@code null}。
+         *
+         * <p>非整数（{@code 1.5} / {@code "500000"} / {@code true}）直接 400：
+         * 额度是整数 token，换成别的类型说明调用方搞错了契约，不该猜。
+         *
+         * @throws com.loom.common.api.BizException {@code PARAM_INVALID} 不是整数
+         */
+        public Long quotaLimitValue() {
+            if (quotaLimit == null || quotaLimit.isNull()) {
+                return null;
+            }
+            if (!quotaLimit.isIntegralNumber() || !quotaLimit.canConvertToLong()) {
+                throw new com.loom.common.api.BizException(
+                        com.loom.common.api.ErrorCode.PARAM_INVALID,
+                        "token 额度必须是整数");
+            }
+            return quotaLimit.asLong();
+        }
+    }
+
+    /**
+     * 管理员给某个用户<b>加</b>额度（{@code POST /api/admin/users/{id}/quota/grant}）。
+     *
+     * <p>为什么在 {@code PATCH} 之外还要一个 grant：管理员的日常说法是
+     * "给他再加 50 万"，而不是"把他改成 150 万"。前者不需要先查他现在是多少，
+     * 也天然不会因为并发（两个管理员同时加）而互相覆盖 —— 加法在服务端做。
+     *
+     * <p>口径：在<b>当前有效额度</b>（专属额度；没有就从全局默认起步）上加 {@code tokens}，
+     * 结果写回 {@code users.quota_limit}。这<b>不等于</b>"把额度重置成 N"。
+     *
+     * @param tokens 要加多少（&gt; 0，最大 100,000,000）；加完不能超过上限
+     * @param reason 可选的说明，只用于审计；不填就只记数字（{@code +500,000（原 … → …）}）
+     */
+    public record GrantQuotaRequest(
+            @NotNull(message = "请填写要增加的 token 数")
+            @Min(value = 1, message = "增加的 token 数必须大于 0")
+            @Max(value = AdminDtos.MAX_QUOTA_LIMIT, message = "一次最多加 100,000,000 tokens")
+            Long tokens,
+            @Size(max = 200, message = "原因最长 200 字") String reason
     ) {
     }
 
@@ -128,6 +206,13 @@ public final class AdminDtos {
      * @param siteCount 已用站点数（软删除的不计，与用户端配额口径一致）
      * @param siteLimit 站点数上限（{@code users.site_limit}）；管理员可在用户详情里改，
      *                  「已用 / 上限」两个数字要一起出现才有意义
+     * @param quotaLimit 该用户的 <b>token 额度覆盖值</b>（{@code users.quota_limit}）：
+     *                   {@code null} = 跟随全局默认，非空 = 专属额度。
+     *                   前端显示"专属 / 全局默认"要看它，而不是看
+     *                   {@code effectiveQuotaLimit}（那只是个数字，看不出是不是开过小灶）
+     * @param effectiveQuotaLimit 解析后的<b>实际生效额度</b>（专属值，或全局默认）。
+     *                   列表页那一列直接显示它 —— 管理员要"一眼看出谁被开过小灶"，
+     *                   就得先有一个能比较的数字。负数表示全平台不限（运维开关）
      */
     public record AdminUserView(
             String id,
@@ -139,13 +224,18 @@ public final class AdminDtos {
             long siteCount,
             int siteLimit,
             long sessionCount,
-            String createdAt
+            String createdAt,
+            Long quotaLimit,
+            long effectiveQuotaLimit
     ) {
-        public static AdminUserView of(User user, long siteCount, long sessionCount) {
+        public static AdminUserView of(
+                User user, long siteCount, long sessionCount, long effectiveQuotaLimit
+        ) {
             return new AdminUserView(user.getId(), user.getEmail(), user.getNickname(),
                     user.getUsername(), user.getRole().name(), user.isSuspended(), siteCount,
                     user.getSiteLimit(), sessionCount,
-                    user.getCreatedAt() == null ? null : user.getCreatedAt().toString());
+                    user.getCreatedAt() == null ? null : user.getCreatedAt().toString(),
+                    user.getQuotaLimit(), effectiveQuotaLimit);
         }
     }
 

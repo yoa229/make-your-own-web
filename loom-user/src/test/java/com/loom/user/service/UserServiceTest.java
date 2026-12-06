@@ -227,4 +227,30 @@ class UserServiceTest {
         assertThat(reloaded.getCreatedAt())
                 .isCloseTo(created.getCreatedAt(), within(1, ChronoUnit.MILLIS));
     }
+
+    // ------------------------------------------------------------ 额度（覆盖值）
+
+    /**
+     * {@code users.quota_limit} 是<b>上限</b>而不是余额：
+     * 这一列只回答"这个用户每个平台模型能用多少"，已用量永远在 {@code model_usage}。
+     * 所以这里要盯住两件事：写进去能读回来、{@code null} 真的能落成 SQL NULL
+     * （"恢复跟随全局默认"就是靠这个 {@code null} 表达的）。
+     */
+    @Test
+    @DisplayName("★ 额度覆盖值：写入 / 读回，再置 null 恢复「跟随全局默认」")
+    void setQuotaLimitStoresAndClears() {
+        User user = service.create("lin@loom.local", "loom123456", "林知夏", null, 2);
+        // 新建的用户没有任何覆盖值：额度走全局默认
+        assertThat(user.getQuotaLimit()).isNull();
+        assertThat(userMapper.selectById(user.getId()).getQuotaLimit()).isNull();
+
+        service.setQuotaLimit(user.getId(), 2_000_000L);
+        assertThat(userMapper.selectById(user.getId()).getQuotaLimit()).isEqualTo(2_000_000L);
+
+        // 改额度不碰会话版本：不是凭据，也不该把人踢下线
+        assertThat(userMapper.selectById(user.getId()).getSessionVersion()).isZero();
+
+        service.setQuotaLimit(user.getId(), null);
+        assertThat(userMapper.selectById(user.getId()).getQuotaLimit()).isNull();
+    }
 }

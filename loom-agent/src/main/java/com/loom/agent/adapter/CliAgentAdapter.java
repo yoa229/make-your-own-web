@@ -554,6 +554,13 @@ public class CliAgentAdapter implements AgentAdapter {
         private final StringBuilder reply = new StringBuilder();
         /** 是否收到过**解析出来的** assistant 正文（区别于 stdout 上的杂项原文） */
         private boolean sawAssistantText;
+        /**
+         * 是否收到过**逐轮**的 usage（assistant 消息里的 {@code message.usage}）。
+         *
+         * <p>状态放在这里而不是解析器里：解析器是适配器的单例字段，而
+         * {@link Capture} 是<b>一轮一个</b> —— 写错地方会让并发的两轮互相串味。
+         */
+        private boolean sawTurnUsage;
         private final Deque<String> tail = new ArrayDeque<>();
         private int tailChars;
         private long lastHeartbeat = System.currentTimeMillis();
@@ -625,7 +632,24 @@ public class CliAgentAdapter implements AgentAdapter {
 
         @Override
         public void usage(int totalTokens) {
+            // 每个 turn 的用量：覆盖式地报上去 —— 它同时是"上下文现在多大"的实时值
+            sawTurnUsage = true;
             sink.usage(totalTokens);
+        }
+
+        /**
+         * {@code result} 行里的整轮累计用量：<b>只在一次逐轮 usage 都没拿到时</b>才采纳。
+         *
+         * <p>claude 每个 assistant 消息都带自己的 usage，而 result 行给的是所有 turn 的
+         * 总和。把总和当成"最近一次调用的上下文"会大出一截（20 轮就是 20 倍量级），
+         * 所以逐轮拿到过就丢掉它。反过来，dsh 这类输出里压根没有逐轮 usage，
+         * 结尾这一次就是唯一能拿到的真实数字 —— 那时它是兜底，不是重复。
+         */
+        @Override
+        public void runUsage(int totalTokens) {
+            if (!sawTurnUsage) {
+                sink.usage(totalTokens);
+            }
         }
 
         private boolean sawAssistantText() {

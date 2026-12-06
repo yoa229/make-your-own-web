@@ -49,7 +49,16 @@ public class ChatSession implements Identifiable {
     /** 累计 token（真实接入后由模型客户端回报） */
     private int tokens = 0;
 
-    /** 上下文占用百分比 0-96 */
+    /**
+     * 上下文占用：<b>最近一次模型调用实际消耗的 token 数</b>（输入 + 输出）。
+     *
+     * <p>不是百分比、也不是累计值 —— 它就是"这一次模型看到 + 产生的全部内容"。
+     * 前端拿它和当前模型的 {@code context_window} 相除得到占用率
+     * （模型没填窗口时只显示绝对值）。
+     *
+     * <p>与 {@link #tokens} 是<b>两个不同的量</b>：{@code tokens} 是"这个会话一共花了多少"
+     * （额度账本），这里回答的是"这一次调用把上下文占到了多满"。
+     */
     private int contextUsed = 0;
 
     @TableField(typeHandler = InstantTypeHandler.class)

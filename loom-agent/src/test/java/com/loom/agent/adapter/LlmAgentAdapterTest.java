@@ -542,8 +542,23 @@ class LlmAgentAdapterTest {
         assertThat(text).contains("改好了").contains("index.html");
     }
 
-    // ------------------------------------------------------------ 思考强度（reasoning_effort）
+    // ------------------------------------------------------------ 用量（usage）
 
+    @Test
+    @DisplayName("★ 每次模型调用都报一次 usage：单次调用只有一条，值是这一次的输入 + 输出")
+    void reportsUsagePerCall() {
+        withKey();
+        Sink sink = new Sink();
+
+        // ChatReply(content, inputTokens, outputTokens) → 120 + 40
+        adapter(REPLY).run(context("改一下"), sink);
+
+        assertThat(sink.usages)
+                .as("一次调用 = 一条 usage 事件（不是累计值，也不是等到收尾才报）")
+                .containsExactly(160);
+    }
+
+    // ------------------------------------------------------------ 思考强度（reasoning_effort）
     @Test
     @DisplayName("★ api-direct 每次请求都带上设置项里的思考强度（默认 low）")
     void sendsConfiguredReasoningEffort() {

@@ -38,14 +38,28 @@ public class AdminAuditLog implements Identifiable {
     /**
      * 管理员改了某个用户的账号参数（{@code PATCH /api/admin/users/{id}}）。
      *
-     * <p>目前是两项：站点数上限、昵称。和 {@code CREATE_USER} 一样属于
+     * <p>目前是三项：站点数上限、昵称、token 额度。和 {@code CREATE_USER} 一样属于
      * "管理员改了别人的账号"，必须留痕 —— 尤其是上限：它决定这个人还能不能建站，
      * 事后被问"为什么他能建第 5 个站"时，答案只可能在这张表里。
      *
      * <p>{@code reason} 由服务端拼成 {@code 站点上限 2 → 5} 这种"改前 → 改后"形式，
      * 不含管理员自由输入 —— 这个动作没有"原因"可填，也不该有。
+     * 额度那一项写成 {@code 额度 全局默认(500000) → 2,000,000}：
+     * "全局默认(500000)" 是为了让事后看审计的人知道 {@code NULL} 当时等于多少，
+     * 而不是对着一个 {@code null} 猜。
      */
     public static final String ACTION_UPDATE_USER = "UPDATE_USER";
+    /**
+     * 管理员给某个用户<b>加了</b> token 额度（{@code POST /api/admin/users/{id}/quota/grant}）。
+     *
+     * <p>和 {@code UPDATE_USER} 的区别是"增量"而不是"设成"：这个动作的语义是
+     * 「在他<b>当前有效额度</b>的基础上再加 N」，所以审计里必须同时留下三个数字
+     * （加了多少、原值、新值），否则事后没法回答"这 200 万是一天里加了四次，还是一次给的"。
+     *
+     * <p>{@code reason} 形如 {@code +500,000（原 500,000 → 1,000,000）}；
+     * 管理员填的说明（可选）以「：」接在后面。不带说明时就是纯数字。
+     */
+    public static final String ACTION_GRANT_QUOTA = "GRANT_QUOTA";
     /** 强制下线（吊销会话） */
     public static final String ACTION_FORCE_LOGOUT = "FORCE_LOGOUT";
     /**

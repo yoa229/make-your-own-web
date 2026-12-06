@@ -105,7 +105,7 @@ class SessionServiceTest {
     }
 
     @Test
-    @DisplayName("finishRun 追加 assistant 消息、耗时为 DONE、累计 token 与上下文")
+    @DisplayName("finishRun 追加 assistant 消息、状态为 DONE、累计 token（不碰上下文占用）")
     void finishRun() {
         ChatSession session = newSession();
         sessions.beginRun(OWNER, session.getId(), "你好");
@@ -117,7 +117,9 @@ class SessionServiceTest {
         ChatSession done = sessions.requireById(session.getId());
         assertThat(done.getStatus()).isEqualTo(RunStatus.DONE);
         assertThat(done.getTokens()).isEqualTo(500);
-        assertThat(done.getContextUsed()).isEqualTo(7);
+        assertThat(done.getContextUsed())
+                .as("上下文占用由 recordContextUsed 单独写（它要覆盖三种结局），finishRun 不编造")
+                .isZero();
 
         List<ChatMessage> history = sessions.history(session.getId());
         assertThat(history).hasSize(2);
@@ -205,15 +207,44 @@ class SessionServiceTest {
     }
 
     @Test
-    @DisplayName("上下文占用封顶 96%，不会溢出")
-    void contextUsedIsCapped() {
+    @DisplayName("★ 上下文占用 = 最近一次模型调用的真实 token 数：不 +7、不封顶 96")
+    void contextUsedIsLastCallTokens() {
         ChatSession session = newSession();
-        for (int i = 0; i < 20; i++) {
-            sessions.beginRun(OWNER, session.getId(), "第 " + i + " 轮");
-            sessions.finishRun(session.getId(), "ok", List.of(), 10);
-        }
 
-        assertThat(sessions.requireById(session.getId()).getContextUsed()).isEqualTo(96);
+        sessions.beginRun(OWNER, session.getId(), "第 1 轮");
+        sessions.finishRun(session.getId(), "ok", List.of(), 120);
+        sessions.recordContextUsed(session.getId(), 8_432);
+
+        assertThat(sessions.requireById(session.getId()).getContextUsed())
+                .as("第一次调用的真实 token 数（不是 7，也没有被 96 截断）")
+                .isEqualTo(8_432);
+
+        sessions.beginRun(OWNER, session.getId(), "第 2 轮");
+        sessions.finishRun(session.getId(), "ok", List.of(), 90);
+        sessions.recordContextUsed(session.getId(), 21_509);
+
+        ChatSession done = sessions.requireById(session.getId());
+        assertThat(done.getContextUsed())
+                .as("覆盖而不是累加：8_432 + 21_509 会算出 29_941，那是额度口径")
+                .isEqualTo(21_509);
+        assertThat(done.getTokens())
+                .as("tokens 才是累计值（额度账本），与上下文是两个量")
+                .isEqualTo(210);
+
+        // 后面的轮次没拿到 usage（<=0）时保留上一次的真实值，别擦成 0
+        sessions.recordContextUsed(session.getId(), 0);
+        assertThat(sessions.requireById(session.getId()).getContextUsed()).isEqualTo(21_509);
+    }
+
+    @Test
+    @DisplayName("上下文占用可以超过 96（真实 token 数，没有上限这一说）")
+    void contextUsedIsNotCapped() {
+        ChatSession session = newSession();
+        sessions.beginRun(OWNER, session.getId(), "跑一轮");
+
+        sessions.recordContextUsed(session.getId(), 512_000);
+
+        assertThat(sessions.requireById(session.getId()).getContextUsed()).isEqualTo(512_000);
     }
 
     @Test

@@ -13,8 +13,10 @@ import com.loom.agent.model.ToolEvent;
  * <p><b>先记录、再转发</b>：SSE 那边可能已经断开（{@code clientGone}）或抛异常，
  * 但"它说过什么"是页面回来时要看的东西，不能因为一次推送失败就丢。
  *
- * <p>只装饰 {@code status / tool / delta / thinking} 四类事件
- * （它们就是快照的内容）；{@code usage} 与展示无关，原样透传。
+ * <p>装饰 {@code status / tool / delta / thinking} 四类事件（它们就是快照的内容），
+ * 外加 {@code usage}：它记的是"最近一次模型调用的 token 数"。后者从前是无所谓的
+ * （用量在收尾时统一记账），现在它是<b>上下文占用</b>的实时值 —— 页面回来接续时
+ * 必须能从快照里读到，否则用户会看到一个停在上一轮的旧数字。
  */
 final class RecordingEventSink implements EventSink {
 
@@ -52,6 +54,7 @@ final class RecordingEventSink implements EventSink {
 
     @Override
     public void usage(int totalTokens) {
+        run.usage(totalTokens);
         delegate.usage(totalTokens);
     }
 }

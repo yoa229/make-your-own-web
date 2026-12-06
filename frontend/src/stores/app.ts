@@ -264,6 +264,20 @@ export const app = {
   },
 
   /**
+   * 额度的来源文案：`专属额度` / `平台默认额度`。
+   *
+   * <p>只有后端能回答"这个数字是给**我**的，还是全平台的默认值"（`quotaSource`），
+   * 前端不靠猜（例如"和 500000 相等就当成默认"，管理员把默认值改过就错了）。
+   * 没有额度数字的行（我的模型 / 运维关掉额度）返回空串，界面不显示这个标签。
+   */
+  quotaSourceLabel(u: Pick<ModelUsage, "quotaSource"> | null | undefined): string {
+    if (!u) return "";
+    if (u.quotaSource === "user") return "专属额度";
+    if (u.quotaSource === "global") return "平台默认额度";
+    return "";
+  },
+
+  /**
    * 平台模型判定：只看 `category`。
    *
    * <p>不要再用 `ownerId === null` —— 平台模型的 `ownerId` 现在指向管理员 id。
@@ -663,8 +677,28 @@ export const app = {
     });
   },
 
-  async register(email: string, password: string, name: string) {
-    await api("/api/auth/register", {
+  /**
+   * `PATCH /api/users/me`：改<b>自己</b>的昵称。
+   *
+   * <h3>为什么改完必须把返回体写回 `state.user`</h3>
+   * 侧栏、顶栏、设置页的账号块都从 {@link state}.user 读名字。只发请求不更新它，
+   * 后端已经变了、界面上却还是旧昵称 —— 用户会以为没保存成功，然后再点一次。
+   * 这里直接采用<b>服务端返回的</b>投影（含它算好的 `initial` 首字母），
+   * 不在前端自己截字符串。
+   *
+   * <p>只改昵称、不重新登录：昵称不是凭据，后端也不会吊销会话。
+   * 失败原样抛 {@link ApiError}（「昵称不能为空」「昵称最长 40 字」由后端给）。
+   */
+  async updateProfile(nickname: string): Promise<User> {
+    const updated = await api<User>("/api/users/me", {
+      method: "PATCH",
+      body: JSON.stringify({ nickname })
+    });
+    state.user = updated;
+    return updated;
+  },
+
+  async register(email: string, password: string, name: string) {    await api("/api/auth/register", {
       method: "POST",
       body: JSON.stringify({ email, password, name })
     });

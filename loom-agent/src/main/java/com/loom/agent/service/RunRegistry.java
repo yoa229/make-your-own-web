@@ -128,6 +128,13 @@ public class RunRegistry {
         private volatile String phase;
         private volatile String error;
         private volatile Instant finishedAt;
+        /**
+         * 最近一次模型调用的 token 数（= 上下文占用），{@code 0} 表示这一轮还没报过。
+         *
+         * <p>和其余可变状态一样由工作线程写、Tomcat 线程读：{@code volatile} 就够了 ——
+         * 它是单个 int，没有"读到一半"的可能，也不需要和 phase / text 保持同一时刻的快照。
+         */
+        private volatile int contextUsed;
 
         void bind(Thread worker) {
             this.worker = worker;
@@ -183,6 +190,18 @@ public class RunRegistry {
             }
         }
 
+        /**
+         * 一次模型调用的 token 数（{@code sink.usage(...)}）。
+         *
+         * <p><b>覆盖</b>而不是累加：它是"最近一次调用看到的上下文有多大"，
+         * 累加出来的是额度账（{@code sessions.tokens}），两者不是一回事。
+         */
+        public void usage(int tokens) {
+            if (tokens > 0) {
+                this.contextUsed = tokens;
+            }
+        }
+
         /** 记录失败原因（运行成功结束时不调用） */
         public synchronized void fail(String reason) {
             if (reason != null && !reason.isBlank()) {
@@ -205,6 +224,7 @@ public class RunRegistry {
                     end == null,
                     startedAt,
                     elapsed,
+                    contextUsed,
                     phase,
                     text.toString(),
                     thinking.toString(),
@@ -218,6 +238,8 @@ public class RunRegistry {
      *
      * @param running        是否还在跑；{@code false} 时其余字段是"最终状态"
      * @param elapsedSeconds 已经跑了多少秒（结束之后冻结在那个值）
+     * @param contextUsed    最近一次模型调用的 token 数（上下文占用），{@code 0} = 还没报过；
+     *                       轮询那条路靠它实时刷新上下文指示，不必等会话重载
      * @param tools          工具事件，最多 {@value ActiveRun#MAX_TOOLS} 条（最早的会被丢）
      * @param error          失败 / 被取消的原因；正常结束或还在跑时为 {@code null}
      */
@@ -225,6 +247,7 @@ public class RunRegistry {
             boolean running,
             Instant startedAt,
             long elapsedSeconds,
+            int contextUsed,
             String phase,
             String text,
             String thinking,

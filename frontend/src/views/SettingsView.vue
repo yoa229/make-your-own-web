@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from "vue";
+import { computed, onMounted, reactive, ref, watch } from "vue";
 import {
   Mail, ShieldCheck, Sparkles, LogOut, X, Cpu, Lock, Trash2, Loader2,
-  Plus, Pencil, AlertTriangle, RefreshCw, Gauge
+  Plus, Pencil, AlertTriangle, RefreshCw, Gauge, UserRound, Check
 } from "lucide-vue-next";
 import { app } from "@/stores/app";
 import { api, ApiError } from "@/lib/api";
@@ -17,6 +17,73 @@ const pct = computed(() => app.quotaPercent.value);
  */
 const modelCount = computed(() => (app.state.usageLoaded ? app.usage.value.length : null));
 const reduced = ref(false);
+
+/* ------------------------------------------------------------------ 个人资料 */
+
+/**
+ * 「个人资料」：只有<b>昵称</b>能改，其余是只读。
+ *
+ * <p>为什么只给昵称：邮箱是登录凭据、角色/站点上限/token 额度/封禁状态都是
+ * 管理员权限。后端 `PATCH /api/users/me` 的请求体里也只有 `nickname`，
+ * 多传的键会被忽略 —— 所以这里<b>不提供</b>任何别的输入框，不给用户一个
+ * "填了也没用"的期望。
+ *
+ * <p>保存成功后必须同步 store（`app.updateProfile` 会做）：侧栏/顶栏读的是
+ * `app.state.user`，不同步就会出现"这页改了、侧栏还是旧名字"。
+ */
+const profile = reactive({ nickname: "" });
+const profileSaving = ref(false);
+const profileError = ref("");
+
+/** 昵称有没有真的改动（没改就让保存按钮保持禁用，省一次注定无意义的请求） */
+const nicknameChanged = computed(() => {
+  const trimmed = profile.nickname.trim();
+  return trimmed.length > 0 && trimmed !== (app.state.user?.nickname ?? "");
+});
+
+function resetProfileForm() {
+  profile.nickname = app.state.user?.nickname ?? "";
+  profileError.value = "";
+}
+
+async function saveProfile() {
+  if (profileSaving.value) return;
+  const nickname = profile.nickname.trim();
+  if (!nickname) {
+    profileError.value = "昵称不能为空。";
+    return;
+  }
+  if (nickname.length > 40) {
+    profileError.value = "昵称最长 40 字。";
+    return;
+  }
+  profileSaving.value = true;
+  profileError.value = "";
+  try {
+    const updated = await app.updateProfile(nickname);
+    profile.nickname = updated.nickname;
+    app.notify("昵称已更新。", "success");
+  } catch (e) {
+    // 后端文案（「昵称不能为空」「昵称最长 40 字」）比前端措辞更准，原样显示
+    profileError.value = e instanceof ApiError ? e.message : "保存失败，请稍后再试";
+  } finally {
+    profileSaving.value = false;
+  }
+}
+
+/** 注册时间：ISO → 本地日期。没有这个字段（老响应）时显示「—」，不编一个时间 */
+function joinedAt(): string {
+  const raw = app.state.user?.createdAt;
+  if (!raw) return "—";
+  const date = new Date(raw);
+  if (Number.isNaN(date.getTime())) return "—";
+  return date.toLocaleDateString("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit" });
+}
+
+/** 角色文案：全站只有「管理员 / 普通用户」两个词，不另造说法 */
+function roleLabel(): string {
+  return app.state.user?.role === "ADMIN" ? "管理员" : "普通用户";
+}
 
 /* ------------------------------------------------------------------ token 额度 */
 
@@ -53,7 +120,12 @@ function hasQuota(u: ModelUsage): boolean {
 }
 
 /**
- * 额度那一行的文字：`平台额度 500,000 · 已用 X · 剩余 Y`。
+ * 额度那一行的文字：`专属额度 1,000,000 · 已用 X · 剩余 Y`。
+ *
+ * <p>前缀取后端的 `quotaSource`：`user` = 管理员给<b>你</b>单独设的额度
+ * （说「专属额度」），`global` = 全平台默认值（说「平台默认额度」）。
+ * 前端<b>不要</b>自己猜（例如"和 500000 相等就是默认"）：
+ * 管理员把默认值改过之后那种推断就会说谎。
  *
  * <p>格式化成字符串而不是在模板里做 `quotaTokens!.toLocaleString()`：
  * 这两个字段是可空的（`null` = 平台没设额度），模板里做非空断言
@@ -62,7 +134,8 @@ function hasQuota(u: ModelUsage): boolean {
 function quotaLine(u: ModelUsage): string {
   const quota = u.quotaTokens ?? 0;
   const remaining = u.remainingTokens ?? 0;
-  return `平台额度 ${quota.toLocaleString()} · 已用 ${u.tokensUsed.toLocaleString()}`
+  const source = u.quotaSource === "user" ? "专属额度" : "平台额度";
+  return `${source} ${quota.toLocaleString()} · 已用 ${u.tokensUsed.toLocaleString()}`
     + ` · 剩余 ${remaining.toLocaleString()}`;
 }
 
@@ -187,7 +260,12 @@ onMounted(() => {
   void app.loadMeta();
   void refreshUsage();
   void loadModels();
+  // 昵称输入框的初值来自 store（`/api/auth/me` 在启动时已经拉过）
+  resetProfileForm();
 });
+
+// 换账号（登录/登出）时把表单重置成新账号的昵称：别让上一个账号的名字留在输入框里
+watch(() => app.state.user?.id, () => resetProfileForm());
 
 async function loadModels() {
   modelsLoading.value = true;
@@ -422,6 +500,63 @@ async function changePassword() {
     </header>
 
     <div class="settings-grid">
+      <!--
+        个人资料：放在最前面 —— 进来先看到"我是谁"，再往下才是额度与模型。
+        只有昵称可改；邮箱 / 角色 / 注册时间都是只读（它们的归属见下面注释）。
+      -->
+      <section class="settings-card wide">
+        <div class="settings-head">
+          <div><span class="eyebrow">PROFILE</span><h2>个人资料</h2></div>
+          <button class="btn ghost sm" :disabled="!nicknameChanged || profileSaving" @click="resetProfileForm">
+            <X :size="13" /> 重置
+          </button>
+        </div>
+        <p class="settings-note">
+          这里只能改<b>昵称</b> —— 它是显示名，不参与登录、也不是唯一键。
+          邮箱 / 角色 / 站点上限 / token 额度都属于管理员权限：要改请找管理员
+          （管理员在「用户管理 → 用户详情」里改，会留审计记录）。
+        </p>
+
+        <div class="account-row">
+          <span class="avatar avatar-lg">{{ app.state.user?.initial }}</span>
+          <div>
+            <b>{{ app.state.user?.nickname }}</b>
+            <small v-if="app.state.user?.username">@{{ app.state.user?.username }}</small>
+            <small>{{ app.state.user?.email }}</small>
+          </div>
+          <span class="mini-tag">{{ roleLabel() }}</span>
+        </div>
+
+        <div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 14px; align-items: start">
+          <label class="field">
+            <span>昵称（1-40 字）</span>
+            <input
+              v-model="profile.nickname"
+              maxlength="40"
+              placeholder="显示名，别人看到的就是它"
+              @keyup.enter="saveProfile"
+            />
+            <small class="field-hint">保存后侧栏与顶栏的名字会立刻跟着变。</small>
+          </label>
+          <div class="setting-line" style="align-self: center">
+            <span><Mail :size="15" /> 邮箱</span><b>{{ app.state.user?.email ?? "—" }}</b>
+          </div>
+          <div class="setting-line" style="align-self: center">
+            <span><ShieldCheck :size="15" /> 角色</span><b>{{ roleLabel() }}</b>
+          </div>
+        </div>
+        <div class="setting-line"><span><UserRound :size="15" /> 注册时间</span><b>{{ joinedAt() }}</b></div>
+
+        <p v-if="profileError" class="form-error">{{ profileError }}</p>
+        <div class="modal-actions" style="justify-content: flex-start">
+          <button class="btn primary sm" :disabled="!nicknameChanged || profileSaving" @click="saveProfile">
+            <Loader2 v-if="profileSaving" :size="13" class="spin" /><Check v-else :size="13" />
+            {{ profileSaving ? "正在保存…" : "保存昵称" }}
+          </button>
+          <span v-if="!nicknameChanged" class="muted small">改了才会启用保存。</span>
+        </div>
+      </section>
+
       <section class="settings-card">
         <div class="settings-head"><span class="eyebrow">ACCOUNT</span><h2>账号</h2></div>
         <div class="account-row">
@@ -431,7 +566,8 @@ async function changePassword() {
             <small v-if="app.state.user?.username">@{{ app.state.user?.username }}</small>
             <small>{{ app.state.user?.email }}</small>
           </div>
-          <span class="mini-tag">{{ app.state.user?.role === "ADMIN" ? "管理员" : "创作者" }}</span>
+          <!-- 角色文案与上面的「个人资料」共用 roleLabel()：同一页里不该出现两套叫法 -->
+          <span class="mini-tag">{{ roleLabel() }}</span>
         </div>
         <div class="setting-line"><span><Mail :size="15" /> 登录方式</span><b>邮箱密码</b></div>
         <div class="setting-line"><span><ShieldCheck :size="15" /> 会话安全</span><b>HttpOnly Cookie · CSRF</b></div>
@@ -496,7 +632,8 @@ async function changePassword() {
           </button>
         </div>
         <p class="settings-note">
-          每个<b>平台模型</b>各有一份免费 token 额度（默认 50 万），用满后这个模型就暂时不能再跑了。
+          每个<b>平台模型</b>各有一份免费 token 额度（平台默认 50 万；管理员也可以给某个用户单独设一份，
+          那叫「专属额度」，见下面每行的标注）。用满后这个模型就暂时不能再跑了。
           下面两块是<b>两种东西</b>：平台模型由平台提供、所有用户共享、这里只读；
           「我的模型」是你自己加的，用你自己的 Base URL + Key，不受平台额度限制。
         </p>
@@ -516,6 +653,10 @@ async function changePassword() {
                 <small class="mono">{{ u.modelId }} · {{ platformQuotaNote(u) }}</small>
                 <small v-if="hasQuota(u)">{{ quotaLine(u) }}</small>
                 <small v-else>{{ u.tokensUsed.toLocaleString() }} tokens 已用 · 平台未设额度上限</small>
+                <!-- 「专属额度」：管理员给我单独设的上限（quotaSource=user），不是平台默认值 -->
+                <span v-if="u.quotaSource === 'user'" class="chip-row">
+                  <span class="mini-tag">专属额度 · 管理员单独给你设的</span>
+                </span>
                 <!-- 不限额就把进度条换成一句灰字：画一条满条只会让人更糊涂 -->
                 <small v-if="u.unlimited" class="muted">{{ unlimitedNote(u) }}</small>
                 <div v-else-if="hasQuota(u)" class="quota-track large">

@@ -95,7 +95,7 @@ class AdminUserDetailTest {
     @DisplayName("★ 改上限：2 → 5 成功，返回体里带上限，审计记「站点上限 2 → 5」")
     void updateSiteLimit() {
         AdminDtos.AdminUserView view = admin.updateUser(boss, member.getId(),
-                new AdminDtos.UpdateUserRequest(5, null));
+                new AdminDtos.UpdateUserRequest(5, null, null));
 
         assertThat(view.siteLimit()).isEqualTo(5);
         assertThat(view.email()).isEqualTo("member@loom.local");
@@ -117,7 +117,7 @@ class AdminUserDetailTest {
     @DisplayName("★ 改上限：0 是合法值（冻结建站），不是「没填」")
     void updateSiteLimitToZero() {
         AdminDtos.AdminUserView view = admin.updateUser(boss, member.getId(),
-                new AdminDtos.UpdateUserRequest(0, null));
+                new AdminDtos.UpdateUserRequest(0, null, null));
 
         assertThat(view.siteLimit()).isZero();
         assertThat(userMapper.selectById(member.getId()).getSiteLimit()).isZero();
@@ -131,7 +131,7 @@ class AdminUserDetailTest {
         insertSite(member, "site_low3", "low-c", SiteStatus.DRAFT, Instant.now(), null);
 
         assertThatThrownBy(() -> admin.updateUser(boss, member.getId(),
-                new AdminDtos.UpdateUserRequest(2, null)))
+                new AdminDtos.UpdateUserRequest(2, null, null)))
                 .isInstanceOf(BizException.class)
                 .hasMessageContaining("已有 3 个站点")
                 .hasMessageContaining("上限不能低于它")
@@ -149,7 +149,7 @@ class AdminUserDetailTest {
         insertSite(member, "site_eq02", "eq-b", SiteStatus.DRAFT, Instant.now(), null);
 
         AdminDtos.AdminUserView view = admin.updateUser(boss, member.getId(),
-                new AdminDtos.UpdateUserRequest(2, null));
+                new AdminDtos.UpdateUserRequest(2, null, null));
 
         assertThat(view.siteLimit()).isEqualTo(2);
         assertThat(view.siteCount()).isEqualTo(2);
@@ -163,7 +163,7 @@ class AdminUserDetailTest {
 
         // 已用 1（只剩一个没删的），所以上限设成 1 合法
         AdminDtos.AdminUserView view = admin.updateUser(boss, member.getId(),
-                new AdminDtos.UpdateUserRequest(1, null));
+                new AdminDtos.UpdateUserRequest(1, null, null));
 
         assertThat(view.siteLimit()).isEqualTo(1);
         assertThat(view.siteCount()).isEqualTo(1);
@@ -173,12 +173,12 @@ class AdminUserDetailTest {
     @DisplayName("★ 非法值被拒：-1 与 1001 都是 400（服务层第二道防线，不信 DTO 校验）")
     void updateSiteLimitOutOfRange() {
         assertThatThrownBy(() -> admin.updateUser(boss, member.getId(),
-                new AdminDtos.UpdateUserRequest(-1, null)))
+                new AdminDtos.UpdateUserRequest(-1, null, null)))
                 .isInstanceOf(BizException.class)
                 .hasMessageContaining("0-1000");
 
         assertThatThrownBy(() -> admin.updateUser(boss, member.getId(),
-                new AdminDtos.UpdateUserRequest(1001, null)))
+                new AdminDtos.UpdateUserRequest(1001, null, null)))
                 .isInstanceOf(BizException.class)
                 .hasMessageContaining("0-1000");
 
@@ -187,10 +187,10 @@ class AdminUserDetailTest {
     }
 
     @Test
-    @DisplayName("★ 两样都不传 → 400：一次什么都没改的「更新」不该落一条空审计")
+    @DisplayName("★ 三样都不传 → 400：一次什么都没改的「更新」不该落一条空审计")
     void updateUserNeedsAtLeastOneField() {
         assertThatThrownBy(() -> admin.updateUser(boss, member.getId(),
-                new AdminDtos.UpdateUserRequest(null, null)))
+                new AdminDtos.UpdateUserRequest(null, null, null)))
                 .isInstanceOf(BizException.class)
                 .extracting(e -> ((BizException) e).errorCode())
                 .isEqualTo(ErrorCode.PARAM_INVALID);
@@ -202,7 +202,7 @@ class AdminUserDetailTest {
     @DisplayName("改昵称：落库 + 首字母同步 + 审计记「昵称 … → …」")
     void updateNickname() {
         AdminDtos.AdminUserView view = admin.updateUser(boss, member.getId(),
-                new AdminDtos.UpdateUserRequest(null, "  阿萝  "));
+                new AdminDtos.UpdateUserRequest(null, "  阿萝  ", null));
 
         assertThat(view.nickname()).isEqualTo("阿萝");
         User stored = userMapper.selectById(member.getId());
@@ -217,7 +217,7 @@ class AdminUserDetailTest {
     @DisplayName("上限与昵称一起改：一条审计，reason 用「，」连接两项")
     void updateBothFieldsInOneAudit() {
         AdminDtos.AdminUserView view = admin.updateUser(boss, member.getId(),
-                new AdminDtos.UpdateUserRequest(9, "阿萝"));
+                new AdminDtos.UpdateUserRequest(9, "阿萝", null));
 
         assertThat(view.siteLimit()).isEqualTo(9);
         assertThat(view.nickname()).isEqualTo("阿萝");
@@ -231,7 +231,7 @@ class AdminUserDetailTest {
     @DisplayName("★ 可以改自己的上限（不会踢自己下线），但要落审计")
     void updateOwnSiteLimitIsAllowedAndAudited() {
         AdminDtos.AdminUserView view = admin.updateUser(boss, boss.getId(),
-                new AdminDtos.UpdateUserRequest(6, null));
+                new AdminDtos.UpdateUserRequest(6, null, null));
 
         assertThat(view.siteLimit()).isEqualTo(6);
         assertThat(userMapper.selectById(boss.getId()).getSiteLimit()).isEqualTo(6);
@@ -244,7 +244,7 @@ class AdminUserDetailTest {
     @DisplayName("改一个不存在的用户：404（USER_NOT_FOUND），不落审计")
     void updateUnknownUser() {
         assertThatThrownBy(() -> admin.updateUser(boss, "u_nope",
-                new AdminDtos.UpdateUserRequest(5, null)))
+                new AdminDtos.UpdateUserRequest(5, null, null)))
                 .isInstanceOf(BizException.class)
                 .extracting(e -> ((BizException) e).errorCode())
                 .isEqualTo(ErrorCode.USER_NOT_FOUND);

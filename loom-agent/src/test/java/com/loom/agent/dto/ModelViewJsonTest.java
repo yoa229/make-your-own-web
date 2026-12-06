@@ -64,11 +64,26 @@ class ModelViewJsonTest {
     void usageViewCarriesHasApiKey() throws Exception {
         AgentDtos.UsageView noKey = new AgentDtos.UsageView(
                 "deepseek-flash", "DeepSeek Flash", ModelDef.CATEGORY_SYSTEM, false,
-                0L, 500_000L, 500_000L, false, null);
+                0L, 500_000L, 500_000L, false, null,
+                AgentDtos.UsageView.QUOTA_SOURCE_GLOBAL);
 
         assertThat(mapper.writeValueAsString(noKey))
                 .contains("\"hasApiKey\":false")
                 .contains("\"category\":\"system\"")
-                .contains("\"quotaTokens\":500000");
+                .contains("\"quotaTokens\":500000")
+                // 前端据此把「给你的专属额度」和「全平台默认」分开显示
+                .contains("\"quotaSource\":\"global\"");
+    }
+
+    @Test
+    @DisplayName("★ 没有额度数字时 quotaSource 也要出现（null），前端判的是值不是键")
+    void usageViewKeepsNullQuotaSource() throws Exception {
+        AgentDtos.UsageView mine = new AgentDtos.UsageView(
+                "my-model", "我的模型", ModelDef.CATEGORY_USER, true,
+                120L, null, null, true, AgentDtos.UsageView.REASON_USER_MODEL, null);
+
+        assertThat(mapper.writeValueAsString(mine))
+                .contains("\"quotaTokens\":null")
+                .contains("\"quotaSource\":null");
     }
 }

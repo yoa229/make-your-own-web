@@ -170,6 +170,7 @@ public class RunService {
                 snapshot.running(),
                 snapshot.startedAt() == null ? null : snapshot.startedAt().toString(),
                 snapshot.elapsedSeconds(),
+                snapshot.contextUsed(),
                 snapshot.phase(),
                 snapshot.text(),
                 snapshot.thinking(),
@@ -238,6 +239,9 @@ public class RunService {
         ClientGone clientGone = new ClientGone();
         TokenTally tally = new TokenTally();
         AtomicInteger thinkingChars = new AtomicInteger();
+        // 最近一次模型调用的 token 数（上下文占用）。与 tally 是两个量：
+        // tally 是"这一轮一共花了多少"（累加），这里是"这一次调用看到/产出了多少"（覆盖）
+        AtomicInteger contextUsed = new AtomicInteger();
 
         EventSink sse = new EventSink() {
             @Override
@@ -270,10 +274,25 @@ public class RunService {
                 send(clientGone, emitter, "thinking", Map.of("text", text));
             }
 
+            /**
+             * 每一次模型调用的真实 usage（{@link com.loom.agent.adapter.EventSink#usage}）。
+             *
+             * <p>两件事同时发生，<b>不能混</b>：
+             * <ul>
+             *   <li>{@code tally} 累加 —— 平台额度要的是"这一轮花了多少"；</li>
+             *   <li>{@code contextUsed} 覆盖 —— 上下文要的是"最近一次调用有多大"；</li>
+             * </ul>
+             * 顺手立刻推一条 {@code usage} 事件给浏览器：agent 循环一次就刷新一次上下文指示，
+             * 不用等整轮跑完、页面重载会话才看见数字。
+             */
             @Override
             public void usage(int totalTokens) {
-                // 上游返回的真实 usage：拿它记账，估算值只用于"够不够跑一次"的判断
+                if (totalTokens <= 0) {
+                    return;
+                }
                 tally.add(totalTokens);
+                contextUsed.set(totalTokens);
+                send(clientGone, emitter, "usage", Map.of("tokens", totalTokens));
             }
         };
 
@@ -303,6 +322,9 @@ public class RunService {
                     ? (int) Math.min(Integer.MAX_VALUE, tally.value())
                     : estimateTokens(history, content, reply.toString());
             sessions.finishRun(sessionId, reply.toString(), events, tokenDelta);
+            // 落到库里再发 done：浏览器收到 done 会立刻重拉会话，
+            // 晚一步写就会出现"刚跑完，上下文显示还是上一轮的旧数字"
+            persistContextUsed(sessionId, contextUsed);
 
             Object siteView = notifySiteSucceeded(sessionId, siteId, tokenDelta);
 
@@ -317,18 +339,7 @@ public class RunService {
                     sessionId, events.size(), tokenDelta, thinkingChars.get());
 
         } catch (RunCancelledException e) {
-            // 用户点了「停止」/ 超时：中断的就是这个工作线程，先把中断标志清掉再碰数据库。
-            // 带着中断标志写库会让 MySQL 驱动把连接判成 broken（实测 SQLSTATE 08S01），
-            // 于是后面"把「运行已取消」推给前端"这一步会被跳过 ——
-            // 浏览器那边就一直等到 emitter 超时，用户看到的是永远转圈的页面（正是这个功能的初衷）。
-            Thread.interrupted();
-            active.fail(ErrorCode.RUN_CANCELLED.defaultMessage());
-            markSession(sessionId, "标记为空闲", () -> sessions.markIdle(sessionId));
-            log.info("[agent] 会话 {} 运行已取消", sessionId);
-            send(clientGone, emitter, "error", Map.of(
-                    "code", ErrorCode.RUN_CANCELLED.code(),
-                    "message", ErrorCode.RUN_CANCELLED.defaultMessage()));
-            emitter.complete();
+            finishCancelled(emitter, active, clientGone, sessionId, contextUsed);
 
         } catch (BizException e) {
             // 业务性失败（最典型的是没有可用 Key）要原样把错误码带给前端，
@@ -338,6 +349,7 @@ public class RunService {
             active.fail(reason);
             log.warn("[agent] 会话 {} 无法运行: {}", sessionId, reason);
             markSession(sessionId, "标记为失败", () -> sessions.markError(sessionId));
+            persistContextUsed(sessionId, contextUsed);
             notifySiteFailed(siteId, reason);
             send(clientGone, emitter, "error", Map.of(
                     "code", e.errorCode().code(),
@@ -345,10 +357,26 @@ public class RunService {
             emitter.complete();
 
         } catch (Exception e) {
+            /*
+             * 取消信号也可能走到这里，而不是 RunCancelledException：
+             * api-direct 是"一次性 HTTP 调用"，取消打的是线程中断，模型客户端把它包成了
+             * 一次普通的调用失败（"调用模型失败：InterruptedException"）。
+             * 用户点的是停止，不是"运行失败" —— 必须按取消收尾，否则：
+             *   1) 会话会停在 RUNNING（下一轮直接撞 40004「上一轮还在跑」）；
+             *   2) 界面会把一次用户主动的停止显示成红色报错。
+             */
+            if (active.isCancelled()) {
+                log.info("[agent] 会话 {} 的取消信号中断了模型调用，按「运行已取消」收尾", sessionId);
+                finishCancelled(emitter, active, clientGone, sessionId, contextUsed);
+                return;
+            }
+            // 兜底同理：不带中断标志才能写库（见 finishCancelled 的注释）
+            Thread.interrupted();
             log.error("[agent] 会话 {} 运行失败", sessionId, e);
             String reason = e.getMessage() == null ? "运行失败" : e.getMessage();
             active.fail(reason);
             markSession(sessionId, "标记为失败", () -> sessions.markError(sessionId));
+            persistContextUsed(sessionId, contextUsed);
             notifySiteFailed(siteId, reason);
             send(clientGone, emitter, "error", Map.of(
                     "code", ErrorCode.RUN_FAILED.code(),
@@ -361,6 +389,34 @@ public class RunService {
             recordUsage(session, model, tally.value());
             registry.remove(sessionId);
         }
+    }
+
+    /**
+     * 「被取消」的统一收尾：清中断标志 → 快照写失败原因 → 会话置空闲 → 上下文落库 →
+     * 推 {@code RUN_CANCELLED} 事件 → 关流。
+     *
+     * <p>为什么第一件事是 {@link Thread#interrupted()}：中断的就是这个工作线程，
+     * 而带着中断标志写库会让 MySQL 驱动把连接判成 broken（实测 SQLSTATE 08S01），
+     * 于是"把「运行已取消」推给前端"这一步会被跳过 —— 浏览器那边一直等到 emitter 超时，
+     * 用户看到的是永远转圈的页面（正是停止功能要解决的问题）。
+     *
+     * <p>会话状态置 {@code IDLE} 而不是 {@code ERROR}：用户主动停下不是失败，
+     * 而且必须是 IDLE —— 停在 RUNNING 会让下一轮直接撞上 40004。
+     */
+    private void finishCancelled(
+            SseEmitter emitter, RunRegistry.ActiveRun active, ClientGone clientGone,
+            String sessionId, AtomicInteger contextUsed
+    ) {
+        Thread.interrupted();
+        active.fail(ErrorCode.RUN_CANCELLED.defaultMessage());
+        markSession(sessionId, "标记为空闲", () -> sessions.markIdle(sessionId));
+        // 被取消的这一轮也已经花掉了 prompt tokens：上下文照写，而且写在 error 事件之前
+        persistContextUsed(sessionId, contextUsed);
+        log.info("[agent] 会话 {} 运行已取消", sessionId);
+        send(clientGone, emitter, "error", Map.of(
+                "code", ErrorCode.RUN_CANCELLED.code(),
+                "message", ErrorCode.RUN_CANCELLED.defaultMessage()));
+        emitter.complete();
     }
 
     // ------------------------------------------------------------ 辅助
@@ -384,6 +440,22 @@ public class RunService {
             log.warn("[agent] 会话 {} {} 失败（运行已经结束，不影响这一轮的结论）：{}",
                     sessionId, what, e.getMessage());
         }
+    }
+
+    /**
+     * 把「最近一次模型调用的 token 数」落库（{@code sessions.context_used}）。
+     *
+     * <p>三种结局都要写 —— 成功、失败、被取消的那一轮都真的花掉了 prompt tokens，
+     * 界面上的"上下文"没有理由因为它失败了就缩回去。
+     *
+     * <p>调用点统一放在<b>终态 SSE 事件之前</b>：浏览器收到 {@code done} / {@code error}
+     * 会立刻重拉会话，晚一步写就会渲染出一个"刚跑完、上下文还是上一轮旧值"的界面。
+     * 写失败只记 WARN（见 {@link #markSession}）：它是展示值，不该让一次已经结束的运行
+     * 变成"没发生过"。
+     */
+    private void persistContextUsed(String sessionId, AtomicInteger contextUsed) {
+        markSession(sessionId, "记录上下文占用",
+                () -> sessions.recordContextUsed(sessionId, contextUsed.get()));
     }
 
     /**

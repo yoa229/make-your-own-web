@@ -22,8 +22,9 @@ import java.util.List;
  * <p>返回的是<b>这个用户能看到的每一个模型</b>（{@code CatalogService.visibleModels}）：
  * <ul>
  *   <li>平台模型（{@code category='system'}）：<b>一次都没跑过也会有一行</b>
- *       （{@code tokensUsed=0}），{@code quotaTokens} = 平台免费额度
- *       （设置项 {@code free-token-quota}，{@code app_settings} 表，默认 50 万），
+ *       （{@code tokensUsed=0}），{@code quotaTokens} = 这个用户的有效额度
+ *       （{@code users.quota_limit}；为空时用设置项 {@code free-token-quota}，
+ *       在 {@code app_settings} 表，默认 50 万），
  *       {@code remainingTokens} = 剩余，{@code unlimited=false}；
  *       平台模型的 {@code owner_id} 恰好是调用者本人时 {@code unlimited=true} +
  *       {@code unlimitedReason="model_owner"}，但<b>额度照常回填</b>；</li>
@@ -34,6 +35,10 @@ import java.util.List;
  *
  * <p>★ 每项都带 {@code category}：<b>判断"是不是我的模型"只看它，不要看 {@code unlimited}</b>
  * —— 平台模型归管理员所有时同样是 {@code unlimited=true}，那是"不限额"，不是"这是你的"。
+ * <p>★ 每项还带 {@code quotaSource}（{@code user} / {@code global}）：它说明那个额度数字
+ * <b>从哪来</b> —— {@code user} = 管理员给这个人单独设的专属额度，
+ * {@code global} = 全平台默认值。设置页据此在额度旁标一句「专属额度」；
+ * 没有额度数字可显示的行（自建模型 / 运维关掉额度）为 {@code null}。
  * <p>每项还带 {@code hasApiKey}（布尔值，不泄密）：{@code false} 表示这个模型**现在跑不了**
  * —— 平台模型没配 Key 时用户改不了，设置页据此显示「未配置 Key · 请联系管理员」，
  * 而不是让他选完、说完一句话才收到 {@code 60001}。

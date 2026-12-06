@@ -39,12 +39,48 @@ class HarnessOutputParserTest {
     }
 
     @Test
-    @DisplayName("result 行：上报用量（用于额度账本）")
+    @DisplayName("result 行：上报整轮用量（兜底通道，dsh 这类没有逐轮 usage 的输出用它）")
     void parsesUsage() {
         parser.line("""
                 {"type":"result","subtype":"success","usage":{"input_tokens":120,"output_tokens":30}}""",
                 recorder);
         assertThat(recorder.usage).containsExactly(150);
+        assertThat(recorder.runTotals)
+                .as("result 走的是「整轮累计」通道，实现方可以只在前者缺失时采纳它")
+                .containsExactly(150);
+    }
+
+    @Test
+    @DisplayName("★ 每条 assistant 消息的 usage 都回调（两个 turn = 两次），cache_* 也算进上下文")
+    void reportsUsageForEachAssistantMessage() {
+        parser.line(assistantWithUsage("turn one", 10, 3000, 110), recorder);
+        parser.line(assistantWithUsage("turn two", 20, 3200, 180), recorder);
+
+        // 3120 = input 10 + cache_read 3000 + output 110：命中缓存的提示词同样是
+        // "这一次塞进模型"的内容，只算 input_tokens 会把上下文低估一个数量级
+        assertThat(recorder.usage).containsExactly(3_120, 3_400);
+        assertThat(recorder.runTotals)
+                .as("逐轮用量不进「整轮」通道")
+                .isEmpty();
+    }
+
+    @Test
+    @DisplayName("assistant 消息没带 usage（或全 0）时不回调，别报一个编出来的 0")
+    void ignoresAssistantWithoutUsage() {
+        parser.line("""
+                {"type":"assistant","message":{"content":[{"type":"text","text":"hi"}]}}""", recorder);
+        parser.line("""
+                {"type":"assistant","message":{"content":[],"usage":{"input_tokens":0,"output_tokens":0}}}""",
+                recorder);
+
+        assertThat(recorder.usage).isEmpty();
+    }
+
+    private static String assistantWithUsage(String text, int input, int cacheRead, int output) {
+        return "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\""
+                + text + "\"}],\"usage\":{\"input_tokens\":" + input
+                + ",\"cache_read_input_tokens\":" + cacheRead
+                + ",\"output_tokens\":" + output + "}}}";
     }
 
     @Test
@@ -87,7 +123,10 @@ class HarnessOutputParserTest {
         private final List<String> thoughts = new ArrayList<>();
         private final List<String> texts = new ArrayList<>();
         private final List<String> tools = new ArrayList<>();
+        /** 所有 usage 回调（逐轮 + 整轮兜底），按到达顺序 */
         private final List<Integer> usage = new ArrayList<>();
+        /** 走"整轮累计"通道的那些（result 行） */
+        private final List<Integer> runTotals = new ArrayList<>();
 
         @Override
         public void thinking(String text) {
@@ -107,6 +146,12 @@ class HarnessOutputParserTest {
         @Override
         public void usage(int totalTokens) {
             usage.add(totalTokens);
+        }
+
+        @Override
+        public void runUsage(int totalTokens) {
+            runTotals.add(totalTokens);
+            usage(totalTokens);
         }
     }
 }

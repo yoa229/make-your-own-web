@@ -78,6 +78,8 @@ class RecordingEventSinkTest {
         assertThat(snapshot.tools()).extracting(ToolEvent::id).containsExactly("e_1");
         assertThat(snapshot.error()).isNull();
         assertThat(snapshot.elapsedSeconds()).isGreaterThanOrEqualTo(0);
+        // usage 要进快照：它是"上下文占用"的实时值，页面回来接续时靠它刷新指示
+        assertThat(snapshot.contextUsed()).isEqualTo(1234);
 
         // 下游侧：一个事件都没被吞掉，顺序与原样都保持
         assertThat(downstream.calls).containsExactly(
@@ -87,8 +89,27 @@ class RecordingEventSinkTest {
                 "thinking:先想清楚版式",
                 "thinking:再写 styles.css",
                 "tool:e_1");
-        // usage 与展示无关：不进快照，但要原样透传（否则额度记账就断了）
+        // usage 与别的事件不同：快照里存的是"最近一次"，下游拿到的是"这一次"。
+        // 两个不同的量，各自都对（额度靠累加、上下文靠覆盖，见 RunService）
         assertThat(downstream.usage).isEqualTo(1234);
+    }
+
+    @Test
+    @DisplayName("★ usage 覆盖式写入快照：两个 turn 报两次，快照只留最后一次")
+    void usageOverwritesSnapshot() {
+        RunRegistry.ActiveRun run = new RunRegistry().register("ses_1");
+        Downstream downstream = new Downstream();
+        EventSink sink = new RecordingEventSink(downstream, run);
+
+        sink.usage(4_200);
+        sink.usage(8_600);
+
+        assertThat(run.snapshot().contextUsed())
+                .as("上下文是「这一次调用有多大」，不是累加")
+                .isEqualTo(8_600);
+        assertThat(downstream.usage)
+                .as("下游（SSE / 额度记账）两次都收到了")
+                .isEqualTo(12_800);
     }
 
     @Test

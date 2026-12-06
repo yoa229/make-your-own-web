@@ -4,7 +4,7 @@ import { useRoute } from "vue-router";
 import {
   ArrowLeft, ExternalLink, Globe2, Lock, GitBranch, RotateCcw, RefreshCw,
   Monitor, Smartphone, Send, Loader2, Check, ShieldCheck, FileCode2,
-  Ban, Square, Sparkles, ArrowUpRight, Copy
+  Ban, Square, Sparkles, ArrowUpRight, Copy, ArrowDown
 } from "lucide-vue-next";
 import { app } from "@/stores/app";
 import { api, ApiError, cancelRun, fetchRunState, streamChat } from "@/lib/api";
@@ -97,7 +97,6 @@ const isPublic = computed(() => site.value?.status === "PUBLISHED");
 const siteId = computed(() => site.value?.id ?? "");
 const previewSrc = computed(() => site.value ? `${site.value.previewUrl}?v=${previewKey.value}` : "");
 const sessions = computed(() => app.sessions.value);
-const contextPct = computed(() => session.value?.contextUsed ?? 0);
 const agentName = computed(() => app.agentName(session.value?.agentId));
 /**
  * 这一轮用的引擎。
@@ -133,6 +132,42 @@ const currentModel = computed(
 const modelUnusable = computed(() => !!currentModel.value && !app.isModelUsable(currentModel.value));
 /** 平台模型没 Key 时用户帮不上忙，只有管理员能填 */
 const modelUnusableIsPlatform = computed(() => app.isSystemModel(currentModel.value));
+
+/*
+ * ---------------------------------------------------------------- 上下文占用
+ *
+ * `session.contextUsed` 是**最近一次模型调用的真实 token 数**（输入 + 输出），
+ * 不是百分比、也不是累计值。占用率 = 它 / 当前模型的 `contextWindow`。
+ *
+ * 显示要实时：agent 每循环一次，后端就推一条 `usage` 事件（SSE），
+ * 或者把新的 `contextUsed` 写进运行快照（轮询接续那条路）。下面这个 ref 就是
+ * "运行中拿到的更鲜的值"；没有它（首屏 / 刷新 / 跑完之后）就以库里落库的为准。
+ *
+ * 刻意**不**在这里取两者的大值：上下文会在压缩、换会话之后<b>变小</b>，
+ * 取大值就等于让它永远下不来。
+ */
+const liveContextUsed = ref<number | null>(null);
+const contextUsed = computed(() => liveContextUsed.value ?? session.value?.contextUsed ?? 0);
+/** 当前模型的上下文窗口（token）；没填 / 填 0 都算"不知道"，那时只显示绝对值 */
+const contextWindow = computed(() => {
+  const value = currentModel.value?.contextWindow;
+  return typeof value === "number" && value > 0 ? value : null;
+});
+/**
+ * 占用率（%）。模型没填上下文窗口时是 `null` —— 那就<b>不画进度条</b>、
+ * 也不编一个百分比出来（编出来的百分比正是这次要修掉的老毛病）。
+ */
+const contextPct = computed(() => {
+  const limit = contextWindow.value;
+  if (!limit) return null;
+  return Math.min(100, Math.round((contextUsed.value / limit) * 100));
+});
+/** 「12,345 / 1,000,000」：有窗口就带上限，没有就只报绝对值 */
+const contextLabel = computed(() => {
+  const used = contextUsed.value.toLocaleString();
+  const limit = contextWindow.value;
+  return limit ? `${used} / ${limit.toLocaleString()}` : used;
+});
 /**
  * 还没有任何产物：建站时后端不生成初始页面，`public/` 是空的，
  * 这时预览地址一定 404 —— 显示空状态，别让用户看见破图。
@@ -233,6 +268,8 @@ async function load() {
   // 换会话时把上一轮的思考行也清掉（思考内容后端不持久化，本来就带不过来）
   runThinking.value = "";
   thinkingMessageId.value = "";
+  // 上下文占用回到"以库里落库的值为准"：上一个会话的运行中读数不能带到这一台
+  liveContextUsed.value = null;
   // 换会话 = 换一条运行：上一台的轮询必须立刻停，别把它的快照刷到新页面上
   stopPolling();
   resuming.value = false;
@@ -240,6 +277,11 @@ async function load() {
   stopRequested.value = false;
   runState.value = null;
   elapsed.value = 0;
+  // 换会话 / 首次进入：滚动状态回到"贴底"，浮动按钮收起来（新会话本来就该从底部看起）
+  stickToBottom.value = true;
+  pendingNewContent.value = false;
+  pendingNewTools.value = 0;
+  programmaticUntil = 0;
   void Promise.all([app.loadSessions(), app.loadAgents(), app.loadModels(), app.loadUsage()]);
   try {
     // 先问"还在跑吗"。拿不到（404 / 网络抖动）就当没在跑：正常流程自己会报错
@@ -248,7 +290,8 @@ async function load() {
     site.value = app.site(session.value.siteId) ?? await api<Site>(`/api/sites/${session.value.siteId}`);
     versions.value = await api<Version[]>(`/api/sites/${session.value.siteId}/versions`);
     await nextTick();
-    scrollBottom();
+    // 进会话总是从最底部开始看（用户刚点进来，不是"翻到一半"的状态）
+    scrollToBottom();
     if (state?.running) {
       // 有正在跑的一轮：用快照渲染现场，然后轮询到它结束。
       // 建站时存在 sessionStorage 里的那句想法先留着 —— 这一轮还没跑完，现在发也发不出去。
@@ -282,6 +325,9 @@ function applyRunSnapshot(state: RunState) {
   live.value = { content: state.text, events: state.tools };
   // 快照里的 thinking 是**全文**而不是增量：覆盖，绝不能拼接（否则每秒翻倍）
   runThinking.value = state.thinking;
+  // 上下文占用也跟着快照走：轮询这条路上没有 SSE 的 usage 事件，
+  // 不读它就一直停在打开页面那一刻的旧数字
+  if (state.contextUsed > 0) liveContextUsed.value = state.contextUsed;
 }
 
 /** 进来时发现这一轮还在跑：接续现场 + 开始轮询 */
@@ -308,9 +354,28 @@ async function resumeRun() {
 function startPolling() {
   stopPolling();
   pollTimer = window.setInterval(() => { void pollRunState(); }, RUN_POLL_MS);
+  startElapsedTicker();
+}
+
+/**
+ * 「已跑 N 秒」的秒表。**两条路共用一个**：
+ *
+ * <p>轮询接续按快照里的 `elapsedSeconds` 校准（`applyRunSnapshot`），本页发起的那轮
+ * 只能按自己的时钟走 —— SSE 流上没有秒数。`running` 为假时自然停手，
+ * 所以本地那轮结束时不需要额外对时。
+ */
+function startElapsedTicker() {
+  if (elapsedTimer !== undefined) return;
   elapsedTimer = window.setInterval(() => {
-    if (resuming.value) elapsed.value += 1;
+    if (running.value) elapsed.value += 1;
   }, 1000);
+}
+
+function stopElapsedTicker() {
+  if (elapsedTimer !== undefined) {
+    window.clearInterval(elapsedTimer);
+    elapsedTimer = undefined;
+  }
 }
 
 function stopPolling() {
@@ -318,10 +383,7 @@ function stopPolling() {
     window.clearInterval(pollTimer);
     pollTimer = undefined;
   }
-  if (elapsedTimer !== undefined) {
-    window.clearInterval(elapsedTimer);
-    elapsedTimer = undefined;
-  }
+  stopElapsedTicker();
 }
 
 async function pollRunState() {
@@ -331,7 +393,7 @@ async function pollRunState() {
   if (!state) return;
   if (state.running) {
     applyRunSnapshot(state);
-    scrollBottom();
+    followNewContent();
     return;
   }
   await finishResume(state);
@@ -341,13 +403,19 @@ async function pollRunState() {
 async function finishResume(state: RunState) {
   stopPolling();
   resuming.value = false;
+  // 真的停了：这一步之后 composer 才会从「停止」变回「发送」
+  stopping.value = false;
   runState.value = null;
   live.value = null;
   status.value = "";
   if (state.error) {
-    // 后端给的原文原样展示；自己点的停止不是"错误"，别用红色弹窗回敬用户
-    errorText.value = state.error;
-    app.notify(state.error, stopRequested.value ? "info" : "error");
+    // 自己点的停止不是"错误"：原话只说一声。后端给的原文照样原样展示
+    if (stopRequested.value) {
+      app.notify(state.error, "info");
+    } else {
+      errorText.value = state.error;
+      app.notify(state.error, "error");
+    }
   }
   await reloadSession();
   if (!state.error && runThinking.value) {
@@ -359,32 +427,34 @@ async function finishResume(state: RunState) {
   void app.loadUsage(true);
   previewKey.value = Date.now();
   stopRequested.value = false;
-  scrollBottom();
+  // 收尾时按"贴底才跟"处理：用户正在往回读，就别在结束这一刻把他拽下来
+  followNewContent();
 }
 
 /**
- * 请求停止这一轮。
+ * 请求停止这一轮（composer 里的「停止」和运行卡上的「停止」走同一条路）。
  *
  * <p>拿到 200 不等于已经停了：服务端置取消标志、看门狗杀整棵进程树要几秒。
- * 所以这里只提示"已请求停止"，真正的收尾交给下一次轮询（`running=false`）。
+ * 所以这里只提示"已请求停止"，按钮继续显示「停止中…」并保持运行中 ——
+ * 真正的收尾交给下一次轮询（`running=false`）或 SSE 流的 `done` / `error`。
  */
 async function stopRun() {
-  if (stopping.value) return;
+  if (stopping.value || !running.value) return;
   stopping.value = true;
   stopRequested.value = true;
   try {
     const res = await cancelRun(id.value);
     app.notify(res?.message ? `${res.message}，正在清理进程` : "已请求停止，正在清理进程", "success");
   } catch (e) {
-    // 409 = 这一轮刚好自己跑完了：不是失败，下一次轮询会正常收尾
+    // 409 = 这一轮刚好自己跑完了：不是失败，收尾会由轮询 / SSE 流正常做完
     if (e instanceof ApiError && e.code === RUN_NOT_ACTIVE) {
       app.notify("这一轮已经结束了", "info");
+      stopping.value = false;
     } else {
       app.notify(e instanceof ApiError ? e.message : "停止失败", "error");
       stopRequested.value = false;
+      stopping.value = false;
     }
-  } finally {
-    stopping.value = false;
   }
 }
 
@@ -396,15 +466,130 @@ watch(id, () => {
 /** 离开页面就把定时器停掉：轮询不该在已经卸载的组件上继续烧请求 */
 onUnmounted(stopPolling);
 
-function scrollBottom() {
-  nextTick(() => {
-    if (messagesEl.value) messagesEl.value.scrollTop = messagesEl.value.scrollHeight;
+/* ------------------------------------------------------------ 对话区滚动（粘底）
+ *
+ * 流式输出（delta / thinking / tool）几十毫秒就往对话区追加一次内容。这里<b>不能</b>
+ * "每来一段就滚到底"：用户往上翻去看之前的输出时，会被紧接着的下一段立刻拽回底部，
+ * 等于根本看不完旧内容。
+ *
+ * 策略是 messaging 应用的标准做法（"粘底" / sticky bottom）：
+ * - 距底 ≤ {@link NEAR_BOTTOM_PX} 视为还贴着底 → 新内容到达时跟着滚；
+ * - 已经翻上去了 → 一点都<b>不滚</b>，只把浮动按钮亮起来；
+ * - 用户自己滚回底部附近 → 跟随自动恢复、按钮自动收起。
+ *
+ * 判定只在滚动事件（{@link onMessagesScroll}）里更新，不在每次渲染后算 ——
+ * 渲染后算拿到的是渲染那一刻的位置，慢一帧，正好会把用户刚开始的上翻误判成"还在底部"。
+ */
+
+/**
+ * 距底部多少像素以内算"贴底"。
+ *
+ * <p>唯一一处定义：判定（{@link onMessagesScroll}）读它 —— 这个阈值不要再散写第二遍，
+ * 否则"判定用一套、恢复跟随用另一套"，两边迟早对不上。
+ */
+const NEAR_BOTTOM_PX = 80;
+/** 平滑滚动的"我是程序滚的"标记存活时长（毫秒），略大于一次平滑动画 */
+const PROGRAMMATIC_SCROLL_MS = 500;
+
+/** 现在还贴着底部吗（true = 新内容到达时自动跟随） */
+const stickToBottom = ref(true);
+/** 翻上去之后又来了新内容（亮出浮动按钮，并说明是"有新内容"而不只是"回到底部"） */
+const pendingNewContent = ref(false);
+/** 翻上去之后又来了几个工具事件（按钮上的未读数，>=1 才显示） */
+const pendingNewTools = ref(0);
+/** 程序化平滑滚动的截止时间戳：这期间收到的滚动事件不算"用户翻走了" */
+let programmaticUntil = 0;
+
+/** 距底像素数：≤ {@link NEAR_BOTTOM_PX} 即贴底（直接比，不取整） */
+function distanceToBottom(el: HTMLElement) {
+  return el.scrollHeight - el.scrollTop - el.clientHeight;
+}
+
+/**
+ * 立刻滚到最底（不走平滑动画）。
+ *
+ * <p>对话区在 `base.css` 里写着 `scroll-behavior: smooth`，直接赋 `scrollTop` 也会变成动画；
+ * 而流式输出追着跑的时候，动画还没走完内容又长了一截 —— 越追越落后。所以这一次程序滚动
+ * 临时把 behavior 改回 `auto`，滚完马上恢复，只影响这一下。
+ */
+function jumpToBottom(el: HTMLElement) {
+  const prev = el.style.scrollBehavior;
+  el.style.scrollBehavior = "auto";
+  el.scrollTop = el.scrollHeight;
+  el.style.scrollBehavior = prev;
+}
+
+/**
+ * 滚到最底 + 恢复跟随 + 收起浮动按钮（发消息、进会话、点「回到底部」都走这里）。
+ *
+ * <p>`smooth = true`（只有用户主动点「回到底部」用）时走平滑动画：动画会连续触发 scroll
+ * 事件，中间帧都停在半路上 —— 所以先打一个"我是程序滚的"标记，让那些帧不被判成
+ * "用户翻走了"，否则跟随会在动画途中自己断掉。
+ */
+function scrollToBottom(smooth = false) {
+  stickToBottom.value = true;
+  pendingNewContent.value = false;
+  pendingNewTools.value = 0;
+  void nextTick(() => {
+    const el = messagesEl.value;
+    if (!el) return;
+    if (smooth) {
+      programmaticUntil = performance.now() + PROGRAMMATIC_SCROLL_MS;
+      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    } else {
+      jumpToBottom(el);
+    }
   });
+}
+
+/**
+ * 新内容到达时该不该滚。
+ *
+ * <p>贴底 → 跟随（不打断阅读的情况下保持"最新在眼前"）；
+ * 已经翻上去 → 一点都不动，只在按钮上记一笔"下面还有新的"。
+ */
+function followNewContent(kind: "tool" | "other" = "other") {
+  if (stickToBottom.value) {
+    scrollToBottom();
+    return;
+  }
+  pendingNewContent.value = true;
+  if (kind === "tool") pendingNewTools.value += 1;
+}
+
+/** 滚动事件里更新"是否贴底"——**唯一**更新点 */
+function onMessagesScroll() {
+  const el = messagesEl.value;
+  if (!el) return;
+  // 平滑滚动的中间帧是我们自己滚的，不是用户翻上去的
+  if (performance.now() < programmaticUntil) return;
+  const atBottom = distanceToBottom(el) <= NEAR_BOTTOM_PX;
+  stickToBottom.value = atBottom;
+  if (atBottom) {
+    pendingNewContent.value = false;
+    pendingNewTools.value = 0;
+  }
+}
+
+/**
+ * 用户自己动了滚轮 / 手指：程序滚动的豁免立刻作废。
+ *
+ * <p>否则"刚点回到底部、动画还在跑、用户马上又往上翻"这一串里，用户那次真实的滚动
+ * 会被当成程序滚动的中间帧忽略掉，然后被下一个 delta 拽回底部。
+ */
+function onUserScrollIntent() {
+  programmaticUntil = 0;
+}
+
+/** 「↓ 有新内容」/「回到底部」：滚到最底 + 恢复跟随 + 收起按钮 */
+function backToBottom() {
+  scrollToBottom(true);
 }
 
 async function send(text?: string) {
   const content = (text ?? input.value).trim();
-  // 运行中也拦在这里：按钮已置灰，但 Ctrl+Enter 走同一条路，必须同一道闸
+  // 运行中一律不发：按钮这时已经是「停止」，但 Ctrl+Enter 走的是同一条路，
+  // 必须同一道闸（第 7 条验收：运行中按快捷键不该再触发发送，只该能停）。
   if (!content || running.value || !session.value) return;
   // 模型没配 Key 时直接不发：按钮已置灰，但 Ctrl+Enter 也走这里，必须同一道闸
   if (modelUnusable.value) {
@@ -423,18 +608,33 @@ async function send(text?: string) {
   // 上一轮的错误已经过去了，新的一轮重新开始
   errorText.value = "";
   errorCode.value = undefined;
+  /*
+   * ★ 这一刻就进入"运行中"：composer 右侧那颗按钮立刻从「发送」变成「停止」。
+   *
+   * 不等服务端第一个事件 —— 连请求都还没发出去（下面 streamChat 里还要先取 CSRF）。
+   * 用户按下发送却看不见停止按钮，正是这次要修的第一个问题：
+   * 以前只有"离开页面再回来、靠运行快照接续"那条路才会出现停止入口。
+   */
   sending.value = true;
+  stopping.value = false;
+  stopRequested.value = false;
+  elapsed.value = 0;
+  startElapsedTicker();
   status.value = "正在理解你的想法";
-  scrollBottom();
+  // 发消息是用户主动行为：不管刚才是不是在往回翻，都强制回到底部并恢复跟随
+  scrollToBottom();
   // 40004（上一轮还在跑）：收尾之后不要停在报错上，而是把那一轮的现场接过来
   let resumeAfterSend = false;
   try {
     await streamChat(session.value.id, content, {
-      onStatus: (m) => { status.value = m; scrollBottom(); },
-      onTool: (event) => { live.value?.events.push(event); scrollBottom(); },
+      // 下面几个回调都是「有新内容到达」：贴底才跟着滚，用户翻上去了就一点不动
+      onStatus: (m) => { status.value = m; followNewContent(); },
+      onTool: (event) => { live.value?.events.push(event); followNewContent("tool"); },
       // 思考内容边收边追加：几十秒的思考也看得见进度，不用干等
-      onThinking: (text) => { runThinking.value += text; scrollBottom(); },
-      onDelta: (delta) => { if (live.value) live.value.content += delta; scrollBottom(); },
+      onThinking: (text) => { runThinking.value += text; followNewContent(); },
+      onDelta: (delta) => { if (live.value) live.value.content += delta; followNewContent(); },
+      // 上下文实时刷新：agent 每循环一次就来一条，不等整轮跑完
+      onUsage: (tokens) => { liveContextUsed.value = tokens; },
       onDone: async (updated) => {
         // done 的 site 可能存在也可能不存在，别拿 undefined 覆盖现有站点
         if (updated) site.value = updated;
@@ -445,6 +645,11 @@ async function send(text?: string) {
       },
       onError: (message, code) => {
         status.value = "";
+        if (stopRequested.value) {
+          // 自己点的停止：后端把「运行已取消」当错误推下来了，但这不是错误
+          app.notify(message, "info");
+          return;
+        }
         // 后端给的原文（例如额度用尽的引导语）原样展示，不改写、不吞掉
         errorText.value = message;
         errorCode.value = code;
@@ -460,6 +665,10 @@ async function send(text?: string) {
     resumeAfterSend = e instanceof ApiError && e.code === RUN_ALREADY_ACTIVE;
   } finally {
     sending.value = false;
+    // 这一轮真的结束了：composer 从「停止」变回「发送」
+    stopping.value = false;
+    stopRequested.value = false;
+    stopElapsedTicker();
     pendingUser.value = "";
     live.value = null;
     await reloadSession();
@@ -467,7 +676,8 @@ async function send(text?: string) {
     // 一轮跑完 tokens 变了，额度提示要跟着更新
     void app.loadUsage(true);
     previewKey.value = Date.now();
-    scrollBottom();
+    // 结束这一轮：同样按"贴底才跟"，不打断正在往回读的用户
+    followNewContent();
     if (resumeAfterSend) await resumeRun();
   }
 }
@@ -578,10 +788,19 @@ function time(value: string) {
           <div v-else class="file-row"><FileCode2 :size="13" /> public/ · 已生成页面</div>
           <div class="file-foot"><span><GitBranch :size="12" /> {{ versions[0]?.shortSha ?? "—" }}</span><span>v{{ site.deployVersion }}</span></div>
         </div>
+        <!--
+          上下文 = **最近一次模型调用的真实 token 数**（输入 + 输出）。
+          有模型窗口就画占用率，没有就只报绝对值 —— 不再有那个 0-96 的假百分比。
+          额度（session.tokens）是另一本账，单独一行，不跟这里混。
+        -->
         <div class="session-context">
-          <div class="context-head"><span>上下文</span><b>{{ contextPct }}%</b></div>
-          <div class="context-track"><i :style="{ width: contextPct + '%' }" /></div>
-          <small>{{ contextPct > 70 ? "已自动压缩" : "还有空间" }} · {{ session.tokens.toLocaleString() }} tokens</small>
+          <div class="context-head">
+            <span>上下文</span>
+            <b>{{ contextPct === null ? "—" : contextPct + "%" }}</b>
+          </div>
+          <div v-if="contextPct !== null" class="context-track"><i :style="{ width: contextPct + '%' }" /></div>
+          <small>{{ contextLabel }}</small>
+          <small class="context-quota">累计 {{ session.tokens.toLocaleString() }} tokens</small>
         </div>
       </aside>
 
@@ -597,16 +816,23 @@ function time(value: string) {
             <span v-if="quotaLow" class="status-pill status-building" :title="quotaTitle">
               <i /> 额度只剩 {{ quotaRemainPct }}%
             </span>
-            <span class="mini-pill muted">{{ contextPct }}% 上下文</span>
+            <span class="mini-pill muted" :title="contextLabel">上下文 {{ contextLabel }}</span>
           </div>
         </div>
 
-        <div ref="messagesEl" class="chat-scroll">
+        <div
+          ref="messagesEl"
+          class="chat-scroll"
+          @scroll.passive="onMessagesScroll"
+          @wheel.passive="onUserScrollIntent"
+          @touchmove.passive="onUserScrollIntent"
+        >
           <!--
-            运行中（回来接续的那条路）：一张明显的进度卡 —— 已跑多少秒、现在在做什么、
-            以及一个能真正止损的「停止」。没有它，用户就只能盯着一个不动的页面干等。
+            运行中（两条路都显示）：一张明显的进度卡 —— 已跑多少秒、现在在做什么。
+            停止入口的"正位"是 composer 里那颗按钮（见下），这里保留一份是方便
+            用户在对话区里就能顺手停下，但它不再是唯一入口。
           -->
-          <div v-if="resuming" class="run-progress">
+          <div v-if="running" class="run-progress">
             <div class="run-progress-top">
               <span class="run-progress-title">
                 <Loader2 :size="13" class="spin" />
@@ -621,7 +847,7 @@ function time(value: string) {
                 <Square :size="11" /> {{ stopping ? "停止中…" : "停止" }}
               </button>
             </div>
-            <p class="run-progress-phase">{{ runState?.phase || "Agent 正在工作" }}</p>
+            <p class="run-progress-phase">{{ runState?.phase || status || "Agent 正在工作" }}</p>
             <div class="run-progress-track"><i /></div>
           </div>
 
@@ -681,6 +907,20 @@ function time(value: string) {
           </div>
         </div>
 
+        <!--
+          用户往上翻走了（stickToBottom=false）才出现：点一下滚到最底、恢复跟随、自己收起。
+          它挂在下面这层「零高度定位锚点」上（.chat-jump-anchor），不在滚动内容里 ——
+          所以翻看旧内容时它老老实实浮在对话区底部，不会跟着消息一起滚走；
+          锚点零高度 + 按钮绝对定位，出现 / 消失都不会改变对话区的高度。
+        -->
+        <div v-if="!stickToBottom" class="chat-jump-anchor">
+          <button class="btn ghost sm scroll-to-bottom" @click="backToBottom">
+            <ArrowDown :size="14" />
+            {{ pendingNewContent ? "有新内容" : "回到底部" }}
+            <span v-if="pendingNewTools" class="scroll-to-bottom-count">{{ pendingNewTools }}</span>
+          </button>
+        </div>
+
         <div class="composer">
           <textarea
             v-model="input"
@@ -697,29 +937,50 @@ function time(value: string) {
               <!-- 引擎限制程度：文案来自后端（sandboxNote），前端不自己编 -->
               <span v-if="sandboxNote" class="mini-pill muted" :title="sandboxNote">{{ sandboxNote }}</span>
               <span class="mini-pill muted">{{ modelName }}</span>
-              <span class="mini-pill muted">Ctrl + Enter 发送</span>
+              <!-- 运行中不提发送快捷键：这时候按它什么都不会发生（见 send() 的第一道闸） -->
+              <span v-if="running" class="mini-pill muted">运行中 · 可停止</span>
+              <span v-else class="mini-pill muted">Ctrl + Enter 发送</span>
             </div>
+            <!--
+              ★ 同一颗按钮、同一个位置、同一个尺寸，只是状态不同：
+                 空闲 → 「发送」；运行中 → 「停止」（点了调 run/cancel）。
+
+              状态由 `running` 一个人说了算：
+                - 本页发起的：按下发送那一刻 `sending=true`，不等第一个服务端事件；
+                - 回来接续的：进页面时快照说 running=true，`resuming=true`。
+              运行中它**不能**是禁用的（否则用户没处可点），只有"正在停止"那一小段禁用。
+            -->
             <button
               class="send-button"
-              :disabled="!input.trim() || running || agentUnavailable || modelUnusable"
-              :title="agentUnavailable
-                ? '这个引擎的 harness 没装在这台服务器上'
-                : modelUnusable
-                  ? app.modelUnusableHint(currentModel)
-                  : ''"
-              aria-label="发送"
-              @click="send()"
+              :class="{ 'is-stop': running }"
+              :disabled="running
+                ? stopping
+                : (!input.trim() || agentUnavailable || modelUnusable)"
+              :title="running
+                ? (stopping ? '正在停止…' : '停止这一轮运行（harness 的整棵进程树都会被结束）')
+                : (agentUnavailable
+                  ? '这个引擎的 harness 没装在这台服务器上'
+                  : modelUnusable
+                    ? app.modelUnusableHint(currentModel)
+                    : '发送（Ctrl + Enter）')"
+              :aria-label="running ? '停止' : '发送'"
+              @click="running ? stopRun() : send()"
             >
-              <Loader2 v-if="running" :size="17" class="spin" />
+              <Loader2 v-if="stopping" :size="17" class="spin" />
+              <Square v-else-if="running" :size="14" />
               <Send v-else :size="17" />
             </button>
           </div>
           <!--
-            运行中不再只丢一句"上一轮还在跑"：说清现在能做什么（上面那张卡上有「停止」），
-            否则用户只会反复点发送、反复看到同一个报错。
+            运行中要说清"可以停"，而且指出停在哪里（就在右手边那颗按钮上）：
+            以前只在回来接续那条路上提示一句，本页发起的那轮用户根本找不到停止入口。
           -->
-          <p v-if="resuming" class="muted small">
-            上一轮还在跑{{ runState?.phase ? `（${runState.phase}）` : "" }}，可以点上面的「停止」先结束它，或者等它跑完。
+          <p v-if="running" class="muted small composer-running">
+            <template v-if="stopping">已请求停止，正在清理进程…</template>
+            <template v-else-if="resuming">
+              上一轮还在跑{{ runState?.phase ? `（${runState.phase}）` : "" }}，点右侧「停止」先结束它，或者等它跑完。
+            </template>
+            <template v-else>Agent 正在工作，点右侧「停止」可以中断这一轮。</template>
           </p>
           <p v-if="agentUnavailable" class="muted small">
             引擎「{{ agentName }}」的 harness 还没装在这台服务器上，这一轮发不出去。请联系管理员安装，或换一个引擎。

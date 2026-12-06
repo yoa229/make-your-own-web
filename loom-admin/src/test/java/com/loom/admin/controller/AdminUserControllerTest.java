@@ -19,13 +19,16 @@ import java.util.List;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
- * 管理员「管理某个用户」四个新接口的 HTTP 契约：
+ * 管理员「管理某个用户」的 HTTP 契约：
  * <ul>
- *   <li>{@code PATCH /api/admin/users/{id}} —— 改站点上限 / 昵称；</li>
+ *   <li>{@code PATCH /api/admin/users/{id}} —— 改站点上限 / 昵称 / token 额度（额度是三态：
+ *       不传 = 不改、{@code null} = 恢复全局默认、数字 = 设成它）；</li>
+ *   <li>{@code POST  /api/admin/users/{id}/quota/grant} —— 在当前有效额度上加 N；</li>
  *   <li>{@code GET  /api/admin/users/{id}/sites} —— 他名下的站点（含软删除）；</li>
  *   <li>{@code GET  /api/admin/users/{id}/sessions} —— 他的会话列表；</li>
  *   <li>{@code GET  /api/admin/sessions/{id}/messages} —— 一个会话的对话内容。</li>
@@ -33,11 +36,13 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  *
  * <p>纯 MockMvc（不起 Spring 上下文、不连库），但挂真实
  * {@link GlobalExceptionHandler}：错误码 ↔ HTTP 状态 ↔ 消息信封与生产一致。
- * 真实库上的过滤口径（只返回该用户的、含软删除、seq 升序）在 {@code AdminUserDetailTest}。
+ * 真实库上的过滤口径（只返回该用户的、含软删除、seq 升序）在 {@code AdminUserDetailTest}，
+ * 额度的真实落库与审计在 {@code AdminQuotaTest}。
  *
  * <p><b>普通用户必须 403</b>：生产还有一道 URL 级 {@code hasRole("ADMIN")}
  * （{@code SecurityConfig} 的 {@code /api/admin/**}），这里验的是第二道保险
- * ——改成 {@code hasRole("USER")} 之类也不会把别人的对话放出去。
+ * ——改成 {@code hasRole("USER")} 之类也不会把别人的对话放出去，
+ * 更不会让普通用户给自己加额度。
  */
 class AdminUserControllerTest {
 
@@ -81,9 +86,12 @@ class AdminUserControllerTest {
                 .andExpect(jsonPath("$.data.email").value("member@loom.local"))
                 .andExpect(jsonPath("$.data.siteLimit").value(5))
                 .andExpect(jsonPath("$.data.siteCount").value(2))
-                .andExpect(jsonPath("$.data.sessionCount").value(1));
+                .andExpect(jsonPath("$.data.sessionCount").value(1))
+                // 额度随用户视图一起下发：前端不必为了一行数字再请求一次
+                .andExpect(jsonPath("$.data.quotaLimit").value(2_000_000))
+                .andExpect(jsonPath("$.data.effectiveQuotaLimit").value(2_000_000));
 
-        assertThat(admin.updates).containsExactly("u_2:5:null");
+        assertThat(admin.updates).containsExactly("u_2:5:null:absent");
     }
 
     @Test
@@ -97,7 +105,109 @@ class AdminUserControllerTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.nickname").value("阿萝"));
 
-        assertThat(admin.updates).containsExactly("u_2:null:阿萝");
+        assertThat(admin.updates).containsExactly("u_2:null:阿萝:absent");
+    }
+
+    // ------------------------------------------------------------ PATCH 的额度三态
+
+    @Test
+    @DisplayName("★ 额度三态①：传数字 = 设成它；②传 null = 恢复全局默认；③不传 = 不改")
+    void quotaLimitTriState() throws Exception {
+        RecordingAdmin admin = new RecordingAdmin();
+        MockMvc mvc = mvc(admin(), admin);
+
+        mvc.perform(patch("/api/admin/users/u_2")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"quotaLimit\":2000000}"))
+                .andExpect(status().isOk());
+        // 显式 null：这是"恢复跟随全局默认"，不是"没传"
+        mvc.perform(patch("/api/admin/users/u_2")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"quotaLimit\":null}"))
+                .andExpect(status().isOk());
+
+        // "没传"和"传了 null"被区分成了两种意图 —— 这是 JsonNode 而不是 Long 的唯一理由
+        assertThat(admin.updates).containsExactly(
+                "u_2:null:null:2000000",
+                "u_2:null:null:null");
+    }
+
+    @Test
+    @DisplayName("额度不是整数 → 400（不会被悄悄截断成 1）")
+    void quotaLimitMustBeIntegral() throws Exception {
+        RecordingAdmin admin = new RecordingAdmin();
+
+        mvc(admin(), admin).perform(patch("/api/admin/users/u_2")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"quotaLimit\":1.5}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value(10001))
+                .andExpect(jsonPath("$.message").value("token 额度必须是整数"));
+
+        assertThat(admin.updates).isEmpty();
+    }
+
+    // ------------------------------------------------------------ POST /users/{id}/quota/grant
+
+    @Test
+    @DisplayName("★ 加额度：200 + 新额度，reason 原样交给服务层（可省略）")
+    void grantQuota() throws Exception {
+        RecordingAdmin admin = new RecordingAdmin();
+        MockMvc mvc = mvc(admin(), admin);
+
+        mvc.perform(post("/api/admin/users/u_2/quota/grant")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"tokens\":500000,\"reason\":\"活动补偿\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(0))
+                .andExpect(jsonPath("$.data.quotaLimit").value(2_000_000))
+                .andExpect(jsonPath("$.data.effectiveQuotaLimit").value(2_000_000));
+
+        // reason 是可选的：只传 tokens 一样能加
+        mvc.perform(post("/api/admin/users/u_2/quota/grant")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"tokens\":100000}"))
+                .andExpect(status().isOk());
+
+        assertThat(admin.grants).containsExactly(
+                "u_2:500000:活动补偿",
+                "u_2:100000:null");
+    }
+
+    @Test
+    @DisplayName("★ 加额度：tokens 缺省 / 0 / 负数 / 超过 1 亿 → 400，且不会走到服务层")
+    void grantQuotaRejectsInvalidTokens() throws Exception {
+        RecordingAdmin admin = new RecordingAdmin();
+        MockMvc mvc = mvc(admin(), admin);
+
+        mvc.perform(post("/api/admin/users/u_2/quota/grant")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reason\":\"忘了填数字\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value(10001));
+
+        for (String body : List.of("{\"tokens\":0}", "{\"tokens\":-1}",
+                "{\"tokens\":100000001}")) {
+            mvc.perform(post("/api/admin/users/u_2/quota/grant")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(body))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.code").value(10001));
+        }
+
+        assertThat(admin.grants).isEmpty();
+    }
+
+    @Test
+    @DisplayName("★ 加额度：普通用户 403（不是 404、也不是 200）")
+    void grantQuotaForbiddenForOrdinaryUser() throws Exception {
+        MockMvc mvc = mvc(normalUser());
+
+        mvc.perform(post("/api/admin/users/u_2/quota/grant")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"tokens\":500000}"))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value(10004));
     }
 
     @Test
@@ -253,22 +363,45 @@ class AdminUserControllerTest {
     /** 记录管理动作、返回固定形状，不碰库 */
     private static final class RecordingAdmin extends AdminService {
         private final List<String> updates = new ArrayList<>();
+        private final List<String> grants = new ArrayList<>();
         /** 非空时，读这个会话的消息会抛 404 */
         private String missingSession;
 
         RecordingAdmin() {
-            super(null, null, null, null, null, null, null, null);
+            super(null, null, null, null, null, null, null, null, null);
         }
 
         @Override
         public AdminDtos.AdminUserView updateUser(
                 User actor, String userId, AdminDtos.UpdateUserRequest request
         ) {
-            updates.add(userId + ":" + request.siteLimit() + ":" + request.nickname());
+            // 三态要区分开：没传 = absent，显式 null = null，数字 = 数值本身
+            String quota = !request.hasQuotaLimit() ? "absent" : String.valueOf(request.quotaLimitValue());
+            // 契约里"额度必须是整数"这条也在这里被走到（服务层的真实实现同样先调它）
+            request.quotaLimitValue();
+            updates.add(userId + ":" + request.siteLimit() + ":" + request.nickname() + ":" + quota);
+
+            // 这个假用户"原本就有 200 万专属额度"：没传 quotaLimit 时要原样保留，
+            // 传了 null 才是恢复全局默认（默认值 500000）。
+            // 两个分支都必须是 Long：三元里混进 long 会把 null 拆箱成 NPE
+            Long nextQuota = request.hasQuotaLimit() ? request.quotaLimitValue() : Long.valueOf(2_000_000L);
             return new AdminDtos.AdminUserView("u_2", "member@loom.local",
                     request.nickname() == null ? "普通成员" : request.nickname(),
-                    "member", "USER", false, 2, request.siteLimit() == null ? 2 : request.siteLimit(),
-                    1, "2026-01-01T00:00:00Z");
+                    "member", "USER", false, 2,
+                    request.siteLimit() == null ? 2 : request.siteLimit(),
+                    1, "2026-01-01T00:00:00Z",
+                    nextQuota,
+                    nextQuota == null ? 500_000L : nextQuota.longValue());
+        }
+
+        @Override
+        public AdminDtos.AdminUserView grantQuota(
+                User actor, String userId, Long tokens, String reason
+        ) {
+            grants.add(userId + ":" + tokens + ":" + reason);
+            return new AdminDtos.AdminUserView("u_2", "member@loom.local", "普通成员",
+                    "member", "USER", false, 2, 2, 1, "2026-01-01T00:00:00Z",
+                    2_000_000L, 2_000_000L);
         }
 
         @Override

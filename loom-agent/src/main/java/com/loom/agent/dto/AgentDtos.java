@@ -254,11 +254,17 @@ public final class AgentDtos {
      * @param unlimited        true = 不受平台额度限制（自建模型 / 自己的平台模型 / 运维关掉了额度）
      * @param unlimitedReason  {@link #REASON_USER_MODEL} / {@link #REASON_MODEL_OWNER} /
      *                         {@link #REASON_BYOK}；{@code unlimited=false} 时为 {@code null}
+     * @param quotaSource      这个额度数字<b>从哪来</b>：{@link #QUOTA_SOURCE_USER}
+     *                         （该用户的专属额度，管理员给他开过小灶）或
+     *                         {@link #QUOTA_SOURCE_GLOBAL}（全平台默认值）。
+     *                         没有额度数字可显示时（自建模型 / 运维关掉额度）为 {@code null}。
+     *                         前端据此在额度旁标一句「专属额度」，而不是把两者混成同一个数
      */
     @JsonInclude(JsonInclude.Include.ALWAYS)
     public record UsageView(
             String modelId, String modelName, String category, boolean hasApiKey, long tokensUsed,
-            Long quotaTokens, Long remainingTokens, boolean unlimited, String unlimitedReason
+            Long quotaTokens, Long remainingTokens, boolean unlimited, String unlimitedReason,
+            String quotaSource
     ) {
         /** 自建模型（{@code category='user'}）：自己填 base_url + Key，平台不限额 */
         public static final String REASON_USER_MODEL = "user_model";
@@ -268,6 +274,18 @@ public final class AgentDtos {
 
         /** 平台把 {@code free-token-quota} 配成负数（运维开关）：全平台不设额度 */
         public static final String REASON_BYOK = "byok";
+
+        /**
+         * 额度来自 {@code users.quota_limit}：这是<b>这个用户</b>的专属额度，
+         * 管理员在「用户管理 → 用户详情 → 额度」里给他设过。
+         */
+        public static final String QUOTA_SOURCE_USER = "user";
+
+        /**
+         * 额度来自 {@code app_settings.free-token-quota}：全平台默认值（默认 50 万），
+         * 这个用户在 {@code users.quota_limit} 上是 {@code NULL}。
+         */
+        public static final String QUOTA_SOURCE_GLOBAL = "global";
     }
 
     // ------------------------------------------------------------ 运行快照
@@ -293,6 +311,8 @@ public final class AgentDtos {
      *
      * @param startedAt      开始时间（ISO-8601）；从没跑过时为 {@code null}
      * @param elapsedSeconds 已经跑了多少秒（结束之后冻结在那个值，前端拿它显示「已 N 秒」）
+     * @param contextUsed    最近一次模型调用的 token 数（上下文占用）；{@code 0} = 这一轮还没报过。
+     *                       轮询接续那条路靠它把上下文指示刷到实时，不必等会话重载
      * @param phase          当前阶段，来自 {@code sink.status(...)} 的原文
      * @param tools          累积的工具事件；服务端每轮最多保留
      *                       {@code RunRegistry.ActiveRun.MAX_TOOLS} 条（超出丢最早的）
@@ -300,12 +320,12 @@ public final class AgentDtos {
      */
     @JsonInclude(JsonInclude.Include.ALWAYS)
     public record RunStateView(
-            boolean running, String startedAt, long elapsedSeconds, String phase,
+            boolean running, String startedAt, long elapsedSeconds, int contextUsed, String phase,
             String text, String thinking, List<ToolEventView> tools, String error
     ) {
         /** 这个会话从没跑过（也用于"结束快照已经过期"）：字段全空，{@code running=false} */
         public static RunStateView idle() {
-            return new RunStateView(false, null, 0L, null, "", "", List.of(), null);
+            return new RunStateView(false, null, 0L, 0, null, "", "", List.of(), null);
         }
     }
 

@@ -6,6 +6,7 @@ import com.loom.admin.dto.AdminDtos;
 import com.loom.admin.model.AdminAuditLog;
 import com.loom.admin.repository.AuditLogMapper;
 import com.loom.agent.model.ChatSession;
+import com.loom.agent.service.ModelUsageService;
 import com.loom.agent.service.SessionService;
 import com.loom.common.api.PageQuery;
 import com.loom.common.api.PageResult;
@@ -89,6 +90,14 @@ public class AdminService {
     private final AuditLogMapper audit;
     /** 建用户时的默认站点上限（{@code default-site-limit}）从这里读，不在代码里写死 */
     private final SettingsService settings;
+    /**
+     * token 额度：只用来读「这个用户已经用掉多少」。
+     *
+     * <p>额度的<b>取值链</b>（专属额度优先、否则全局默认）也在这个服务里
+     * （{@link ModelUsageService#quotaOf}），管理端不复制一份 —— 否则
+     * "界面上写的额度"和"真正拦人的额度"迟早会分叉。
+     */
+    private final ModelUsageService usage;
 
     public AdminService(
             UserService users,
@@ -98,7 +107,8 @@ public class AdminService {
             SessionService sessions,
             DeployService deploy,
             AuditLogMapper audit,
-            SettingsService settings
+            SettingsService settings,
+            ModelUsageService usage
     ) {
         this.users = users;
         this.userMapper = userMapper;
@@ -108,6 +118,7 @@ public class AdminService {
         this.deploy = deploy;
         this.audit = audit;
         this.settings = settings;
+        this.usage = usage;
     }
 
     // ------------------------------------------------------------ 概览
@@ -259,12 +270,13 @@ public class AdminService {
         log.info("[admin] {} 新建用户 {}（{}，站点上限 {}）",
                 actor.getNickname(), created.getEmail(), role.name(), siteLimit);
 
-        // 新用户必然没有站点与会话，不用为两个恒为 0 的数字再查两次库
-        return AdminDtos.AdminUserView.of(created, 0, 0);
+        // 新用户必然没有站点与会话，也不用为两个恒为 0 的数字再查两次库
+        return AdminDtos.AdminUserView.of(created, 0, 0, effectiveQuotaOf(created));
     }
 
     /**
-     * 改某个用户的账号参数：<b>站点数上限</b>、<b>昵称</b>（两个都是"不传就不改"）。
+     * 改某个用户的账号参数：<b>站点数上限</b>、<b>昵称</b>、<b>token 额度</b>
+     * （三样都是"不传就不改"）。
      *
      * <h3>为什么上限不能低于该用户当前的站点数</h3>
      * 上限是"还能不能再建"的判据（{@code SiteService#create} 里
@@ -273,23 +285,33 @@ public class AdminService {
      * 之后的每一次建站失败都得靠人去猜。与其造一个自相矛盾的状态，不如当场拒绝，
      * 并把<b>真实数字</b>告诉管理员（"该用户已有 5 个站点，上限不能低于它"）。
      *
+     * <h3>★ token 额度同理，而且它只是「额度来源」</h3>
+     * {@code quotaLimit} 写的是 {@code users.quota_limit}（这个用户每个平台模型的额度上限），
+     * <b>不是余额</b>：已用量一直在 {@code model_usage.tokens_used} 里累加，
+     * 剩余 = 额度 - 已用，随时推得出来。所以"加额度"就是改这一个数。
+     * 下限校验用的已用量是<b>该用户在平台模型上的最大用量</b>
+     * （{@link ModelUsageService#maxPlatformTokensUsed}）：只要有一个模型已经用超，
+     * 把额度设到它以下就是"一保存就超限"，和站点上限那个坑一模一样。
+     * {@code null} = 恢复"跟随全局默认"。
+     *
      * <h3>为什么连自己也能改</h3>
      * 改上限不会踢人下线、也不改变会话，没有"改自己会把自己锁在外面"的风险
      * （不像重置密码）。管理员也是用户，给自己加一个位置是正常需求 ——
      * 但要落审计：{@code UPDATE_USER} + {@code 站点上限 2 → 5}。
      *
      * <h3>审计记什么</h3>
-     * {@code reason} 由服务端拼成「站点上限 2 → 5」「昵称 林知夏 → 林」这种
-     * <b>"改前 → 改后"</b>形式（两项都有就用「，」连接）。不写管理员自由输入：
+     * {@code reason} 由服务端拼成「站点上限 2 → 5」「昵称 林知夏 → 林」
+     * 「额度 全局默认(500000) → 2,000,000」这种<b>"改前 → 改后"</b>形式
+     * （多项就用「，」连接）。不写管理员自由输入：
      * 这个动作没有"原因"可填，审计只需要回答"谁把什么从多少改成了多少"。
      *
-     * <p>写入走 {@link UserService#setSiteLimit}（只更一列）/ {@link UserService#updateProfile}
-     * （顺手同步 {@code initial} 首字母），不整行回写，避免覆盖并发下刚变的
+     * <p>写入走 {@link UserService#setSiteLimit} / {@link UserService#updateProfile} /
+     * {@link UserService#setQuotaLimit}（各自只更一列），不整行回写，避免覆盖并发下刚变的
      * {@code session_version}。
      *
-     * @param request 两个字段都可空；<b>都为空是 400</b>（一次什么都没改的"更新"没有意义）
+     * @param request 三个字段都可空；<b>一个都没传是 400</b>（一次什么都没改的"更新"没有意义）
      * @throws com.loom.common.api.BizException 目标不存在（404）/ 上限越界或低于已用（400）/
-     *                                           昵称为空（400）
+     *                                           额度越界或低于已用（400）/ 昵称为空（400）
      */
     @Transactional
     public AdminDtos.AdminUserView updateUser(
@@ -298,10 +320,13 @@ public class AdminService {
         User target = users.requireById(userId);
         Integer nextLimit = request.siteLimit();
         String nextNickname = trimToNull(request.nickname());
-        if (nextLimit == null && nextNickname == null) {
+        // 三态：没传 = 不改；传了 null = 恢复全局默认；传了数 = 设成它
+        boolean quotaGiven = request.hasQuotaLimit();
+        Long nextQuota = request.quotaLimitValue();
+        if (nextLimit == null && nextNickname == null && !quotaGiven) {
             throw new com.loom.common.api.BizException(
                     com.loom.common.api.ErrorCode.PARAM_INVALID,
-                    "请至少提供站点上限或昵称之一");
+                    "请至少提供站点上限、昵称、token 额度之一");
         }
 
         List<String> changes = new java.util.ArrayList<>();
@@ -326,6 +351,11 @@ public class AdminService {
             // 昵称不能为空：updateProfile 里也会再判一次（它同时更新 initial）
             users.updateProfile(target.getId(), nextNickname);
         }
+        if (quotaGiven) {
+            changes.add("额度 " + quotaLabel(target.getQuotaLimit())
+                    + " → " + quotaLabel(nextQuota));
+            applyQuotaLimit(target, nextQuota);
+        }
 
         User after = users.requireById(target.getId());
         record(actor, AdminAuditLog.ACTION_UPDATE_USER, TARGET_USER,
@@ -334,7 +364,134 @@ public class AdminService {
                 String.join("，", changes));
         return AdminDtos.AdminUserView.of(after,
                 siteService.countByOwner(after.getId()),
-                sessions.countByOwner(after.getId()));
+                sessions.countByOwner(after.getId()),
+                effectiveQuotaOf(after));
+    }
+
+    /**
+     * 在某个用户<b>当前有效额度</b>的基础上再加 {@code tokens}（管理员最常用的"再加 50 万"）。
+     *
+     * <h3>为什么从"当前有效额度"起步，而不是从 0 或从全局默认起步</h3>
+     * <ul>
+     *   <li>他已有专属额度 → 从专属值加（{@code 300,000 + 500,000 = 800,000}）；</li>
+     *   <li>他还没有专属额度（{@code quota_limit = NULL}）→ 从全局默认值加，
+     *       否则"加 50 万"会把他从"50 万默认"直接<b>降</b>成"50 万专属"，
+     *       看起来数字没变，实际把他从全局默认里摘了出来；</li>
+     *   <li>全局默认被运维配成负数（= 不限）→ 从 0 起步：负数加正数得到的是一个
+     *       比 0 还小的负数，写进 {@code quota_limit} 等于"给他开了个不限额度"，
+     *       而那正是运维关掉额度时想避免的事。这里取 {@code max(0, 当前值)}。</li>
+     * </ul>
+     *
+     * <p>结果写回 {@code users.quota_limit}（不是账本）：额度是上限，
+     * 已用量永远从 {@code model_usage} 推，两者互不干扰。
+     *
+     * <p>不做"不能低于已用量"的校验：加法只会让上限变大，天然满足下限。
+     *
+     * @param tokens 要加多少（&gt; 0）；加完不能超过 {@link AdminDtos#MAX_QUOTA_LIMIT}
+     * @param reason 可选说明，只进审计（{@code reason} 里以「：」接在数字后面）
+     * @throws com.loom.common.api.BizException 用户不存在（404）/ 数值非法（400）
+     */
+    @Transactional
+    public AdminDtos.AdminUserView grantQuota(
+            User actor, String userId, Long tokens, String reason
+    ) {
+        User target = users.requireById(userId);
+        if (tokens == null || tokens <= 0) {
+            throw new com.loom.common.api.BizException(
+                    com.loom.common.api.ErrorCode.PARAM_INVALID, "增加的 token 数必须大于 0");
+        }
+        long before = Math.max(0L, effectiveQuotaOf(target));
+        long next = before + tokens;
+        if (next > AdminDtos.MAX_QUOTA_LIMIT) {
+            throw new com.loom.common.api.BizException(
+                    com.loom.common.api.ErrorCode.PARAM_INVALID,
+                    "加完会是 " + formatTokens(next) + " tokens，超过单个用户上限 "
+                            + formatTokens(AdminDtos.MAX_QUOTA_LIMIT));
+        }
+
+        users.setQuotaLimit(target.getId(), next);
+        String note = "+" + formatTokens(tokens) + "（原 " + formatTokens(before)
+                + " → " + formatTokens(next) + "）";
+        String trimmedReason = trimToNull(reason);
+        if (trimmedReason != null) {
+            note = note + "：" + trimmedReason;
+        }
+        record(actor, AdminAuditLog.ACTION_GRANT_QUOTA, TARGET_USER,
+                target.getId(), target.getEmail(), note);
+        log.info("[admin] {} 给用户 {} 加了 {} tokens（{} → {}）", actor.getNickname(),
+                target.getEmail(), formatTokens(tokens), formatTokens(before), formatTokens(next));
+
+        User after = users.requireById(target.getId());
+        return AdminDtos.AdminUserView.of(after,
+                siteService.countByOwner(after.getId()),
+                sessions.countByOwner(after.getId()),
+                effectiveQuotaOf(after));
+    }
+
+    /**
+     * 把一次额度变更真正写进库，并守住"不能低于已用量"这条规则。
+     *
+     * <p>单独拎出来是因为 {@link #updateUser} 里它要读 {@code model_usage}
+     * （用户模块不能反向依赖 agent 模块，见 {@link UserService#setQuotaLimit} 的说明）。
+     *
+     * @param nextQuota {@code null} = 恢复全局默认（清空 {@code users.quota_limit}）
+     */
+    private void applyQuotaLimit(User target, Long nextQuota) {
+        if (nextQuota == null) {
+            users.setQuotaLimit(target.getId(), null);
+            return;
+        }
+        if (nextQuota < 0 || nextQuota > AdminDtos.MAX_QUOTA_LIMIT) {
+            throw new com.loom.common.api.BizException(
+                    com.loom.common.api.ErrorCode.PARAM_INVALID,
+                    "token 额度需在 0-" + formatTokens(AdminDtos.MAX_QUOTA_LIMIT) + " 之间");
+        }
+        long used = usage.maxPlatformTokensUsed(target.getId());
+        if (nextQuota < used) {
+            throw new com.loom.common.api.BizException(
+                    com.loom.common.api.ErrorCode.PARAM_INVALID,
+                    "该用户已用 " + formatTokens(used) + " tokens，额度不能低于它");
+        }
+        users.setQuotaLimit(target.getId(), nextQuota);
+    }
+
+    /**
+     * 全平台<b>默认</b>额度（{@code app_settings.free-token-quota}，默认 50 万，负数 = 不限）。
+     *
+     * <p>它只是<b>没有专属额度时</b>的兜底值。要"这个用户此刻真正生效的额度"请用
+     * {@link #effectiveQuotaOf} —— 两者在开过小灶的用户身上不是同一个数，
+     * 混用会写出"界面上写着 200 万，审计里却记成 50 万"这种自相矛盾的记录。
+     */
+    private long globalQuotaLimit() {
+        return settings.longValue(AppSetting.FREE_TOKEN_QUOTA);
+    }
+
+    /**
+     * 这个用户此刻的<b>有效额度</b>：专属值优先，否则全局默认。
+     *
+     * <p>取值链只有一份实现（{@link ModelUsageService#quotaOf(User)}），管理端不复制 ——
+     * 否则"界面上写的额度"和"真正拦人的额度"迟早会分叉。这里传的是<b>手里已有的用户行</b>，
+     * 所以列表页不会为每一行多发一条查询。
+     */
+    private long effectiveQuotaOf(User user) {
+        return usage.quotaOf(user).limit();
+    }
+
+    /**
+     * 审计与界面上显示用的额度写法。
+     *
+     * <p>{@code null} 写成 {@code 全局默认(500000)} 而不是 {@code null} 或者 {@code —}：
+     * 事后看审计的人要能立刻知道"当时默认值是多少"，否则 {@code NULL} 就是一句空话。
+     */
+    private String quotaLabel(Long quotaLimit) {
+        return quotaLimit == null
+                ? "全局默认(" + globalQuotaLimit() + ")"
+                : formatTokens(quotaLimit);
+    }
+
+    /** 千分位：{@code 1000000 → 1,000,000}。审计与界面都用它，避免两边格式不一致 */
+    static String formatTokens(long tokens) {
+        return String.format(java.util.Locale.ROOT, "%,d", tokens);
     }
 
     // ------------------------------------------------------------ 某个用户的详情（站点 / 会话）
@@ -479,7 +636,9 @@ public class AdminService {
                         .orderByAsc(User::getId));
         return query.result(page, user -> AdminDtos.AdminUserView.of(user,
                 siteService.countByOwner(user.getId()),
-                sessions.countByOwner(user.getId())));
+                sessions.countByOwner(user.getId()),
+                // 列表里那一列「有效额度」：开过小灶的显示专属值，其余回落全局默认
+                effectiveQuotaOf(user)));
     }
 
     /** 审计记录：<b>分页</b>，最新的在前 */

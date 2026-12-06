@@ -56,9 +56,27 @@ public final class UserDtos {
     ) {
     }
 
+    /**
+     * 用户改<b>自己</b>的基本信息（{@code PATCH /api/users/me}）。
+     *
+     * <h3>★ 这里刻意只有昵称一个字段</h3>
+     * 邮箱 / 角色 / 站点上限 / token 额度 / 封禁状态都是<b>管理员权限</b>，
+     * 由各自的接口维护（{@code PATCH /api/admin/users/{id}} 等）。这个请求体里
+     * <b>没有</b>它们的字段，所以"用户给自己加管理员"在类型层面就不可能 ——
+     * 不是靠某一行校验挡住的。
+     *
+     * <p>请求体里多出来的键（例如 {@code {"nickname":"阿萝","role":"ADMIN"}}）走 Jackson
+     * 的默认策略：<b>静默忽略</b>（Spring Boot 关闭了
+     * {@code FAIL_ON_UNKNOWN_PROPERTIES}）。也就是说这个接口<b>不会因为</b>
+     * 多传一个 {@code role} 就 400 —— 它只是不被采纳。要改那些字段请用管理端接口。
+     *
+     * @param nickname 昵称 / 显示名：1-40 字，服务层会去掉首尾空格并拒绝全空白
+     *                 （{@code name} 作为旧字段名继续被接受，见 {@link JsonAlias}）
+     */
     public record UpdateProfileRequest(
             @JsonAlias("name")
-            @NotBlank(message = "昵称不能为空") @Size(max = 40, message = "昵称最长 40 字") String nickname
+            @NotBlank(message = "昵称不能为空")
+            @Size(max = UserService.MAX_NICKNAME_LENGTH, message = "昵称最长 40 字") String nickname
     ) {
     }
 
@@ -84,6 +102,8 @@ public final class UserDtos {
      * @param nickname 昵称 / 显示名（可改）
      * @param username 账号标识，<b>可空、不是唯一键</b>，仅供展示（例如卡片署名）；
      *                 登录永远只认 {@code email}
+     * @param createdAt 注册时间（UTC 的 ISO-8601）；设置页的「个人资料」用它显示"什么时候来的"。
+     *                  老响应里没有这个字段时前端显示「—」，不编一个时间出来
      */
     public record UserView(
             String id,
@@ -93,7 +113,8 @@ public final class UserDtos {
             String initial,
             String role,
             int siteLimit,
-            boolean suspended
+            boolean suspended,
+            String createdAt
     ) {
     }
 

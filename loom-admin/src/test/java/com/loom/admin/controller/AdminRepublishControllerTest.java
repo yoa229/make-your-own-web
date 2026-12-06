@@ -177,7 +177,7 @@ class AdminRepublishControllerTest {
         private final List<String> rejected = new java.util.ArrayList<>();
 
         RecordingAdmin() {
-            super(null, null, null, null, null, null, null, null);
+            super(null, null, null, null, null, null, null, null, null);
         }
 
         @Override

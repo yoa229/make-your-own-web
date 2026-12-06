@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.nio.file.Path;
 import java.util.Locale;
+import java.util.function.IntConsumer;
 
 /**
  * 把 harness 的一行输出翻译成前端事件。
@@ -13,8 +14,10 @@ import java.util.Locale;
  * harness 的输出格式各不相同，但前端只认三种东西：状态、工具卡片、正文增量。
  * 这里做的是<b>尽力而为</b>的解析：
  * <ul>
- *   <li>能认出 {@code claude --output-format stream-json} 的行 → 拆成 thinking / text / tool_use；</li>
- *   <li>认不出的 JSON（例如 {@code {"type":"result"}}）→ 只取用量；</li>
+ *   <li>能认出 {@code claude --output-format stream-json} 的行 → 拆成
+ *       thinking / text / tool_use，<b>每条 assistant 消息各报一次 usage</b>；</li>
+ *   <li>认不出的 JSON（例如 {@code {"type":"result"}}）→ 只取用量（整轮的累计值，
+ *       作为"没有逐轮 usage"时的兜底）；</li>
  *   <li>压根不是 JSON 的行 → 原样当正文推给前端（"让它自己说话"），
  *       否则用户只会看到一条沉默的进度条，无法判断它是不是卡住了。</li>
  * </ul>
@@ -49,7 +52,28 @@ final class HarnessOutputParser {
 
         void tool(String kind, String title, String detail);
 
+        /**
+         * <b>一次模型调用</b>的用量：{@code assistant} 消息里的 {@code message.usage}。
+         *
+         * <p>claude 的 stream-json 里每个 turn 都是一条 {@code assistant} 消息，各自带着
+         * 自己的 usage —— 这是"上下文现在多大"的<b>实时</b>来源，一轮跑下来会回调很多次。
+         * 实现方按"这一次调用"对待它（后一次覆盖前一次），不要在这里累加。
+         */
         void usage(int totalTokens);
+
+        /**
+         * 整轮运行的用量：{@code result} 行里的 {@code usage}。
+         *
+         * <p>它只在<b>一次逐轮 usage 都没拿到</b>时才该被采纳：claude 的 {@code result}
+         * 给的是整轮所有 turn 的<b>总和</b>，拿它当"最近一次调用的上下文"会大出一截。
+         * 它真正的用途是兜底 —— {@code dsh} 这类输出里没有逐轮 usage，
+         * 结尾这一次就是唯一能拿到的真实数字。
+         *
+         * <p>默认实现并入 {@link #usage}：不区分两者的实现（例如测试里的记录器）行为不变。
+         */
+        default void runUsage(int totalTokens) {
+            usage(totalTokens);
+        }
     }
 
     void line(String raw, Listener listener) {
@@ -73,7 +97,7 @@ final class HarnessOutputParser {
         }
         String type = node.path("type").asText("");
         switch (type) {
-            case "assistant" -> assistant(node.path("message").path("content"), listener);
+            case "assistant" -> assistant(node.path("message"), listener);
             case "result" -> result(node, listener);
             default -> {
                 // system / user / stream_event …… 都不需要给用户看
@@ -81,7 +105,12 @@ final class HarnessOutputParser {
         }
     }
 
-    private void assistant(JsonNode content, Listener listener) {
+    /** 一条 assistant 消息：正文 / 思考 / 工具块，外加它自己那一次的 usage */
+    private void assistant(JsonNode message, Listener listener) {
+        // ★ 每个 turn 报一次用量 —— 不能攒到结尾（见 Listener#usage）
+        usage(message.path("usage"), listener::usage);
+
+        JsonNode content = message.path("content");
         if (!content.isArray()) {
             return;
         }
@@ -153,11 +182,31 @@ final class HarnessOutputParser {
     }
 
     private void result(JsonNode node, Listener listener) {
-        long input = node.path("usage").path("input_tokens").asLong(0);
-        long output = node.path("usage").path("output_tokens").asLong(0);
-        long total = input + output;
+        // 整轮的总用量：只是兜底，别覆盖逐轮拿到的"最近一次调用"
+        usage(node.path("usage"), listener::runUsage);
+    }
+
+    /**
+     * 从一个 usage 节点算出"这一次调用"的 token 数。
+     *
+     * <p>为什么要加 {@code cache_*} 两项：Anthropic 把命中缓存的提示词单列在
+     * {@code cache_creation_input_tokens} / {@code cache_read_input_tokens} 里，
+     * 它们同样是<b>这一次塞进模型</b>的内容。只算 {@code input_tokens} 会低估一个数量级
+     * —— 带缓存的 prompt 绝大部分落在 {@code cache_read} 上。
+     *
+     * <p>拿不到（字段不存在 / 全 0 / 大到装不进 int）就<b>什么都不回调</b>：
+     * 宁可让界面停在上一轮的真实值，也不要报一个编出来的 0。
+     */
+    private static void usage(JsonNode usage, IntConsumer emit) {
+        if (usage == null || usage.isMissingNode()) {
+            return;
+        }
+        long total = usage.path("input_tokens").asLong(0)
+                + usage.path("output_tokens").asLong(0)
+                + usage.path("cache_creation_input_tokens").asLong(0)
+                + usage.path("cache_read_input_tokens").asLong(0);
         if (total > 0 && total <= Integer.MAX_VALUE) {
-            listener.usage((int) total);
+            emit.accept((int) total);
         }
     }
 

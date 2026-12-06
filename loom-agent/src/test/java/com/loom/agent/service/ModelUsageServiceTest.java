@@ -9,6 +9,10 @@ import com.loom.common.api.BizException;
 import com.loom.common.api.ErrorCode;
 import com.loom.common.settings.AppSetting;
 import com.loom.common.settings.SettingsService;
+import com.loom.user.model.Role;
+import com.loom.user.model.User;
+import com.loom.user.repository.UserMapper;
+import com.loom.user.service.UserService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -63,6 +67,12 @@ class ModelUsageServiceTest {
 
     @Autowired
     private SettingsService settings;
+
+    @Autowired
+    private UserService userService;
+
+    @Autowired
+    private UserMapper userMapper;
 
     @BeforeEach
     void useSmallQuota() {
@@ -327,6 +337,95 @@ class ModelUsageServiceTest {
 
         assertThat(view.tokensUsed()).isEqualTo(1200);
         assertThat(view.remainingTokens()).isZero();
+    }
+
+    // ------------------------------------------------------------ 额度覆盖（users.quota_limit）
+
+    /**
+     * 管理员给单个用户"开小灶"：{@code users.quota_limit} 一旦有值，
+     * 就<b>完全接管</b>这个用户的额度，全局默认值对他就失效了。
+     *
+     * <p>这是任务的核心断言：额度来自用户行而不是又被抄一份到别处，
+     * 所以"加额度"只需要改一个数字，已用量与扣减口径一个字节都不动。
+     */
+    @Test
+    @DisplayName("★ 专属额度覆盖全局默认：全局 1000 不够，他自己的 3000 够")
+    void userQuotaLimitOverridesGlobal() {
+        User somebody = userService.create("quota1@loom.local", "loom123456", "开小灶的人", Role.USER, 2);
+        userService.setQuotaLimit(somebody.getId(), 3000L);
+
+        // 已经用掉 2500：超过全局默认（1000），但在专属额度（3000）之内
+        usage.addTokens(somebody.getId(), PLATFORM_MODEL, 2500);
+
+        usage.ensureQuota(somebody.getId(), platformModel(), 400);
+        assertThatThrownBy(() -> usage.ensureQuota(somebody.getId(), platformModel(), 600))
+                .isInstanceOf(BizException.class)
+                .hasMessageContaining("3000 tokens")
+                .extracting(e -> ((BizException) e).errorCode())
+                .isEqualTo(ErrorCode.FREE_QUOTA_EXHAUSTED);
+
+        AgentDtos.UsageView view =
+                usage.viewsFor(somebody.getId(), List.of(platformModel())).get(0);
+        assertThat(view.quotaTokens()).isEqualTo(3000);
+        assertThat(view.remainingTokens()).isEqualTo(500);
+        // 前端要能标出"这是给你的专属额度"
+        assertThat(view.quotaSource()).isEqualTo(AgentDtos.UsageView.QUOTA_SOURCE_USER);
+        assertThat(usage.quotaOf(somebody.getId()).source())
+                .isEqualTo(AgentDtos.UsageView.QUOTA_SOURCE_USER);
+    }
+
+    @Test
+    @DisplayName("★ 额度为 NULL 时回落到全局默认：数字与来源都对得上")
+    void nullQuotaLimitFallsBackToGlobal() {
+        User somebody = userService.create("quota2@loom.local", "loom123456", "普通用户", Role.USER, 2);
+        // 新建用户没有任何覆盖值
+        assertThat(userMapper.selectById(somebody.getId()).getQuotaLimit()).isNull();
+
+        usage.addTokens(somebody.getId(), PLATFORM_MODEL, 1000);
+        assertThatThrownBy(() -> usage.ensureQuota(somebody.getId(), platformModel(), 1))
+                .isInstanceOf(BizException.class)
+                .hasMessageContaining("1000 tokens");
+
+        AgentDtos.UsageView view =
+                usage.viewsFor(somebody.getId(), List.of(platformModel())).get(0);
+        assertThat(view.quotaTokens()).isEqualTo(1000);
+        assertThat(view.quotaSource()).isEqualTo(AgentDtos.UsageView.QUOTA_SOURCE_GLOBAL);
+
+        // 用户不存在（或已删除）时同样按全局默认：一次 selectById 落空不该把人拦住
+        assertThat(usage.quotaOf("u_不存在").source())
+                .isEqualTo(AgentDtos.UsageView.QUOTA_SOURCE_GLOBAL);
+    }
+
+    @Test
+    @DisplayName("★ 专属额度为 0：一个 token 都不给（0 是合法值，不是「没设」）")
+    void zeroQuotaLimitMeansNothingFree() {
+        User somebody = userService.create("quota0@loom.local", "loom123456", "零额度", Role.USER, 2);
+        userService.setQuotaLimit(somebody.getId(), 0L);
+
+        // 已用 0 + 预计 0 ≤ 0：只判断"是否已经用完"时仍然放行（不会因为边界误伤）
+        usage.ensureQuota(somebody.getId(), platformModel(), 0);
+        assertThatThrownBy(() -> usage.ensureQuota(somebody.getId(), platformModel(), 1))
+                .isInstanceOf(BizException.class)
+                .hasMessageContaining("0 tokens");
+
+        AgentDtos.UsageView view =
+                usage.viewsFor(somebody.getId(), List.of(platformModel())).get(0);
+        assertThat(view.quotaTokens()).isZero();
+        assertThat(view.remainingTokens()).isZero();
+        assertThat(view.quotaSource()).isEqualTo(AgentDtos.UsageView.QUOTA_SOURCE_USER);
+    }
+
+    @Test
+    @DisplayName("★ 别的用户拿到专属额度，不会顺带把我的额度也改掉")
+    void userQuotaLimitIsPerUser() {
+        User generous = userService.create("quota3@loom.local", "loom123456", "额度多的人", Role.USER, 2);
+        User normal = userService.create("quota4@loom.local", "loom123456", "额度少的人", Role.USER, 2);
+        userService.setQuotaLimit(generous.getId(), 3000L);
+
+        assertThat(usage.quotaOf(generous.getId()).limit()).isEqualTo(3000);
+        assertThat(usage.quotaOf(normal.getId()).limit()).isEqualTo(1000);
+        assertThat(usage.quotaOf(normal.getId()).source())
+                .isEqualTo(AgentDtos.UsageView.QUOTA_SOURCE_GLOBAL);
     }
 
     // ------------------------------------------------------------ 辅助

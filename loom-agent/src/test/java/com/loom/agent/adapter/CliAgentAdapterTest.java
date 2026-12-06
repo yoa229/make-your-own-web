@@ -196,6 +196,64 @@ class CliAgentAdapterTest {
         assertThat(publicDir.toFile().list()).isEmpty();
     }
 
+    @Test
+    @DisplayName("★ 每条 assistant 消息的 usage 都报一次；result 的累计值不覆盖它")
+    void reportsUsagePerAssistantTurn() throws IOException {
+        // claude 的真实形状：每个 turn 一条 assistant（各带自己的 usage），
+        // 结尾一条 result（整轮累加）。上下文要的是"最近一次调用有多大"，
+        // 拿 result 的总和会大出一大截 —— 逐轮拿到过就不该再采纳它。
+        String turn1 = "{\"type\":\"assistant\",\"message\":{\"content\":"
+                + "[{\"type\":\"text\",\"text\":\"first turn\"}],"
+                + "\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":3000,\"output_tokens\":110}}}";
+        String turn2 = "{\"type\":\"assistant\",\"message\":{\"content\":"
+                + "[{\"type\":\"text\",\"text\":\"second turn\"}],"
+                + "\"usage\":{\"input_tokens\":20,\"cache_read_input_tokens\":3200,\"output_tokens\":180}}}";
+        String result = "{\"type\":\"result\",\"subtype\":\"success\","
+                + "\"usage\":{\"input_tokens\":30,\"output_tokens\":290}}";
+
+        Path script = fakeHarness("usage-stream",
+                "@echo off\r\n"
+                        + "echo " + turn1 + "\r\n"
+                        + "echo " + turn2 + "\r\n"
+                        + "echo " + result + "\r\n"
+                        + "exit /b 0\r\n",
+                "#!/bin/sh\n"
+                        + "echo '" + turn1 + "'\n"
+                        + "echo '" + turn2 + "'\n"
+                        + "echo '" + result + "'\n");
+
+        Sink sink = new Sink();
+        adapter.run(context(script, "聊聊"), sink);
+
+        assertThat(sink.usages)
+                .as("两个 turn 各报一次（3120 = 10 + 3000 + 110，3400 = 20 + 3200 + 180）；"
+                        + "result 的 320 是整轮累计，不该出现在这里")
+                .containsExactly(3_120, 3_400);
+    }
+
+    @Test
+    @DisplayName("★ 输出里没有逐轮 usage（dsh 这类）→ 退回结尾的 result 那一次，不报错")
+    void fallsBackToResultUsageWhenNoPerTurnUsage() throws IOException {
+        String result = "{\"type\":\"result\",\"subtype\":\"success\","
+                + "\"usage\":{\"input_tokens\":1200,\"output_tokens\":300}}";
+
+        Path script = fakeHarness("result-only",
+                "@echo off\r\n"
+                        + "> index.html echo fallback\r\n"
+                        + "echo " + result + "\r\n"
+                        + "exit /b 0\r\n",
+                "#!/bin/sh\n"
+                        + "echo fallback > index.html\n"
+                        + "echo '" + result + "'\n");
+
+        Sink sink = new Sink();
+        adapter.run(context(script, "改一下"), sink);
+
+        assertThat(sink.usages)
+                .as("兜底通道：至少让上下文拿到一个真实数字，而不是一直是 0")
+                .containsExactly(1_500);
+    }
+
     // ------------------------------------------------------------ 运行环境（DSH_HOME / 可执行提示）
 
     @Test
@@ -615,6 +673,8 @@ class CliAgentAdapterTest {
         private final List<ToolEvent> tools = new ArrayList<>();
         private final List<String> deltas = new ArrayList<>();
         private final List<String> thoughts = new ArrayList<>();
+        /** 每一次 {@code usage(...)} 的原始值（后一次是"最近一次调用"，不是累加） */
+        private final List<Integer> usages = new ArrayList<>();
 
         @Override
         public void status(String message) {
@@ -634,6 +694,11 @@ class CliAgentAdapterTest {
         @Override
         public void thinking(String text) {
             thoughts.add(text);
+        }
+
+        @Override
+        public void usage(int totalTokens) {
+            usages.add(totalTokens);
         }
     }
 }

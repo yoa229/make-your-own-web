@@ -1179,3 +1179,66 @@ h1, h2, h3, h4, p { margin: 0; }
     transform: translateY(-50%) translateX(0);
   }
 }
+
+/* ---------- 对话区「↓ 有新内容 / 回到底部」浮动按钮 ----------
+   只在用户往上翻走之后出现（判定见 StudioView 的 stickToBottom）。
+   按钮不放在滚动内容里，而是挂在一个零高度的定位锚点上：
+   锚点夹在 `.chat-scroll` 和 `.composer` 之间，按钮相对它绝对定位，
+   于是翻看旧内容时它浮在对话区底部，且出现 / 消失都不改变对话区高度。
+   `.chat-scroll` / `.chat-panel` 的既有规则一条都没改，视觉沿用 `.btn.ghost.sm`。 */
+.chat-jump-anchor {
+  position: relative;
+  height: 0;
+  flex: 0 0 0;
+}
+.btn.scroll-to-bottom {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 8px;
+  /* 不用 transform 居中：.btn:hover 已经占了 transform，两者叠加会把按钮甩到左边 */
+  width: max-content;
+  margin: 0 auto;
+  z-index: 3;
+  background: var(--paper-2);
+  box-shadow: 0 8px 22px rgba(21, 23, 19, .16);
+}
+/* 未读数：新到的工具事件条数（没有就不渲染这个 span） */
+.scroll-to-bottom-count {
+  min-width: 17px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--moss);
+  color: var(--paper);
+  font-family: var(--mono);
+  font-size: 9px;
+  line-height: 17px;
+  text-align: center;
+}
+
+/* ---------- 铸造台：composer 右侧那颗按钮的「停止」态 ----------
+   同一颗按钮、同一个位置、同一个尺寸（宽高沿用上面的 .send-button），只换状态：
+   空闲 = 发送（深墨底）→ 运行中 = 停止（珊瑚红底）。
+   运行中它**必须可点** —— 禁用只发生在「已请求停止、正在清理进程」那一小段，
+   否则用户就又找不到停止入口了（这正是这次要修的问题）。 */
+.send-button.is-stop {
+  background: var(--coral);
+  color: var(--paper-2);
+}
+.send-button.is-stop:hover:not(:disabled) {
+  background: #d9472b;
+}
+.send-button.is-stop:disabled { opacity: .55; }
+
+/* composer 里"正在跑、可以停"的一句话：跟在按钮下面，不占对话区 */
+.composer-running { margin: 6px 0 0; }
+
+/* 上下文那一格的第二行：累计额度。与上下文（最近一次调用的 token）
+   是两个不同的量，所以分成两行、字号更小、颜色更淡，永远不合并成一个数 */
+.session-context .context-quota {
+  display: block;
+  margin-top: 2px;
+  color: var(--muted-2);
+}
+

@@ -19,6 +19,10 @@ export type SiteStatus = "DRAFT" | "READY" | "PUBLISHED" | "BLOCKED" | "DELETED"
  *
  * <p>两个容易搞混的字段：`nickname` 是显示名（例如「林知夏」），
  * `username` 是账号标识（例如「lin」，可能为 `null`）。
+ *
+ * <p>★ 这个接口**只能读**。唯一能自己改的是 `nickname`
+ * （`PATCH /api/users/me`，见 `app.updateProfile`）；邮箱 / 角色 / 站点上限 /
+ * token 额度 / 封禁状态都属于管理员权限，用户端没有入口，后端也会忽略多传的键。
  */
 export interface User {
   id: string;
@@ -31,6 +35,11 @@ export interface User {
   role: "USER" | "ADMIN";
   siteLimit: number;
   suspended: boolean;
+  /**
+   * 注册时间（ISO-8601，UTC）。设置页的「个人资料」用它显示"什么时候来的"。
+   * 老后端没有这个字段时为 `null`，界面显示「—」，不编一个时间出来。
+   */
+  createdAt?: string | null;
 }
 
 /**
@@ -263,6 +272,12 @@ export interface ProtocolDetail {
  * <p>平台模型即使一次都没跑过也会返回一行（`tokensUsed === 0`），
  * 否则「平台还有多少免费额度」在界面上永远看不见。
  *
+ * <p>★ `quotaSource` 说明那个额度数字**从哪来**：
+ * - `user` —— 管理员给**你**单独设的专属额度（`users.quota_limit`）。
+ *   界面要标一句「专属额度」，不能把它说成"平台默认"；
+ * - `global` —— 全平台默认值（设置项 `free-token-quota`，默认 50 万）；
+ * - `null` —— 这一行没有额度数字可显示（我的模型 / 平台把额度关了）。
+ *
  * <p>前端只做展示：额度判定与拒绝（`FREE_QUOTA_EXHAUSTED`）都在后端。
  */
 export interface ModelUsage {
@@ -287,6 +302,11 @@ export interface ModelUsage {
   unlimited: boolean;
   /** `user_model` / `model_owner` / `byok`；`unlimited === false` 时为 `null` */
   unlimitedReason: string | null;
+  /**
+   * 额度来源：`user` = 给你的专属额度；`global` = 全平台默认值；
+   * `null` = 这一行没有额度数字（我的模型 / 平台关掉了额度）。
+   */
+  quotaSource: "user" | "global" | null;
 }
 
 /**
@@ -479,6 +499,13 @@ export interface RunState {
   startedAt: string | null;
   /** 已经跑了多少秒（结束之后冻结在那个值） */
   elapsedSeconds: number;
+  /**
+   * 最近一次模型调用的 token 数（= 上下文占用）；0 = 这一轮还没报过。
+   *
+   * <p>轮询接续那条路靠它把上下文指示刷到实时 —— 那条路上没有 SSE，
+   * 也就收不到 `usage` 事件。
+   */
+  contextUsed: number;
   /** 当前阶段，例如「harness 正在处理 styles.css」 */
   phase: string | null;
   /** 累积的正文（`delta` 拼起来的） */
@@ -499,7 +526,15 @@ export interface Session {
   modelId: string;
   systemPrompt: string;
   status: string;
+  /** 这个会话累计用掉的 token（额度口径，一直往上加） */
   tokens: number;
+  /**
+   * 上下文占用：**最近一次模型调用的真实 token 数**（输入 + 输出）。
+   *
+   * <p>它<b>不是</b>百分比：要显示占用率就和当前模型的 `contextWindow` 相除
+   * （模型没填窗口时只显示绝对值）。跟 {@link tokens} 是两个完全不同的量 ——
+   * 一个是"现在占了多少上下文"，一个是"这个会话一共花了多少额度"。
+   */
   contextUsed: number;
   createdAt: string;
   updatedAt: string;
@@ -632,20 +667,54 @@ export interface AdminUser {
   siteLimit: number;
   sessionCount: number;
   createdAt: string;
+  /**
+   * token 额度**覆盖值**（`users.quota_limit`）：
+   * `null` = 该用户跟着全局默认走，数字 = 管理员给他开过小灶。
+   *
+   * <p>注意后端全局是 `spring.jackson.default-property-inclusion: non_null`，
+   * 所以 `null` 时这个键可能**整个不出现** —— 判"有没有专属额度"用 `== null`，
+   * 不要用 `!('quotaLimit' in u)`。
+   */
+  quotaLimit?: number | null;
+  /**
+   * 解析后的实际生效额度（专属值，或全平台的默认值）。列表/详情直接显示它；
+   * 负数表示全平台不限额度（运维开关）。
+   */
+  effectiveQuotaLimit: number;
 }
 
 /**
  * 改某个用户的账号参数（`PATCH /api/admin/users/{id}`）的请求体。
  *
  * <p>**每一项都是「不传 = 不改」**：只传 `siteLimit` 就只动上限，只传 `nickname`
- * 就只动昵称，两个都不传后端会回 400（一次什么都没改的"更新"没有意义）。
+ * 就只动昵称。一个都不传后端会回 400（一次什么都没改的"更新"没有意义）。
  *
  * <p>`siteLimit` 的规则由后端强制：0-1000 的整数，且**不能小于该用户当前的站点数**
  * （否则界面上会出现「已用 5 / 上限 2」这种自相矛盾的状态）。
+ *
+ * <p>★ `quotaLimit` 是**三态**，前端只有两种情况会用到"显式 null"：
+ * - 不传（`undefined`）→ 不改额度：只改昵称/上限时千万别顺手带上它；
+ * - `null` → 恢复"跟随全局默认"（清掉专属额度）；
+ * - 数字 → 设成它（0-100000000，且不能小于他已用掉的 token）。
  */
 export interface AdminUserUpdate {
   siteLimit?: number;
   nickname?: string;
+  quotaLimit?: number | null;
+}
+
+/**
+ * 给某个用户**加**额度（`POST /api/admin/users/{id}/quota/grant`）的请求体。
+ *
+ * <p>语义是"在他当前有效额度上再加 N"，不是"设成 N"：
+ * 他还没有专属额度时从全平台默认值起步，已经有了就从专属值叠加。
+ * 这是管理员最常用的操作（"再给他加 50 万"），不需要先读一次当前值。
+ */
+export interface AdminQuotaGrant {
+  /** 要加多少（&gt; 0，且加完不能超过 1 亿） */
+  tokens: number;
+  /** 可选说明，只进审计 */
+  reason?: string;
 }
 
 /**
@@ -875,6 +944,15 @@ export interface StreamHandlers {
    * 它**只用于展示**（默认折叠的"思考过程"），不是正文 —— 别拼进对话内容。
    */
   onThinking?: (text: string) => void;
+  /**
+   * 模型用量（SSE 事件 `usage`，payload `{tokens}`）。
+   *
+   * <p>`tokens` 是**这一次模型调用**的输入 + 输出 token 数（不是累计值）——
+   * agent 每循环一次就推一条，所以它同时是**上下文占用的实时值**。
+   * 拿它和当前模型的 `contextWindow` 相除就是占用率；别往会话的 `tokens` 上累加，
+   * 那是额度账本，后端自己会算。
+   */
+  onUsage?: (tokens: number) => void;
   /** done 的 payload 是 `{site?, sessionId}`，site 不一定存在 */
   onDone?: (site: Site | undefined, sessionId: string) => void;
   /**

@@ -157,11 +157,16 @@ async function submit() {
       body: JSON.stringify({ ...form, idea: idea.value })
     });
     created.value = res.site;
-    createdSessionId.value = res.sessionId ?? res.site.mainSessionId ?? "";
+    const sessionId = res.sessionId ?? res.site.mainSessionId ?? "";
+    createdSessionId.value = sessionId;
     step.value = 3;
-    sessionStorage.setItem(`loom.autostart.${createdSessionId.value}`, idea.value);
+    // 没拿到会话 id 时不往里塞一个空 key：那只会让铸造台读到一个空的"自动开始"
+    if (sessionId) sessionStorage.setItem(`loom.autostart.${sessionId}`, idea.value);
     await app.refresh();
     emit("created", res.site);
+    // 建站成功就直接送进铸造台：用户刚按下的是「开始造站」，AI 这一刻已经在干活了。
+    // 停在原地再让他自己点一次「进入铸造台」，看到的只是又一步空操作。
+    enterStudio(sessionId);
   } catch (e) {
     error.value = e instanceof ApiError ? e.message : "创建失败，请稍后再试";
   } finally {
@@ -169,11 +174,35 @@ async function submit() {
   }
 }
 
-function goStudio() {
-  const sessionId = createdSessionId.value || created.value?.mainSessionId;
-  if (!sessionId) return;
+/**
+ * 进这台站点对应的铸造台。
+ *
+ * <p>路由是 `/studio/:id`（见 `router.ts`），参数就是**会话 id** —— 铸造台自己按它加载会话，
+ * 所以拿到 `sessionId` 就能直接跳，不用等会话就绪、也不该用 `setTimeout` 硬等。
+ *
+ * <p>拿不到 id 就不跳，也不静默：提示一句并留在成功页，那里还能走「我的站点」。
+ */
+function enterStudio(sessionId: string) {
+  if (!sessionId) {
+    app.notify("站点已创建，但没拿到会话地址，无法自动进入铸造台。请到「我的站点」里点进去。", "error");
+    return;
+  }
   emit("close");
-  router.push(`/studio/${sessionId}`);
+  void router.push(`/studio/${sessionId}`).catch(() => {
+    app.notify("自动进入铸造台失败，请到「我的站点」里点进去。", "error");
+  });
+}
+
+/** 成功页上那个「进入铸造台」按钮：自动跳转失败时的手动出口 */
+function goStudio() {
+  const sessionId = createdSessionId.value || created.value?.mainSessionId || "";
+  if (!sessionId) {
+    // 连会话 id 都没有：送去「我的站点」，那儿能点进刚建的这个站
+    emit("close");
+    void router.push("/sites");
+    return;
+  }
+  enterStudio(sessionId);
 }
 </script>
 

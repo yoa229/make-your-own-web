@@ -4,6 +4,7 @@ import com.loom.common.api.ApiResponse;
 import com.loom.common.api.ErrorCode;
 import com.loom.user.dto.UserDtos;
 import com.loom.user.service.AuthService;
+import com.loom.user.service.UserService;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
@@ -32,9 +33,11 @@ import java.util.Map;
 public class AuthController {
 
     private final AuthService authService;
+    private final UserService userService;
 
-    public AuthController(AuthService authService) {
+    public AuthController(AuthService authService, UserService userService) {
         this.authService = authService;
+        this.userService = userService;
     }
 
     /** 前端在首个写请求前调用，拿到 CSRF token 后放进 X-XSRF-TOKEN */
@@ -47,10 +50,9 @@ public class AuthController {
     @GetMapping("/me")
     public ResponseEntity<ApiResponse<UserDtos.UserView>> me() {
         return authService.current()
-                .map(user -> ResponseEntity.ok(ApiResponse.ok(
-                        new UserDtos.UserView(user.getId(), user.getEmail(), user.getNickname(),
-                                user.getUsername(), user.getInitial(), user.getRole().name(),
-                                user.getSiteLimit(), user.isSuspended()))))
+                // 投影只在 UserService#toView 里有一份：以前这里手抄了一遍 record 构造，
+                // 加一个字段（例如 createdAt）就要记得改两处，漏掉的那一处会静默少一个字段
+                .map(user -> ResponseEntity.ok(ApiResponse.ok(userService.toView(user))))
                 .orElseGet(() -> ResponseEntity.status(ErrorCode.UNAUTHORIZED.status())
                         .body(ApiResponse.fail(ErrorCode.UNAUTHORIZED, "未登录")));
     }

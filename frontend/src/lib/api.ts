@@ -156,10 +156,14 @@ export function cancelRun(sessionId: string): Promise<{ ok: boolean; message: st
 /**
  * 发一条消息并消费 SSE 流。
  *
- * 事件名固定为 `status` / `tool` / `delta` / `thinking` / `done` / `error`，payload 不是信封。
+ * 事件名固定为 `status` / `tool` / `delta` / `thinking` / `usage` / `done` / `error`，
+ * payload 不是信封。
  *
  * `thinking` 是模型的思考过程（Anthropic 的 thinking 块 / DeepSeek 的 reasoning_content），
  * payload 是 `{"text": "..."}`。它只用于展示，**不是正文**，不要拼进消息内容。
+ *
+ * `usage` 是**这一次模型调用**的 token 数，payload 是 `{"tokens": 12345}`。
+ * agent 每循环一次推一条（多轮 harness 会推很多条），所以它同时是上下文占用的实时值。
  */
 export async function streamChat(
   sessionId: string,
@@ -216,7 +220,11 @@ export async function streamChat(
       else if (event === "tool") handlers.onTool?.(payload);
       else if (event === "delta") handlers.onDelta?.(payload?.delta ?? "");
       else if (event === "thinking") handlers.onThinking?.(payload?.text ?? "");
-      else if (event === "done") {
+      else if (event === "usage") {
+        // 上下文占用的实时值：agent 每循环一次推一条，收到就刷新指示（不等会话重载）
+        const tokens = Number(payload?.tokens ?? 0);
+        if (Number.isFinite(tokens) && tokens > 0) handlers.onUsage?.(tokens);
+      } else if (event === "done") {
         finished = true;
         handlers.onDone?.(payload?.site as Site | undefined, String(payload?.sessionId ?? sessionId));
       } else if (event === "error") {

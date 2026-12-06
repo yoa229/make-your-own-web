@@ -102,22 +102,28 @@ public class AdminController {
     }
 
     /**
-     * 改某个用户的账号参数：{@code {siteLimit?, nickname?}} → {@code AdminUserView}。
+     * 改某个用户的账号参数：{@code {siteLimit?, nickname?, quotaLimit?}} → {@code AdminUserView}。
      *
-     * <p>两个字段都是<b>不传就不改</b>；都传就一次改两样。规则（服务层强制）：
+     * <p>三个字段都是<b>不传就不改</b>；都传就一次改完。规则（服务层强制）：
      * <ul>
      *   <li>{@code siteLimit} 必须是 <b>0-1000</b> 的整数，且
      *       <b>不能小于该用户当前的站点数</b>（否则界面上会出现"已用 5 / 上限 2"）；
      *   </li>
      *   <li>{@code nickname} 不能是空白串（最长 40 字，与建用户同一套）；</li>
-     *   <li>两个都不传 → <b>400</b>：一次什么都没改的"更新"没有必要，也不该落一条空审计。</li>
+     *   <li>{@code quotaLimit} 是这个用户的 <b>token 额度</b>（每个平台模型一份）：
+     *       <b>不传</b> = 不改；<b>显式传 {@code null}</b> = 恢复用全局默认；
+     *       传数字 = 设成它（0-100,000,000，且不能小于他已经在平台模型上用掉的 token）；</li>
+     *   <li>三个都不传 → <b>400</b>：一次什么都没改的"更新"没有必要，也不该落一条空审计。</li>
      * </ul>
      *
      * <p>每次成功都落一条 {@code UPDATE_USER} 审计，{@code reason} 是
-     * 「站点上限 2 → 5」这种改前改后形式。<b>可以改自己的上限</b>（不会踢自己下线），
-     * 但要留痕。
+     * 「站点上限 2 → 5」「额度 全局默认(500000) → 2,000,000」这种改前改后形式。
+     * <b>可以改自己的上限</b>（不会踢自己下线），但要留痕。
      *
-     * @return 200 + 改完之后的 {@code AdminUserView}（含最新的已用站点数 / 会话数）
+     * <p>只想"再加 50 万"请用 {@link #grantQuota}：那个接口在当前有效额度上做加法，
+     * 不用先查他现在是多少。
+     *
+     * @return 200 + 改完之后的 {@code AdminUserView}（含最新的已用站点数 / 会话数 / 有效额度）
      * @throws com.loom.common.api.BizException 用户不存在（404）/ 参数不合法（400）
      */
     @PatchMapping("/users/{id}")
@@ -126,6 +132,32 @@ public class AdminController {
             @Valid @RequestBody AdminDtos.UpdateUserRequest body
     ) {
         return ApiResponse.ok(admin.updateUser(requireAdmin(), id, body));
+    }
+
+    /**
+     * 给某个用户<b>加</b> token 额度：{@code {tokens, reason?}} → {@code AdminUserView}。
+     *
+     * <p>语义是"在当前有效额度上再加 N"，不是"设成 N"：
+     * 他现在有专属额度就从专属值加，还跟着全局默认就从默认值加
+     * （见 {@code AdminService#grantQuota}）。管理员最常说的是"再加 50 万"，
+     * 这条路径不需要先读一次当前值，也不会因为两个管理员同时加而互相覆盖。
+     *
+     * <p>落一条 {@code GRANT_QUOTA} 审计，{@code reason} 形如
+     * {@code +500,000（原 500,000 → 1,000,000）}；管理员填的说明（可选）接在「：」后面。
+     *
+     * <p><b>非管理员 403</b>：{@code /api/admin/**} 在安全装配里已经限死 {@code ROLE_ADMIN}，
+     * {@code requireAdmin()} 是第二道保险。
+     *
+     * @throws com.loom.common.api.BizException 用户不存在（404）/ tokens 非正数（400）/
+     *                                           加完超过个人上限（400）
+     */
+    @PostMapping("/users/{id}/quota/grant")
+    public ApiResponse<AdminDtos.AdminUserView> grantQuota(
+            @PathVariable String id,
+            @Valid @RequestBody AdminDtos.GrantQuotaRequest body
+    ) {
+        return ApiResponse.ok(admin.grantQuota(
+                requireAdmin(), id, body.tokens(), body.reason()));
     }
 
     /**

@@ -11,6 +11,13 @@
 --      这样 H2 跑测试时 schema 可以完全复用
 --
 --  增量变更（CREATE TABLE IF NOT EXISTS 不会改已有表，老库需手工执行一次）：
+--    v0.7 额度可覆盖（管理员能给单个用户开小灶，不必动全平台默认值）：
+--      ALTER TABLE users ADD COLUMN quota_limit BIGINT NULL
+--        COMMENT '该用户在单个平台模型上的 token 额度；NULL = 用全局默认（app_settings.free-token-quota）';
+--      <b>无需手工执行</b>：启动时的 UserQuotaLimitMigration 会自动补列（查 information_schema
+--      → 缺列才 ALTER → 幂等），与下面 v0.6 那条是同一套做法。
+--      ★ 语义：这是「每个平台模型」的额度，与 model_usage 按 (user, model) 记账的口径一致；
+--        model_usage.tokens_used 仍然只存「累计已用」，「剩余 = 额度 - 已用」永远推得出来。
 --    v0.6 模型拆出「上游模型名」（显示名自动生成的 id 不能再当上游 model 用）：
 --      ALTER TABLE models ADD COLUMN upstream_model VARCHAR(120) NULL
 --        COMMENT '上游模型名（发给模型厂商的 model 参数），如 deepseek-chat；为空时回退到 id';
@@ -42,6 +49,12 @@ CREATE TABLE IF NOT EXISTS users (
     initial         VARCHAR(4)   NULL COMMENT '头像首字',
     role            VARCHAR(16)  NOT NULL DEFAULT 'USER' COMMENT 'USER / ADMIN',
     site_limit      INT          NOT NULL DEFAULT 2 COMMENT '★ 站点数量上限（数据库存储值）',
+    -- ★ 额度只覆盖「取值」，不改「扣减口径」：这里存的是上限，不是余额。
+    --   NULL = 用 app_settings.free-token-quota（全平台默认，默认 50 万）；
+    --   非 NULL = 这个用户在每个平台模型上的专属额度。
+    --   已用量永远从 model_usage.tokens_used 推（累计值，只追加），
+    --   所以「加额度」= 改这一列，「查历史消耗」= 查 model_usage，两件事互不干扰。
+    quota_limit     BIGINT       NULL COMMENT '该用户在单个平台模型上的 token 额度；NULL = 用全局默认（app_settings.free-token-quota）',
     suspended       TINYINT(1)   NOT NULL DEFAULT 0 COMMENT '是否被封禁',
     session_version INT          NOT NULL DEFAULT 0 COMMENT '会话版本，递增即强制下线',
     created_at      DATETIME(3)  NOT NULL,
@@ -158,6 +171,12 @@ CREATE TABLE IF NOT EXISTS models (
 --   只有 category='system' 的平台模型消耗平台免费额度
 --   （设置项 free-token-quota，在 app_settings 表里，默认 500000）；
 --   用户自建模型自己出 Key，不受限。
+--   ★★ 这张表<b>只存「用了多少」，不存「还剩多少」</b>：它是一本只追加的事实账本，
+--   剩余额度永远由「额度 - 已用」推出来。存"余额"会同时丢掉三样东西：
+--     (1) 消耗历史（想查"这个月谁用得最多"就查不出来了）；
+--     (2) 并发安全（余额要读-改-写，下面这条原子自增就退化成两段 SQL）；
+--     (3) 额度可调（上限一变，所有旧余额都得重算）。
+--   所以「给某个用户加额度」改的是 users.quota_limit（额度来源），不是这张表。
 --   tokens_used 只用 UPDATE ... SET tokens_used = tokens_used + ? 原子累加。
 CREATE TABLE IF NOT EXISTS model_usage (
     id           VARCHAR(32) NOT NULL,

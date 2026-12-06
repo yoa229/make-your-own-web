@@ -247,7 +247,15 @@ public class SessionService {
         return session;
     }
 
-    /** 运行成功收尾：追加 assistant 消息并累计用量 */    @Transactional
+    /**
+     * 运行成功收尾：追加 assistant 消息并累计用量。
+     *
+     * <p><b>不改 {@code context_used}</b>：它是"最近一次模型调用的 token 数"，
+     * 由 {@link #recordContextUsed} 单独写（运行被取消 / 失败时同样要写 ——
+     * 那一轮花的 token 已经花掉了，只是没有 assistant 消息可落）。
+     * 这里曾经是 {@code min(96, contextUsed + 7)}，纯装饰值，已删除。
+     */
+    @Transactional
     public ChatSession finishRun(
             String sessionId, String reply, List<ToolEvent> events, int tokenDelta
     ) {
@@ -255,10 +263,30 @@ public class SessionService {
         appendMessage(sessionId, ChatMessage.ROLE_ASSISTANT, reply, events);
         session.setStatus(RunStatus.DONE);
         session.setTokens(session.getTokens() + Math.max(0, tokenDelta));
-        session.setContextUsed(Math.min(96, session.getContextUsed() + 7));
         session.setUpdatedAt(Timestamps.now());
         sessions.updateById(session);
         return session;
+    }
+
+    /**
+     * 落库上下文占用：<b>最近一次模型调用的 token 数</b>（输入 + 输出）。
+     *
+     * <p>一轮运行里每一个模型循环都可能更新这个值（越靠后越新），
+     * 所以由调用方（{@code RunService}）在收尾时把<b>最后一次</b>报上来，
+     * 而不是在这里累加 —— 累加出来的是额度（{@code tokens}），不是占用。
+     *
+     * <p>{@code tokens <= 0}（这一轮没拿到上游 usage）时什么都不做：
+     * 把上一次的真实值擦成 0 是错的，那会让界面从"用了 8% 上下文"跳回 0%。
+     */
+    public void recordContextUsed(String sessionId, int tokens) {
+        if (tokens <= 0 || sessionId == null || sessionId.isBlank()) {
+            return;
+        }
+        findById(sessionId).ifPresent(session -> {
+            session.setContextUsed(tokens);
+            session.setUpdatedAt(Timestamps.now());
+            sessions.updateById(session);
+        });
     }
 
     public void markError(String sessionId) {

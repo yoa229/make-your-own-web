@@ -61,6 +61,23 @@ public class User implements Identifiable {
     /** 站点配额 */
     private int siteLimit = 2;
 
+    /**
+     * 该用户在<b>单个平台模型</b>上的 token 额度（{@code users.quota_limit}）。
+     *
+     * <h3>★ 它覆盖的只是「额度取自哪里」，不是「还剩多少」</h3>
+     * <ul>
+     *   <li>{@code null} = 用全平台默认值（{@code app_settings} 的
+     *       {@code free-token-quota}，默认 50 万）；</li>
+     *   <li>非 {@code null} = 这个用户的专属额度，管理员在后台给他"开小灶"。</li>
+     * </ul>
+     * 已用量<b>永远</b>从 {@code model_usage.tokens_used} 推（那是只追加的累计事实），
+     * 所以「加额度」= 改这一列，「这个月谁用得多」= 查那张表，两件事互不影响。
+     *
+     * <p>口径是「每个平台模型一份」——与 {@code model_usage} 按
+     * {@code (user_id, model_id)} 记账的口径一致，不是"所有模型加起来的总量"。
+     */
+    private Long quotaLimit;
+
     private boolean suspended = false;
 
     /**

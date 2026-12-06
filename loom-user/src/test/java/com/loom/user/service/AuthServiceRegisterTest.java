@@ -66,7 +66,7 @@ class AuthServiceRegisterTest {
         created.setRole(Role.USER);
         created.setSiteLimit(2);
         UserDtos.UserView view = new UserDtos.UserView("u_new", "new@loom.local", "新来的",
-                "new", "新", Role.USER.name(), 2, false);
+                "new", "新", Role.USER.name(), 2, false, "2026-01-01T00:00:00Z");
         when(users.create("new@loom.local", "loom123456", "新来的", Role.USER, 2)).thenReturn(created);
         when(users.toView(created)).thenReturn(view);
         when(users.byEmail("new@loom.local")).thenReturn(java.util.Optional.empty());

@@ -3,7 +3,7 @@ import { computed, reactive, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import {
   Users, Globe2, MessageSquare, ShieldAlert, LogOut, Ban, Power, AlertTriangle, Boxes,
-  Pencil, Plus, Trash2, X, Loader2, KeyRound, ChevronLeft
+  Pencil, Plus, Trash2, X, Loader2, KeyRound, ChevronLeft, Gauge
 } from "lucide-vue-next";
 import { app } from "@/stores/app";
 import { api, ApiError } from "@/lib/api";
@@ -14,9 +14,10 @@ import {
 import PagerBar from "@/components/PagerBar.vue";
 import RunBlocks from "@/components/RunBlocks.vue";
 import type {
-  AdminAgent, AdminCatalog, AdminOverview, AdminSessionMessage, AdminSessionSummary, AdminSetting,
-  AdminUser, AdminUserCreate, AdminUserSite, AdminUserUpdate, Agent, AgentInput,
-  AuditEntry, DeploymentEntry, EngineKind, Model, ModelInput, PageResult, PendingRepublish, ProtocolDetail
+  AdminAgent, AdminCatalog, AdminOverview, AdminQuotaGrant, AdminSessionMessage,
+  AdminSessionSummary, AdminSetting, AdminUser, AdminUserCreate, AdminUserSite,
+  AdminUserUpdate, Agent, AgentInput, AuditEntry, DeploymentEntry, EngineKind, Model,
+  ModelInput, PageResult, PendingRepublish, ProtocolDetail
 } from "@/types";
 
 /*
@@ -389,12 +390,15 @@ function openDetail(user: AdminUser) {
   detailError.value = "";
   nicknameInput.value = user.nickname;
   limitInput.value = user.siteLimit;
+  quotaOpen.value = false;
   closeSession();
   void loadDetail();
 }
 
 function closeDetail() {
   detail.value = null;
+  // 详情关了，压在它上面的额度弹窗也必须一起关：它的内容全靠 detail
+  quotaOpen.value = false;
   closeSession();
 }
 
@@ -484,6 +488,180 @@ function syncDetailRow() {
   if (fresh) detail.value = fresh;
 }
 
+// ------------------------------------------------------------ token 额度（加额度）
+
+/*
+ * 额度的两件事必须分开说清楚，否则管理员会以为"加额度"是"改余额"：
+ *
+ *   1. 后台改的是**上限**（`users.quota_limit`），不是已用量 ——
+ *      已用量永远在后台的用量账本里累加（只追加），剩余 = 上限 - 已用；
+ *   2. 只有 `quota_limit` 非空时才是"专属额度"；为空表示这个用户跟着
+ *      全平台的默认值走（设置项 `free-token-quota`，默认 50 万）。
+ *
+ * 界面上两个动作：
+ *   「设置为」= PATCH quotaLimit（留空 = 恢复跟随全局默认）
+ *   「增加」  = POST .../quota/grant（在当前有效额度上做加法）
+ */
+const quotaOpen = ref(false);
+/** 'set' = 设成某个绝对值；'grant' = 在当前值上加 N */
+const quotaMode = ref<"set" | "grant">("set");
+/** 输入框统一用 string：`<input type=number>` 配 v-model 会把值转成 number，混着更易出错 */
+const quotaInput = ref("");
+const quotaReason = ref("");
+const quotaSaving = ref(false);
+const quotaError = ref("");
+/** 「增加」的快捷按钮（管理员最常点的是 +50 万） */
+const GRANT_PRESETS = [100_000, 500_000, 1_000_000];
+
+function openQuota() {
+  quotaMode.value = "set";
+  // 「设置为」预填当前专属值（没有专属额度就留空 = 恢复默认，等价于什么都没做）
+  quotaInput.value = detail.value?.quotaLimit != null ? String(detail.value.quotaLimit) : "";
+  quotaReason.value = "";
+  quotaError.value = "";
+  quotaOpen.value = true;
+}
+
+function closeQuota() {
+  quotaOpen.value = false;
+  quotaError.value = "";
+}
+
+/**
+ * 切换「设置为 / 增加」。
+ *
+ * <p>**必须清空输入框**：两种模式的数字含义完全不同（绝对值 vs 增量）。
+ * 切过去如果留着「设置为」那栏预填的 2,000,000，管理员点一下「加额度」
+ * 就真的给他加了 200 万 —— 一个只差一次点击的严重误操作。
+ */
+function switchQuotaMode(mode: "set" | "grant") {
+  if (quotaMode.value === mode) return;
+  quotaMode.value = mode;
+  quotaInput.value = mode === "set"
+    ? (detail.value?.quotaLimit != null ? String(detail.value.quotaLimit) : "")
+    : "";
+  quotaError.value = "";
+}
+
+/**
+ * 「增加」的输入框 → 要加的 token 数。
+ *
+ * <p>留空返回 `null`（调用方据此提示"请填写"，而不是当成 0 发出去 ——
+ * 后端也会拒绝 0，但让用户先看到一句人话更好）。
+ */
+function grantTokens(): number | null {
+  const trimmed = String(quotaInput.value ?? "").trim();
+  if (!trimmed) return null;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed <= 0) return null;
+  return Math.round(parsed);
+}
+
+/** 「设置为」的输入框 → `{quotaLimit}`；留空 = 恢复全局默认（显式传 null） */
+function setQuotaBody(): { quotaLimit: number | null } | null {
+  const trimmed = String(quotaInput.value ?? "").trim();
+  if (!trimmed) return { quotaLimit: null };
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed < 0) return null;
+  return { quotaLimit: Math.round(parsed) };
+}
+
+/**
+ * 保存额度（两种模式走两条接口）。
+ *
+ * <p>成功之后：换掉手里的 `detail`（后端返回的是改完之后的 `AdminUserView`），
+ * 重拉用户表当前页（那一列「额度」变了）与审计（多了一条 UPDATE_USER / GRANT_QUOTA）。
+ */
+async function saveQuota() {
+  const user = detail.value;
+  if (!user || quotaSaving.value) return;
+  quotaError.value = "";
+  quotaSaving.value = true;
+  try {
+    if (quotaMode.value === "grant") {
+      const tokens = grantTokens();
+      if (tokens == null) {
+        quotaError.value = "请填一个大于 0 的整数（要加多少 tokens）。";
+        return;
+      }
+      const body: AdminQuotaGrant = { tokens };
+      const reason = quotaReason.value.trim();
+      if (reason) body.reason = reason;
+      const saved = await api<AdminUser>(`/api/admin/users/${user.id}/quota/grant`, {
+        method: "POST",
+        body: JSON.stringify(body)
+      });
+      detail.value = saved;
+      app.notify(`已给 ${saved.nickname} 加了 ${tokens.toLocaleString()} tokens。`, "success");
+    } else {
+      const body = setQuotaBody();
+      if (body == null) {
+        quotaError.value = "额度要填 0-100,000,000 的整数；留空表示恢复平台默认值。";
+        return;
+      }
+      const saved = await api<AdminUser>(`/api/admin/users/${user.id}`, {
+        method: "PATCH",
+        body: JSON.stringify(body)
+      });
+      detail.value = saved;
+      app.notify(
+        body.quotaLimit == null
+          ? "额度已恢复为跟随平台默认值。"
+          : `额度已设为 ${body.quotaLimit.toLocaleString()} tokens。`,
+        "success"
+      );
+    }
+    // 资料表单里的两个字段也要跟着新对象走（后端可能顺带回填了它们）
+    nicknameInput.value = detail.value.nickname;
+    limitInput.value = detail.value.siteLimit;
+    closeQuota();
+    await Promise.all([reloadPage(usersPaging, loadUsers), loadAudit()]);
+  } catch (e) {
+    // 后端文案（「该用户已用 N tokens，额度不能低于它」）比前端措辞更准，原样显示
+    quotaError.value = e instanceof ApiError ? e.message : "保存失败";
+  } finally {
+    quotaSaving.value = false;
+  }
+}
+
+/** 千分位；负数（全平台不限额度的运维开关）不显示成一串负号 */
+function quotaText(value: number | null | undefined): string {
+  if (value == null) return "—";
+  return value < 0 ? "不限" : value.toLocaleString();
+}
+
+/** 详情里那一行：`1,000,000（专属）` / `500,000（全局默认）` */
+function quotaLabelOf(user: AdminUser): string {
+  const source = user.quotaLimit == null ? "全局默认" : "专属";
+  return `${quotaText(user.effectiveQuotaLimit)}（${source}）`;
+}
+
+/** 列表里那一列：数值 + 一个「专属」角标（能一眼看出谁被开过小灶） */
+function quotaBadge(user: AdminUser): string {
+  return user.quotaLimit == null ? "" : "专属";
+}
+
+/**
+ * 「增加」模式下的一行预演：`500,000 + 500,000 = 1,000,000`。
+ *
+ * <p>为什么不直接把数字发给后端让它算：管理员需要<b>先看到结果</b>再点保存 ——
+ * 加错一个 0（50 万写成 500 万）在提交前就能看出来。
+ * 计算口径与后端一致：从当前有效额度起步，负数（全平台不限）按 0 起。
+ */
+const grantPreview = computed(() => {
+  const user = detail.value;
+  if (!user) return "";
+  const tokens = grantTokens();
+  const base = Math.max(0, user.effectiveQuotaLimit);
+  if (tokens == null) return `在当前有效额度 ${quotaText(base)} 上加`;
+  return `${quotaText(base)} + ${tokens.toLocaleString()} = ${(base + tokens).toLocaleString()}`;
+});
+
+/** 快捷按钮的文案：`+100k` / `+500k` / `+1M` */
+function presetLabel(preset: number): string {
+  return preset >= 1_000_000 ? `+${preset / 1_000_000}M` : `+${preset / 1000}k`;
+}
+
 /** 打开某个会话的对话内容（同一个面板内切换，不叠第二层弹窗） */
 async function openSession(session: AdminSessionSummary) {
   detailSession.value = session;
@@ -510,9 +688,9 @@ function closeSession() {
 
 /*
  * 四张表的列宽（只覆盖网格列数，不新增样式类 —— 与 `republishCols` / `deploymentCols`
- * 是同一套做法）。用户表多了一列「管理」入口，默认的 6 列宽对不上了。
+ * 是同一套做法）。用户表多了一列「管理」入口、又多了一列「额度」，默认的 6 列宽对不上了。
  */
-const userCols = { gridTemplateColumns: "2fr .6fr .6fr .5fr .8fr 1.2fr" };
+const userCols = { gridTemplateColumns: "1.8fr .5fr .5fr .45fr .8fr .7fr 1.2fr" };
 /** 详情面板：站点 / 状态 / 访问 / 版本 / 创建 / 操作 */
 const detailSiteCols = { gridTemplateColumns: "1.7fr .7fr .5fr .5fr .9fr .9fr" };
 /** 详情面板：标题 / 引擎·模型 / 消息 / token / 最近更新 / 操作 */
@@ -1361,7 +1539,7 @@ function deploySize(d: DeploymentEntry): string {
       </p>
       <div class="admin-table">
         <div class="admin-row admin-head-row" :style="userCols">
-          <span>用户</span><span>角色</span><span>站点（已用 / 上限）</span><span>会话</span><span>状态</span><span>操作</span>
+          <span>用户</span><span>角色</span><span>站点（已用 / 上限）</span><span>会话</span><span>额度</span><span>状态</span><span>操作</span>
         </div>
         <div v-for="u in users" :key="u.id" class="admin-row" :style="userCols">
           <div class="admin-user"><span class="avatar avatar-sm">{{ u.nickname.slice(0, 1) }}</span><div><b>{{ u.nickname }}</b><small>{{ u.email }}</small></div></div>
@@ -1369,6 +1547,13 @@ function deploySize(d: DeploymentEntry): string {
           <!-- 已用 / 上限成对显示：只给一个数字看不出还能不能再建站 -->
           <span class="mono">{{ u.siteCount }} / {{ u.siteLimit }}</span>
           <span class="mono">{{ u.sessionCount }}</span>
+          <!--
+            有效额度（窄列）：开过小灶的加一个「专属」角标 ——
+            不然"谁在用平台默认值、谁被单独加过"在列表里看不出来。
+          -->
+          <span class="mono" :title="u.quotaLimit == null ? '跟随平台默认额度' : '专属额度'">
+            {{ quotaText(u.effectiveQuotaLimit) }}<template v-if="quotaBadge(u)"> <span class="mini-tag">专属</span></template>
+          </span>
           <span class="status-pill" :class="u.suspended ? 'status-failed' : 'status-running'"><i /> {{ u.suspended ? "已暂停" : "正常" }}</span>
           <div class="admin-actions" style="gap: 6px">
             <!-- 详情入口：站点 / 会话 / 对话内容 / 资料编辑都在里面 -->
@@ -1591,6 +1776,7 @@ function deploySize(d: DeploymentEntry): string {
               <span class="mini-tag">{{ detail.role }}</span>
               <span class="mini-tag muted">站点 {{ detail.siteCount }} / {{ detail.siteLimit }}</span>
               <span class="mini-tag muted">会话 {{ detail.sessionCount }}</span>
+              <span class="mini-tag muted">额度 {{ quotaLabelOf(detail) }}</span>
               <span class="status-pill" :class="detail.suspended ? 'status-failed' : 'status-running'"><i /> {{ detail.suspended ? "已暂停" : "正常" }}</span>
             </div>
 
@@ -1607,6 +1793,31 @@ function deploySize(d: DeploymentEntry): string {
                 </small>
               </label>
             </div>
+
+            <!--
+              token 额度：只显示「有效额度 + 来源」，改它走单独的弹窗。
+              为什么不和上面的昵称/上限共用一个"保存"：
+              额度是"每个平台模型一份"的上限，且有一条"不能低于已用量"的规则，
+              混在一次提交里出错时很难说清是哪一项被拒了。
+            -->
+            <div class="setting-line" style="align-items: center">
+              <span>
+                额度（每个平台模型一份）
+                <small class="muted" style="display: block; font-size: 10px">
+                  {{ detail.quotaLimit == null
+                    ? "当前跟着平台默认值走，没给他单独设过"
+                    : "这是单独给他设的专属额度" }}
+                  · 已用量在用量账本里单独累计，改额度不会动它
+                </small>
+              </span>
+              <span style="display: flex; align-items: center; gap: 8px">
+                <b class="mono">{{ quotaLabelOf(detail) }}</b>
+                <button class="btn ghost sm" :disabled="quotaSaving" @click="openQuota">
+                  <Gauge :size="13" /> 修改
+                </button>
+              </span>
+            </div>
+
             <p v-if="detailError" class="form-error">{{ detailError }}</p>
             <div style="display: flex; gap: 8px; flex-wrap: wrap; margin: 2px 0 20px">
               <button class="btn primary sm" :disabled="savingDetail" @click="saveDetail">
@@ -1685,6 +1896,82 @@ function deploySize(d: DeploymentEntry): string {
 
           <div class="modal-actions" style="justify-content: flex-end; padding-top: 4px">
             <button class="btn ghost sm" @click="closeDetail">关闭</button>
+          </div>
+        </section>
+      </div>
+    </Teleport>
+
+    <!--
+      额度弹窗（用户详情里的「修改」入口）。
+      两种操作写在同一个弹窗里，因为它们改的是同一个数字：
+        「设置为」= 绝对值（留空 = 恢复跟随平台默认值）
+        「增加」  = 在当前有效额度上加 N（管理员最常用；不需要先查他现在是多少）
+      分成两个弹窗反而要多一次"我该点哪个"的判断。
+    -->
+    <Teleport to="body">
+      <div v-if="quotaOpen && detail" class="modal-backdrop" @mousedown.self="closeQuota">
+        <section
+          class="create-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-label="修改 token 额度"
+          style="width: min(560px, 100%)"
+        >
+          <button class="modal-x icon-button" aria-label="关闭" @click="closeQuota"><X :size="18" /></button>
+          <div class="modal-head">
+            <span class="eyebrow">QUOTA / {{ detail.id }}</span>
+            <h2>{{ detail.nickname }} 的额度</h2>
+            <p>
+              当前有效额度 <b>{{ quotaLabelOf(detail) }}</b>。额度是<b>上限</b>而不是余额：
+              已用量在用量账本里单独累计（只追加），改额度不会清空消耗记录，也推得出剩余。
+            </p>
+          </div>
+          <div class="modal-body">
+            <div class="chip-row" style="margin-bottom: 14px">
+              <button class="chip" :class="{ active: quotaMode === 'set' }" @click="switchQuotaMode('set')">设置为</button>
+              <button class="chip" :class="{ active: quotaMode === 'grant' }" @click="switchQuotaMode('grant')">增加</button>
+            </div>
+
+            <label class="field">
+              <span>
+                {{ quotaMode === "set" ? "额度（token 数）" : "要加多少（token 数）" }}
+              </span>
+              <input
+                v-model="quotaInput"
+                type="number"
+                min="0"
+                step="1"
+                :placeholder="quotaMode === 'set' ? '例如 2000000 · 留空 = 恢复平台默认值' : '例如 500000'"
+              />
+              <small v-if="quotaMode === 'set'" class="field-hint">
+                0 - 100,000,000；<b>留空表示恢复平台默认值</b>，并且不能低于他已经在平台模型上用掉的 token。
+              </small>
+              <small v-else class="field-hint">{{ grantPreview }}</small>
+            </label>
+
+            <!-- 快捷按钮：管理员最常说"再加 50 万"，不该逼他数 0 -->
+            <div v-if="quotaMode === 'grant'" class="chip-row" style="margin-bottom: 12px">
+              <button
+                v-for="preset in GRANT_PRESETS"
+                :key="preset"
+                class="chip"
+                @click="quotaInput = String(preset)"
+              >{{ presetLabel(preset) }}</button>
+            </div>
+
+            <label v-if="quotaMode === 'grant'" class="field">
+              <span>说明（可选，只写进审计）</span>
+              <input v-model="quotaReason" maxlength="200" placeholder="例如：活动补偿" />
+            </label>
+
+            <p v-if="quotaError" class="form-error">{{ quotaError }}</p>
+            <div class="modal-actions" style="justify-content: flex-end">
+              <button class="btn ghost sm" :disabled="quotaSaving" @click="closeQuota">取消</button>
+              <button class="btn primary sm" :disabled="quotaSaving" @click="saveQuota">
+                <Loader2 v-if="quotaSaving" :size="13" class="spin" />
+                {{ quotaSaving ? "正在保存…" : quotaMode === "set" ? "保存额度" : "加额度" }}
+              </button>
+            </div>
           </div>
         </section>
       </div>

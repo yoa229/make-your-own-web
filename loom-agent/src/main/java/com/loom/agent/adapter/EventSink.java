@@ -28,14 +28,19 @@ public interface EventSink {
     }
 
     /**
-     * 模型返回的真实用量（{@code ChatReply.totalTokens()}）。
+     * 模型返回的真实用量（{@code ChatReply.totalTokens()}）：<b>这一次调用</b>的
+     * 输入 + 输出 token 数，<b>不是</b>累计值。
+     *
+     * <p>为什么要强调"这一次"：它同时是<b>上下文占用</b>的度量 —— 一次调用看到的
+     * 提示词 + 它产出的内容，就是这个会话此刻的上下文。所以每跑一次模型循环就回调一次，
+     * 后一次覆盖前一次（用量累计是上层的事：{@code RunService} 自己把每次相加记账）。
      *
      * <p>适配器<b>在拿到上游 usage 的第一时间</b>就回调，不要等到收尾：
      * 后面的解析 / 落盘 / 校验都可能失败，但 token 已经花掉了，账还是要记。
      *
      * <p>默认空实现：不关心用量的适配器（例如纯本地实现）不用实现它。
      *
-     * @param totalTokens 输入 + 输出 token 总数；{@code <= 0} 表示拿不到
+     * @param totalTokens 这一次调用的输入 + 输出 token 总数；{@code <= 0} 表示拿不到
      */
     default void usage(int totalTokens) {
     }
