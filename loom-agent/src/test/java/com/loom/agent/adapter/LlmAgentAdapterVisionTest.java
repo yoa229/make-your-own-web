@@ -173,6 +173,28 @@ class LlmAgentAdapterVisionTest {
         assertThat(client.requests.get(0).messages().get(0).images()).isEmpty();
     }
 
+    @Test
+    @DisplayName("★ kind=llm 的行为不变：仍然 base64 内联，且**不**把图复制进站点 _ref/")
+    void llmEngineStillInlinesBase64AndNeverStagesIntoTheSite() throws Exception {
+        // cli 适配器现在会在运行前把图复制进 public/_ref/（那是给"只能读工作目录"的
+        // harness 用的）。自研 Loop 走的是请求体，不能也被搬一次：
+        // 那会让站点里凭空多出用户没要求的文件，还会被一起发布出去。
+        ScriptedClient client = new ScriptedClient(List.of(
+                toolReply(new ModelClient.ToolCall("call_write", "write_file",
+                        "{\"path\":\"index.html\",\"content\":\"<html>背景图</html>\"}")),
+                new ModelClient.ChatReply("已经把它设成背景。", 900, 25, "stop", 0)));
+
+        adapterFor(client).run(context("把这张图作为页面背景", List.of(attachment())), new Sink());
+
+        ModelClient.ImagePart image = client.requests.get(0).messages().get(0).images().get(0);
+        assertThat(image.dataUrl())
+                .as("内联 base64 是这条路唯一正确的运图方式")
+                .isEqualTo("data:image/png;base64," + Base64.getEncoder().encodeToString(PNG_BYTES));
+        assertThat(publicDir.resolve("_ref"))
+                .as("_ref/ 只属于 kind=cli；llm 一轮跑完站点里不该多出副本")
+                .doesNotExist();
+    }
+
     // ------------------------------------------------------------ 辅助
 
     private AttachmentFile attachment() {

@@ -1,6 +1,7 @@
 package com.loom.agent.adapter;
 
 import com.loom.agent.model.AgentDef;
+import com.loom.agent.model.AttachmentFile;
 import com.loom.agent.model.ChatMessage;
 import com.loom.agent.model.ToolEvent;
 import com.loom.common.api.BizException;
@@ -20,9 +21,12 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -98,6 +102,17 @@ public class CliAgentAdapter implements AgentAdapter {
     /** 进度心跳的间隔：harness 长时间不吭声时，让用户看到"还活着" */
     private static final long HEARTBEAT_MILLIS = 2000;
 
+    /**
+     * 用户随消息附上的图片在站点里的落脚处（相对 {@code public/}）。
+     *
+     * <p>为什么要在站点<b>里面</b>：harness 的沙箱边界就是它的工作目录，
+     * 读工作目录之外的文件会被它自己的权限系统拒掉（见 {@link #stageImages}）。
+     * 名字用下划线开头、不用点号：点号目录在各类管道里常被当成"隐藏文件"跳过，
+     * 而 {@code _ref/} 一眼能看出是"参考素材"，并且<b>不在</b>
+     * {@code PublishExclusions} 里 —— 用户拿它当背景图时，发布出去的产物里必须有这张图。
+     */
+    static final String REF_DIR = "_ref";
+
     private final SettingsService settings;
     private final LoomProperties properties;
     private final OutsideChangeGuard guard;
@@ -145,7 +160,13 @@ public class CliAgentAdapter implements AgentAdapter {
             throw new IllegalStateException("无法创建站点目录: " + e.getMessage(), e);
         }
 
-        String prompt = buildPrompt(context);
+        // ★ 带图的 cli 运行：**运行前**把图片搬进站点工作区（public/_ref/）。
+        //   不能只把绝对路径写进提示词 —— harness 的沙箱边界就是它的工作目录，
+        //   acceptEdits 下读站外文件同样被拒（实测 Read 返回
+        //   "Permission to use Read has been denied"），它拿着读不了的路径只会得出
+        //   "目录里没有图片"的结论。详见 stageImages 的注释。
+        List<StagedImage> images = stageImages(publicDir, context.images());
+        String prompt = buildPrompt(context, images);
         // 单次运行超时（app_settings 的 run-timeout-seconds）。下限 1 秒而不是 30 秒：
         // 这个值就是"管理员允许这个 harness 跑多久"，短任务配一个短超时是合法的
         long timeoutSeconds = Math.max(1, settings.intValue(AppSetting.RUN_TIMEOUT_SECONDS));
@@ -173,6 +194,11 @@ public class CliAgentAdapter implements AgentAdapter {
             sink.tool(event("sandbox", "受限沙箱模式",
                     "只给文件工具（无 Bash / 无网络）；站外写入由 harness 拒绝，平台跑完再核一遍",
                     60));
+        }
+        if (!images.isEmpty()) {
+            // 让用户看见"图已经在站点里了"：否则他无法区分"平台没收到图"和"harness 没看图"
+            sink.tool(event("ref", "图片已放进站点 " + REF_DIR + "/",
+                    String.join("、", images.stream().map(StagedImage::relativePath).toList()), 90));
         }
 
         ProcessBuilder builder;
@@ -424,8 +450,22 @@ public class CliAgentAdapter implements AgentAdapter {
      * <p>{@code 【环境约束】} 那一段对<b>所有</b> {@code kind='cli'} 引擎生效
      * （这个适配器只处理 cli；{@code api-direct} 走 {@link LlmAgentAdapter}，不执行命令，
      * 因此不需要这些约束）。内容见方法里逐条的注释 —— 每一条都对应一次线上事故。
+     *
+     * <p>带图的一轮：图片已经由 {@link #stageImages} 复制进站点工作区，
+     * 这里的重载只负责把<b>相对路径</b>写进提示词（单参版本自己先做一次 staging，
+     * 于是"复制"与"怎么说"只有一条路径，不会各自算一个落盘名）。
      */
     String buildPrompt(RunContext context) {
+        return buildPrompt(context, stageImages(context.publicDir(), context.images()));
+    }
+
+    /**
+     * 拼提示词。<b>不做任何文件复制</b> —— 图片必须已经由 {@link #stageImages} 放进
+     * {@code _ref/}，这里只把它们<b>在站点里的相对路径</b>交给 harness。
+     *
+     * @param staged 这一轮已经落进站点的图片（{@link #stageImages} 的返回值）
+     */
+    String buildPrompt(RunContext context, List<StagedImage> staged) {
         StringBuilder prompt = new StringBuilder();
         prompt.append("你在「织站」里为用户维护一个静态网站。\n");
         prompt.append("当前工作目录就是这个站点的产物目录（public/），请直接在这里创建/修改文件。\n\n");
@@ -493,29 +533,161 @@ public class CliAgentAdapter implements AgentAdapter {
          * ★ 用户随这条消息附了图片。
          *
          * harness（dsh / claude-code）走的是**命令行**，平台和它之间没有"带图的请求体"
-         * 这条通道 —— 它自己的工具才读得到文件。所以这里能做、而且只能做一件事：
-         * 把图片的<b>本地绝对路径</b>告诉它，让它自己去读。
+         * 这条通道 —— 它自己的工具才读得到图片。于是问题不在于"告不告诉它"，而在于
+         * "它<b>读不读得到</b>"：
          *
-         * 为什么给绝对路径而不是相对路径：harness 的工作目录是 public/，而这些图在
-         * {dataRoot}/uploads/{sessionId}/ 下 —— 相对路径会解析到站点目录里去（那里没有图）。
-         * 为什么可以给：这些文件本来就是<b>这个用户自己传进自己的会话</b>的，
-         * 让它读不越权；而上传目录不在站点目录里，harness 的写入限制仍然有效
-         * （只能读、不能改，它也就没法把原图变成站点产物）。
+         * 旧做法是把图片的**绝对路径**（{dataRoot}/uploads/{sessionId}/x.png）写进提示词，
+         * 理由是"这些文件本来就是用户自己传的，让它读不越权"。这个假设是错的 ——
+         * harness 的沙箱边界就是它的工作目录（public/），acceptEdits 下**读站外文件同样被拒**
+         * （实测：让它读 C:\Windows\win.ini，Read 返回 "Permission to use Read has been denied"）。
+         * 它拿着一条读不了的路径，能得出的唯一结论就是"目录内没找到图片" ——
+         * 用户看到的就是"AI 根本没识到我的图"。
+         *
+         * 现在改成：运行前由 {@link #stageImages} 把图片复制进站点工作区的 {@code _ref/}，
+         * 提示词里只给**相对路径**。这样它既能用读文件工具读，也能直接在 HTML/CSS 里引用；
+         * {@code _ref/} 不在发布排除清单里，用户拿它当背景图时，发布产物里就有这张图。
          */
-        if (context.hasImages()) {
-            prompt.append("用户随这条消息附了 ").append(context.images().size())
-                    .append(" 张图片，文件在这台机器上：\n");
-            for (com.loom.agent.model.AttachmentFile image : context.images()) {
-                prompt.append("· ").append(image.path())
+        if (!staged.isEmpty()) {
+            StagedImage example = staged.get(0);
+            prompt.append("用户随这条消息附了 ").append(staged.size())
+                    .append(" 张图片，已经放在站点的 ").append(REF_DIR).append("/ 目录下：\n");
+            for (StagedImage image : staged) {
+                prompt.append("· ").append(image.relativePath())
                         .append("（").append(image.mime()).append("，")
                         .append(image.bytes()).append(" 字节）\n");
             }
-            prompt.append("需要看清内容就用你的读文件工具去读这些路径。它们<b>只读</b>：")
-                    .append("不要修改、移动或复制进站点目录，站点里要用图请在 public/ 下另存一份。\n\n");
+            prompt.append("要用它们就用相对路径引用（例如 CSS 里 url('")
+                    .append(example.relativePath()).append("')），\n");
+            prompt.append("也可以用你的读文件工具直接读 ").append(example.relativePath())
+                    .append(" —— 它在你的工作目录里。\n\n");
         }
 
         prompt.append("这次的要求：\n").append(context.userContent()).append('\n');
         return prompt.toString();
+    }
+
+    // ------------------------------------------------------------ 图片
+
+    /**
+     * 把这一轮的图片<b>复制进站点工作区</b>的 {@code _ref/}，返回"提示词里该怎么称呼它们"。
+     *
+     * <h3>为什么是复制，而不是把上传目录的绝对路径告诉 harness</h3>
+     * harness 的沙箱边界就是它自己的工作目录（{@code cwd = public/}）：
+     * {@code --permission-mode acceptEdits} 下<b>读</b>工作目录之外的文件同样被拒
+     * （实测 claude-code 2.1.201：让它读 {@code C:\Windows\win.ini}，Read 工具返回
+     * {@code Permission to use Read has been denied}）。于是"给绝对路径让它自己读"这条路
+     * 根本走不通 —— 它拿到一条读不了的路径，只能得出"目录里没有图片"的结论，
+     * 用户看到的就是"AI 没识到我的图"。复制进站点之后，它既是工作目录里的普通文件，
+     * 也能被 {@code url('_ref/…')} 直接引用，还能随站点一起发布。
+     *
+     * <h3>落盘名</h3>
+     * {@code {attachmentId}.{由 mime 推出的扩展名}}，例如 {@code _ref/att_9f3c1.png}。
+     * <b>用户上传时的原始文件名不参与</b>：那是客户端说了算的字符串（可能带 {@code ../}、
+     * 空格、引号、控制字符），拼进路径就是一次路径穿越的机会。attachmentId 是平台自己
+     * 生成的，这里再安全化一次（只留 {@code [A-Za-z0-9_-]}）以防万一。
+     *
+     * <h3>失败要吵，不要静默</h3>
+     * 盘满 / 权限不足时抛 {@link IllegalStateException}：静默跳过等于又回到"用户发了图，
+     * 模型没看到图，界面还说成功"的老路。
+     *
+     * <p>同名覆盖：同一次运行里两张图不可能同 id（id 是主键），跨轮重复上传同一张图时
+     * 覆盖掉旧副本正是想要的行为。
+     *
+     * @param publicDir 站点产物目录（不存在也没关系，{@code _ref/} 会被建出来）
+     * @param images    这一轮的图片（可为空 / null）
+     */
+    List<StagedImage> stageImages(Path publicDir, List<AttachmentFile> images) {
+        if (images == null || images.isEmpty() || publicDir == null) {
+            return List.of();
+        }
+        Path refDir = publicDir.resolve(REF_DIR).normalize();
+        List<StagedImage> staged = new ArrayList<>(images.size());
+        for (AttachmentFile image : images) {
+            if (image == null || image.path() == null) {
+                continue;
+            }
+            String name = imageName(image);
+            Path target = refDir.resolve(name).normalize();
+            if (!target.startsWith(refDir)) {
+                // 兜底：落盘名只由 attachmentId 派生，正常走不到这里；
+                // 真走到了宁可失败，也不要往 _ref/ 外面写
+                throw new IllegalStateException("图片落盘名不安全：" + name);
+            }
+            long copied;
+            try {
+                Files.createDirectories(refDir);
+                Files.copy(image.path(), target, StandardCopyOption.REPLACE_EXISTING);
+                // 用**复制之后**的真实大小，而不是客户端/库里记的字节数
+                copied = Files.size(target);
+            } catch (IOException e) {
+                // 不静默跳过：用户发了图却没被用上，比一次明确的失败更糟
+                throw new IllegalStateException("无法把图片复制进站点目录 " + target + "："
+                        + e.getMessage(), e);
+            }
+            staged.add(new StagedImage(REF_DIR + "/" + name, image.mime(), copied));
+        }
+        if (!staged.isEmpty()) {
+            log.info("[agent] 本轮 {} 张图片已复制进站点工作区 {}", staged.size(), refDir);
+        }
+        return List.copyOf(staged);
+    }
+
+    /** 落盘名 = 安全化的 attachmentId + 由 mime 推出的扩展名（原始文件名不参与） */
+    static String imageName(AttachmentFile image) {
+        return safeId(image.id()) + "." + extensionOf(image.mime());
+    }
+
+    /**
+     * 把 id 收敛成"能安全当文件名"的字符串：只留 {@code [A-Za-z0-9_-]}，其余一律换成下划线。
+     *
+     * <p>点号也换掉 —— 这样 {@code ..} 不可能出现，{@code _ref/} 里也不可能长出子目录。
+     * 全空（或者只剩下划线）时给固定名 {@code image}，不至于落成 {@code _ref/.png}。
+     */
+    static String safeId(String id) {
+        StringBuilder builder = new StringBuilder();
+        for (char ch : (id == null ? "" : id).toCharArray()) {
+            boolean safe = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+                    || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-';
+            builder.append(safe ? ch : '_');
+        }
+        String safe = builder.toString();
+        if (safe.isBlank() || safe.chars().allMatch(ch -> ch == '_')) {
+            return "image";
+        }
+        return safe.length() > 64 ? safe.substring(0, 64) : safe;
+    }
+
+    /**
+     * 由 MIME 推扩展名（{@code image/png} → {@code png}）。
+     *
+     * <p>MIME 是上传时<b>按文件头</b>判出来的（只有 JPEG / PNG / GIF / WebP 四种，
+     * 见 {@code ImageTypes}），所以这里就是张固定映射；认不出的格式退回子类型里
+     * 的安全字符，绝不把原始字符串直接拼进文件名。
+     */
+    static String extensionOf(String mime) {
+        String normalized = mime == null ? "" : mime.trim().toLowerCase(Locale.ROOT);
+        return switch (normalized) {
+            case "image/png" -> "png";
+            case "image/jpeg" -> "jpg";
+            case "image/gif" -> "gif";
+            case "image/webp" -> "webp";
+            default -> {
+                int slash = normalized.indexOf('/');
+                String subtype = slash < 0 ? "" : normalized.substring(slash + 1);
+                String safe = subtype.replaceAll("[^a-z0-9]", "");
+                yield safe.isEmpty() ? "png" : safe;
+            }
+        };
+    }
+
+    /**
+     * 一张已经放进站点工作区的参考图 —— 提示词里只说 {@code relativePath}。
+     *
+     * @param relativePath 相对站点目录 {@code public/} 的路径，例如 {@code _ref/att_9f3c1.png}
+     * @param mime         图片格式（上传时按文件头判出来的）
+     * @param bytes        实际落盘的字节数（复制之后量出来的，不是客户端声明的）
+     */
+    record StagedImage(String relativePath, String mime, long bytes) {
     }
 
     private List<String> listFiles(Path publicDir) {

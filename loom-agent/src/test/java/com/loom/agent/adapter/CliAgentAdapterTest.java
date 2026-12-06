@@ -1,6 +1,7 @@
 package com.loom.agent.adapter;
 
 import com.loom.agent.model.AgentDef;
+import com.loom.agent.model.AttachmentFile;
 import com.loom.agent.model.ModelDef;
 import com.loom.agent.model.ToolEvent;
 import com.loom.common.api.BizException;
@@ -18,6 +19,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.function.BooleanSupplier;
 
@@ -42,6 +44,10 @@ import static org.mockito.Mockito.when;
  * </ul>
  */
 class CliAgentAdapterTest {
+
+    /** 一张真 1×1 PNG：文件头对得上，内容随便，够断言"复制的是原图字节" */
+    private static final byte[] PNG_BYTES = Base64.getDecoder().decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8AAAwAB/wH+RwAAAABJRU5ErkJggg==");
 
     @TempDir
     Path tempDir;
@@ -580,10 +586,125 @@ class CliAgentAdapterTest {
         }
     }
 
+    // ------------------------------------------------------------ 图片（kind=cli）
+
+    @Test
+    @DisplayName("★ CLI 引擎带图 → 图片被复制进 public/_ref/，名字是 attachmentId + 正确扩展名")
+    void stagesImagesIntoRefDir() throws IOException {
+        // harness 的沙箱边界就是它的工作目录：给绝对路径它读不了（Read 被拒），
+        // 所以平台必须在**运行前**把图搬进站点里，否则用户看到的就是"目录内没找到图片"
+        AttachmentFile image = uploadedImage("att_abc123", "背景图.png", "image/png", "att_abc123.png");
+        Path script = harnessThatWrites("img-writer", "index.html", "bg-applied");
+
+        Sink sink = new Sink();
+        adapter.run(context(script, "把这张图作为页面背景", List.of(image)), sink);
+
+        Path staged = publicDir.resolve(CliAgentAdapter.REF_DIR).resolve("att_abc123.png");
+        assertThat(staged).exists();
+        assertThat(Files.readAllBytes(staged))
+                .as("复制的是原图字节，不是占位图")
+                .isEqualTo(PNG_BYTES);
+
+        // 用户能看见"图已经在站点里了"：否则他分不清"平台没收到图"和"harness 没看图"
+        assertThat(sink.tools).anyMatch(event -> "ref".equals(event.kind())
+                && String.valueOf(event.detail()).contains("_ref/att_abc123.png"));
+
+        // 反过来的证据也留着：上传目录那一份不是站点内容，harness 也没被要求去动它
+        assertThat(publicDir.resolve(CliAgentAdapter.REF_DIR)).isDirectoryContaining("glob:**att_abc123.png");
+    }
+
+    @Test
+    @DisplayName("★ 提示词给的是相对路径 _ref/xxx.png：不再出现 uploads/ 绝对路径")
+    void promptUsesRelativeRefPath() throws IOException {
+        AttachmentFile image = uploadedImage("att_abc123", "背景图.png", "image/png", "att_abc123.png");
+
+        String prompt = adapter.buildPrompt(promptContext("把这张图作为页面背景", List.of(image)));
+
+        assertThat(prompt)
+                .contains("已经放在站点的 _ref/ 目录下")
+                .contains("_ref/att_abc123.png")
+                .contains("image/png")
+                .contains("url('_ref/att_abc123.png')")
+                .contains("它在你的工作目录里")
+                // ★ 核心：绝对路径写进提示词，harness 读到的只会是"权限被拒"
+                .doesNotContain("uploads/")
+                .doesNotContain(image.path().toString())
+                // 图片是 harness 自己要用的素材，不是 base64（那是 kind=llm 的走法）
+                .doesNotContain("data:image")
+                // 旧文案让它在 public/ 下另存一份 —— 现在图本来就在站点里
+                .doesNotContain("不要修改、移动或复制进站点目录");
+
+        // 提示词里承诺"已经放在 _ref/"，那就必须真的在
+        assertThat(publicDir.resolve(CliAgentAdapter.REF_DIR).resolve("att_abc123.png")).exists();
+    }
+
+    @Test
+    @DisplayName("★ 用户上传的原始文件名不参与落盘：../../evil.png.png 不会造成任何路径穿越")
+    void originalFilenameNeverBecomesStagedName() throws IOException {
+        // 原始文件名是**客户端说了算**的字符串（可能带 ../、空格、控制字符），
+        // attachmentId 才是平台生成的。落盘名只能用后者。
+        AttachmentFile evilName = uploadedImage("att_evil", "../../evil.png.png", "image/png", "att_evil.png");
+        AttachmentFile evilId = uploadedImage("../../x", "../../y.png", "image/png", "att_evilid.png");
+        Path script = harnessThatWrites("img-writer2", "index.html", "two-images");
+
+        Sink sink = new Sink();
+        adapter.run(context(script, "用这两张图", List.of(evilName, evilId)), sink);
+
+        Path refDir = publicDir.resolve(CliAgentAdapter.REF_DIR);
+        List<String> names;
+        try (var walk = Files.list(refDir)) {
+            names = walk.map(path -> path.getFileName().toString()).sorted().toList();
+        }
+        // 名字完全由 id 派生：原始文件名（连它的扩展名）一个字符都没进来；
+        // 恶意 id 里的 . 和 / 都变成了下划线
+        assertThat(names).containsExactly("______x.png", "att_evil.png");
+        assertThat(names).allMatch(name -> name.matches("[A-Za-z0-9_-]+\\.[a-z0-9]+"));
+
+        // 没有任何东西被写到 _ref/ 之外
+        assertThat(siteRoot.resolve("evil.png.png")).doesNotExist();
+        assertThat(tempDir.resolve("evil.png.png")).doesNotExist();
+        assertThat(tempDir.resolve("y.png")).doesNotExist();
+    }
+
     // ------------------------------------------------------------ 辅助
 
     private RunContext context(Path script, String content) {
         return context(script, content, () -> false);
+    }
+
+    /** 带图片的一轮（cli 引擎）：图片来自 uploads/，在站点目录之外 */
+    private RunContext context(Path script, String content, List<AttachmentFile> images) {
+        return new RunContext("u_1", "site_1", "我的站点", "个人作品", publicDir,
+                cliEngine("\"" + script + "\""), model(), "", List.of(), content, 0, () -> false, images);
+    }
+
+    /** 只用来拼提示词的上下文（不跑进程） */
+    private RunContext promptContext(String content, List<AttachmentFile> images) {
+        return new RunContext("u_1", "site_1", "我的站点", "个人作品", publicDir,
+                cliEngine(shellCommand()), model(), "", List.of(), content, 0, () -> false, images);
+    }
+
+    /**
+     * 造一张"已经上传好"的图片：落在 {@code uploads/} 下（与生产落盘位置一致，在站点目录之外）。
+     *
+     * @param id       附件 id（生产上是 {@code att_...}，这里故意允许传脏值）
+     * @param filename 用户上传时的原始文件名（只用于展示，不该影响落盘）
+     * @param diskName 磁盘上的真实文件名
+     */
+    private AttachmentFile uploadedImage(String id, String filename, String mime, String diskName)
+            throws IOException {
+        Path uploadDir = tempDir.resolve("uploads").resolve("ses_1");
+        Files.createDirectories(uploadDir);
+        Path file = uploadDir.resolve(diskName);
+        Files.write(file, PNG_BYTES);
+        return new AttachmentFile(id, filename, mime, PNG_BYTES.length, file);
+    }
+
+    /** 一个"写一个文件就退出"的假 harness（带了图的一轮必须真的改动，否则会判成对话轮） */
+    private Path harnessThatWrites(String name, String file, String content) throws IOException {
+        return fakeHarness(name,
+                "@echo off\r\n> " + file + " echo " + content + "\r\nexit /b 0\r\n",
+                "#!/bin/sh\necho " + content + " > " + file + "\n");
     }
 
     private RunContext context(Path script, String content, BooleanSupplier cancelled) {

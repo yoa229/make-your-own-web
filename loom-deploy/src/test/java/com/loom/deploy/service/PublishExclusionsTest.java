@@ -44,6 +44,17 @@ class PublishExclusionsTest {
     }
 
     @Test
+    @DisplayName("★ _ref/ 里的图片照样发布：用户就是要拿它当背景图")
+    void refDirImagesArePublishable() {
+        // _ref/ 是 CliAgentAdapter 放"用户随消息附上的图片"的地方（harness 只能读工作目录，
+        // 所以平台先把图复制进站点）。它**不是**工程产物：排除掉的话，用户把图设成背景，
+        // 发布出去的页面就是一个 404 的图片链接。
+        assertThat(PublishExclusions.excluded(Path.of("_ref"))).isFalse();
+        assertThat(PublishExclusions.isContent(Path.of("_ref", "att_abc123.png"))).isTrue();
+        assertThat(PublishExclusions.isContent(Path.of("_ref", "att_abc123.webp"))).isTrue();
+    }
+
+    @Test
     @DisplayName("★ 正常资源一律保留：图片 / 字体 / css / js / 子页面")
     void realAssetsAreKept() {
         assertThat(PublishExclusions.isContent(Path.of("index.html"))).isTrue();

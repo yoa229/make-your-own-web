@@ -31,7 +31,10 @@ import java.util.function.BooleanSupplier;
  *                    （历史里的文字已经够表达"之前聊过什么"了）。
  *                    两种适配器的用法不同：{@code llm}（自研 loop）把它们编成
  *                    {@code image_url} / {@code image} 块发给模型 API；
- *                    {@code cli}（harness）只能把本地路径写进提示词，让它自己去读。
+ *                    {@code cli}（harness）把它们<b>复制进站点工作区的 {@code _ref/}</b>，
+ *                    提示词里给出相对路径 —— 不能只给上传目录的绝对路径：harness 的沙箱边界
+ *                    就是它的工作目录，读站外文件会被它自己的权限系统拒掉
+ *                    （见 {@code CliAgentAdapter#stageImages}）。
  */
 public record RunContext(
         String userId,

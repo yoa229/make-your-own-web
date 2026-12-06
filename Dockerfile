@@ -151,8 +151,16 @@ LABEL org.opencontainers.image.title="loom-backend" \
 # curl：给下面的 HEALTHCHECK 用（temurin 基础镜像里没有）。
 # ca-certificates：调上游模型 API（api-direct 引擎和两个 harness 都要走 HTTPS）靠它。
 # tzdata：OS 侧的时区数据（JVM 自己也有 tzdb，这里是为了 logs/date 也正确）。
+# ripgrep（二进制叫 rg）：★ claude-code 的 Glob / Grep 两个工具是**在内部 spawn `rg`** 实现的
+#      （不是自己遍历目录）。缺了 rg，这两个工具一调就是 `EPERM uv_spawn 'rg'` ——
+#      而我们的工具白名单是 Read,Write,Edit,Glob,Grep，等于五个里有两个一直不可用：
+#      harness 只能靠猜文件名，用户看到的就是"目录内没找到图片""当前目录为空？"。
+#      Ubuntu 24.04 官方仓库里有这个包（包名 ripgrep，落在 **universe**，官方 ubuntu 基础镜像
+#      默认就启用了该组件；可执行文件是 /usr/bin/rg），不需要额外的 apt 源。
+#      万一哪个基础镜像把 universe 关了，`apt-get install` 会当场报 "Unable to locate package"，
+#      构建直接失败 —— 不留一个"装了但没装成"的镜像；下面的 `rg --version` 是第二道验证。
 RUN apt-get update \
- && apt-get install -y --no-install-recommends git curl ca-certificates tzdata \
+ && apt-get install -y --no-install-recommends git curl ca-certificates tzdata ripgrep \
  && rm -rf /var/lib/apt/lists/*
 
 # ─────────────────────────────────────────── Node 运行时（真 harness 的前提）
@@ -203,9 +211,14 @@ ARG NPM_REGISTRY=https://registry.npmmirror.com
 ARG CLAUDE_CODE_VERSION=2.1.201
 ARG DSH_VERSION=0.1.2-rc.1
 
-# 装完**当场**验证可执行：`claude --version` / `dsh --version` 只要有一个跑不起来，
-# 构建就失败（缺 glibc、原生包没下下来、软链没建对，都会在这一步暴露），
-# 而不是等服务器上用户点了"发送"才发现引擎不可用。
+# 装完**当场**验证可执行：`claude --version` / `dsh --version` / `rg --version` 只要有一个
+# 跑不起来，构建就失败（缺 glibc、原生包没下下来、软链没建对、apt 漏装 ripgrep，
+# 都会在这一步暴露），而不是等服务器上用户点了"发送"才发现引擎不可用。
+#
+# ★ 为什么 `rg --version` 要单独成一条命令、而不是塞进上面那串 echo：
+#   `echo "$(xxx --version)"` 的退出码是 echo 的（永远是 0）—— 命令失败也照样打出空行，
+#   构建照样绿。只有把 `rg --version` 写成一条独立命令，`set -e` 才会真的让构建失败。
+#   它检查的是**容器内 PATH 上的 rg**：claude 的 Glob / Grep 就是这么找它的。
 #
 # ★ npm 缓存挂载（--mount=type=cache,target=/root/.npm）
 #   这两个包合计约 460 MB（claude-code 里塞了个 ~235 MB 的 linux-x64 原生二进制，
@@ -237,7 +250,9 @@ RUN --mount=type=cache,target=/root/.npm \
     echo "[build] node    = $(node --version)"; \
     echo "[build] npm     = $(npm --version)"; \
     echo "[build] claude  = $(claude --version)"; \
-    echo "[build] dsh     = $(dsh --version)"
+    echo "[build] dsh     = $(dsh --version)"; \
+    echo "[build] rg      = $(rg --version | head -n1)"; \
+    rg --version > /dev/null
 
 # 非 root 运行。uid/gid 固定成 1001，方便宿主机排查属主（容器里没有别的 1001 用户）。
 # --create-home 会建出 /home/loom 并把属主设成 1001:1001 —— 这一步对 harness 是**硬要求**：
