@@ -67,10 +67,11 @@ import java.util.concurrent.atomic.AtomicReference;
  *   <li>用户点停止 → 同样杀树，抛 {@link RunCancelledException}；</li>
  *   <li><b>站点目录之外被动过</b> → {@link OutsideChangeGuard} 记 ERROR 日志并抛
  *       {@link ErrorCode#HARNESS_OUTSIDE_WRITE}。</li>
- *   <li>正常结束但 {@code public/} <b>一个文件都没动</b> → 报错并附上输出尾部。
+ *   <li>正常结束但 {@code public/} <b>一个文件都没动</b>、<b>也没回话</b> → 报错并附上输出尾部。
  *       这条最重要：否则用户会看到"成功了"却什么都没变，然后去怀疑模型。
  *       "动过"包含<b>harness 自己 {@code git commit} 的情形</b>（{@link WorkspaceDiff} 三路并集）——
- *       不受限的 harness 提交之后工作区是干净的，别把它的成果判成零改动。</li>
+ *       不受限的 harness 提交之后工作区是干净的，别把它的成果判成零改动。
+ *       "回话"的判据见下面那条。</li>
  * </ol>
  *
  * <p><b>另有一条不参与成败的判定</b>：这一轮运行期间<b>别的站点</b>的工作区有没有被动过
@@ -78,9 +79,25 @@ import java.util.concurrent.atomic.AtomicReference;
  * <b>不让本轮失败</b> —— 站点之间互相看不见是当前容器隔离的真实缺口，
  * 但那个信号有竞态噪声，不该有废掉一整轮成果的权限。详见 {@code OutsideChangeGuard} 的类注释。
  *
- * <p><b>但零改动本身不等于失败</b>：{@code exit == 0} 且解析出了 assistant 正文时，
- * 那是<b>合法的对话轮</b>（寒暄 / 提问 / 澄清需求本来就不该改文件），这里只推一张
- * "本轮没有改动文件"的卡然后正常返回。只有"退出码非零"或"既没改文件、也没说话"才抛错。
+ * <p><b>但零改动本身不等于失败</b>：{@code exit == 0} 且 harness <b>确实回了话</b>时，
+ * 那是<b>合法的对话轮</b>（寒暄 / 提问 / 澄清需求本来就不该改文件），这里只记一条
+ * INFO 日志然后正常返回 —— <b>不推任何提示性事件</b>：对话轮是正常结果，
+ * 用户明确要求"没有新增也不用提示"（那条卡片以前会在对话里弹一下，纯噪声）。
+ * 只有"退出码非零"或"既没改文件、也没说话"才抛错。
+ *
+ * <h3>「回了话」到底怎么判：两条通道都算</h3>
+ * harness 把正文吐到 stdout 上有<b>两种形态</b>，缺一不可：
+ * <ul>
+ *   <li><b>stream-json</b>（{@code claude --output-format stream-json}）→ 解析出
+ *       {@code assistant} 消息里的 text 块，走 {@link HarnessOutputParser.Listener#text}；</li>
+ *   <li><b>纯文本</b>（{@code dsh} 这类）→ 每一行都是认不出的原文，走
+ *       {@link HarnessOutputParser.Listener#raw} 兜底通道。</li>
+ * </ul>
+ * 所以判据是 {@code exit == 0 && (解析出过 assistant 正文 || raw 兜底输出足够长)}，
+ * "足够长"= 去掉首尾空白后累计 {@link #RAW_REPLY_MIN_CHARS} 字（理由见该常量）。
+ * <b>只认前者是线上真实事故</b>：dsh 输出纯文本，正文全走 raw，于是它答得再完整
+ * 也会被判成"没有给出可供展示的回复"。而"够长"这一半挡的是另一个方向 ——
+ * 只打一行 {@code nothing-to-do} 就退出的坏 harness 不该被当成正常回答。
  *
  * <h3>命令不可用时报 {@code 40012}；开发机上最常见的原因</h3>
  * {@code engines.command} 的第一个 token 靠 {@code PATH} 解析：解析不到时
@@ -103,6 +120,32 @@ public class CliAgentAdapter implements AgentAdapter {
 
     /** 失败时回贴多少字输出（够看清一行 EPERM / 登录提示，又不会把 SSE 撑爆） */
     private static final int TAIL_CHARS = 3000;
+
+    /**
+     * 纯文本 harness 的 <b>raw 兜底输出</b>要多长，才算它真的回了一段话。
+     *
+     * <h3>为什么需要这个数</h3>
+     * 零改动时判断"这轮算不算对话轮"要回答一个问题：harness <b>说话了没有</b>？
+     * 而正文有<b>两条通道</b>：stream-json 的 assistant text 走 {@code text()}，
+     * 纯文本（{@code dsh} 这类）走 {@code raw()}。以前只认前者，于是 dsh 一次
+     * "答得很完整、但没改文件"的对话被判成「没有给出可供展示的回复」——
+     * 线上真实反馈，dsh 一直有这个问题，claude-code 因为吐 stream-json 才躲过去。
+     *
+     * <h3>为什么是 40</h3>
+     * 两头都要挡住：
+     * <ul>
+     *   <li>太严 → dsh 的正文（目录树 / 表格 / 汇总）明明几十上百行，却被判成没回话；</li>
+     *   <li>太松 → "只打一行 {@code nothing-to-do} 就退出"的坏 harness 会被当成正常回答，
+     *       那正是 {@code reportsZeroChangesWhenNothingHappens} 用例要守住的场景。</li>
+     * </ul>
+     * 40 字足够容纳一句真正的人话（"你好，我是织站的助手，告诉我你想做什么"约 22 字，
+     * 带上一句追问就过线），而 {@code nothing-to-do} 这种作业标记远远够不着。
+     *
+     * <p><b>判长度时先去掉首尾空白</b>（纯文本 harness 常在结尾打一串空行），
+     * 并且按<b>所有 raw 输出累加</b>算而不是单行：它常常一行只吐一小段
+     * （目录树一行一个文件），逐行判必然漏。
+     */
+    static final int RAW_REPLY_MIN_CHARS = 40;
 
     /** 提示词里最多列多少个现有文件 */
     private static final int MAX_LISTED_FILES = 40;
@@ -320,27 +363,30 @@ public class CliAgentAdapter implements AgentAdapter {
             // 这是**合法结果**：寒暄、提问、澄清需求本来就不该改文件。以前这里无条件抛
             // 「没有改动任何文件」，等于告诉用户"你的问候失败了"。
             //
-            // 所以判据改成三条同时满足才算成功：
+            // 所以判据是三条同时满足才算成功：
             //   ① exit == 0（harness 自己认为成功）
-            //   ② 它确实说了话（有可展示的回复，而不是闷头跑完什么都没发生）
+            //   ② 它确实说了话（{@link Capture#sawReply()}：stream-json 的 assistant 正文，
+            //      或者纯文本 harness 足够长的 raw 输出 —— 两条通道都可能是正文）
             //   ③ 没有站外改动（上面 checkOutsideChanges 已经过）
-            String said = capture.replyText();
-            if (exit == 0 && capture.sawAssistantText() && !said.isBlank()) {
-                sink.tool(event("check", "本轮没有改动文件",
-                        "harness 回复了内容，但没有修改站点文件（对话轮）", 60));
-                log.info("[agent] CLI 适配器完成（对话轮，无文件改动）：engine={} exit=0 回复 {} 字",
-                        agent.getId(), said.length());
+            if (exit == 0 && capture.sawReply()) {
+                // ★ 对话轮**不推任何事件**：没有文件新增本来就是正常结果，
+                //   以前那张 "本轮没有改动文件" 的 check 卡会把一次正常的问答
+                //   显示成一条像告警的步骤，用户明确要求去掉。日志留着给运维看。
+                log.info("[agent] CLI 适配器完成（对话轮，无文件改动）：engine={} exit=0 回复 {} 字"
+                                + "（assistant 正文={}，raw {} 字）",
+                        agent.getId(), capture.replyText().length(),
+                        capture.sawAssistantText(), capture.rawReplyChars());
                 return;
             }
-            // 剩下的才是真失败：要么 harness 报错退出，要么它既没改文件也没说话
+            // 剩下的才是真失败：要么 harness 报错退出，要么它既没改文件也没说话。
+            // 只有两种原因：新判据下 sawReply() 为真就意味着 replyText() 非空，
+            // 所以"回了话但正文是空白"这一支已经不可能走到，不再写一段执行不到的文案。
             String why;
             if (exit != 0) {
                 why = "harness 以退出码 " + exit + " 结束，且没有改动任何文件";
-            } else if (!capture.sawAssistantText()) {
+            } else {
                 why = "harness 正常结束，但没有改动文件、也没有给出可供展示的回复"
                         + "（stdout 上只有杂项输出，可能是启动参数或鉴权有问题）";
-            } else {
-                why = "harness 正常结束，但既没有改动文件，也没有输出任何内容";
             }
             throw new IllegalStateException(why + "，这次改动没有生效。它的输出尾部：\n" + capture.tail()
                     + environmentHint);
@@ -826,7 +872,15 @@ public class CliAgentAdapter implements AgentAdapter {
         private final EventSink sink;
         private final RunContext context;
         private final StringBuilder reply = new StringBuilder();
-        /** 是否收到过**解析出来的** assistant 正文（区别于 stdout 上的杂项原文） */
+        /**
+         * raw 兜底通道收到的原文 —— 只用来量"够不够一段话"（{@link #sawReply()}）。
+         *
+         * <p>为什么要单独留一份：纯文本 harness 的正文全在 raw 通道上，
+         * 而 {@link #sawAssistantText} 永远不会为真。判长度要按<b>累加</b>算
+         * （目录树一行一个文件），所以得把整段攒下来，不能只看最后一行。
+         */
+        private final StringBuilder rawReply = new StringBuilder();
+        /** 是否收到过**解析出来的** assistant 正文（stream-json 那条通道） */
         private boolean sawAssistantText;
         /**
          * 是否收到过**逐轮**的 usage（assistant 消息里的 {@code message.usage}）。
@@ -889,9 +943,15 @@ public class CliAgentAdapter implements AgentAdapter {
             sink.delta(text);
         }
 
-        /** 认不出的原文：照样给用户看，但**不算**"模型回了一段话" */
+        /**
+         * 认不出的原文：照样给用户看，也算进"这一轮说了什么"。
+         *
+         * <p>为什么必须同时记进 {@link #rawReply}：纯文本 harness（dsh 这类）的<b>整段正文</b>
+         * 都走这条通道，一个字都不经过 {@link #text}。判据见 {@link #sawReply()}。
+         */
         @Override
         public void raw(String line) {
+            rawReply.append(line);
             reply.append(line);
             sink.delta(line);
         }
@@ -928,6 +988,30 @@ public class CliAgentAdapter implements AgentAdapter {
 
         private boolean sawAssistantText() {
             return sawAssistantText;
+        }
+
+        /**
+         * 这一轮 harness <b>到底回了话没有</b> —— 零改动的对话轮靠它判。
+         *
+         * <p><b>两条通道都可能是正文</b>：
+         * <ul>
+         *   <li>stream-json（claude-code）→ 解析出 assistant 的 text 块，走 {@link #text}，
+         *       {@link #sawAssistantText} 置真；</li>
+         *   <li>纯文本（dsh 这类）→ 每行都是认不出的原文，走 {@link #raw} 兜底通道，
+         *       {@code sawAssistantText} <b>永远是 false</b>。</li>
+         * </ul>
+         * 只认前者就是线上那个事故：dsh 答得再完整也会被判成"没有给出可供展示的回复"。
+         *
+         * <p>raw 这一路要求<b>去掉首尾空白后累计至少 {@link #RAW_REPLY_MIN_CHARS} 字</b>：
+         * 一行 {@code nothing-to-do} 之类的作业标记不该被当成正常回答。
+         */
+        private boolean sawReply() {
+            return sawAssistantText || rawReplyChars() >= RAW_REPLY_MIN_CHARS;
+        }
+
+        /** raw 兜底通道累计的正文字数（去掉首尾空白之后；所有 raw 输出 <b>累加</b>，不是单行） */
+        private int rawReplyChars() {
+            return rawReply.toString().strip().length();
         }
 
         private String replyText() {

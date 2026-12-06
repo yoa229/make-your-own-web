@@ -48,8 +48,13 @@ public class ArtifactVerifier {
         if (!Files.isDirectory(publicDir)) {
             throw invalid("站点还没有任何产物，先和 Agent 对话生成一版");
         }
+        // ★ 入口必须在<b>根目录</b>：nginx 的 location /s/ 只认 /s/<slug>/index.html，
+        //   一个躺在 pages/index.html 里的漂亮首页照样让 /s/<slug>/ 403（线上就是这样）。
+        //   文案要指路，不能只说"缺少 index.html" —— 用户不知道是哪个 index.html、该改哪。
         if (!Files.isRegularFile(publicDir.resolve("index.html"))) {
-            throw invalid("缺少 index.html，无法作为站点入口");
+            throw invalid("站点根目录缺少 index.html，发布已取消。"
+                    + "AI 可能把页面写成了别的文件名（如 home.html），或者放进了子目录。"
+                    + "请让 AI 把首页写成 public/index.html。");
         }
 
         List<String> problems = new ArrayList<>();

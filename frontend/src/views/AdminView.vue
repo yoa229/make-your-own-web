@@ -1609,7 +1609,19 @@ function deploySize(d: DeploymentEntry): string {
         <div v-for="d in deployments" :key="d.siteId" class="admin-row" :style="deploymentCols">
           <div class="admin-user"><div><b>{{ d.name }}</b><small>{{ d.slug }}</small></div></div>
           <span>{{ d.ownerNickname || "—" }}</span>
-          <span class="status-pill" :class="'status-' + app.statusTone(d.siteStatus)"><i /> {{ app.statusLabel(d.siteStatus) }}</span>
+          <span class="admin-site-status">
+            <span class="status-pill" :class="'status-' + app.statusTone(d.siteStatus)"><i /> {{ app.statusLabel(d.siteStatus) }}</span>
+            <!--
+              发布漂移角标：库里 PUBLISHED，但磁盘上没有 deploy/s/<slug>/index.html。
+              只标记，不给操作 —— 修不修、怎么修由管理员决定（后端也不会自动重发）。
+              悬停看原因（driftReason 可能是 undefined：后端的 non_null 序列化会省掉空值）。
+            -->
+            <span
+              v-if="d.drift"
+              class="mini-tag drift-tag"
+              :title="d.driftReason || '磁盘上没有发布产物（deploy/s/<slug>/index.html）'"
+            >产物漂移</span>
+          </span>
           <span class="mono">{{ latestDeploy(d) }}</span>
           <span class="mono">{{ deploySize(d) }}</span>
           <span class="mono">{{ d.deployCount }}</span>

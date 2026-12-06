@@ -3,8 +3,10 @@ package com.loom.admin.service;
 import com.loom.admin.AdminTestApplication;
 import com.loom.admin.dto.AdminDtos;
 import com.loom.common.api.PageQuery;
+import com.loom.common.util.FileOps;
 import com.loom.common.util.IdGen;
 import com.loom.common.util.Timestamps;
+import com.loom.common.workspace.WorkspaceStore;
 import com.loom.deploy.model.DeployStatus;
 import com.loom.deploy.model.Deployment;
 import com.loom.deploy.repository.DeploymentMapper;
@@ -21,6 +23,9 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -58,6 +63,10 @@ class AdminDeploymentsTest {
     @Autowired
     private DeploymentMapper deploymentMapper;
 
+    /** 发布产物目录（{@code {data}/deploy/s}）：漂移检查必须打真实磁盘 */
+    @Autowired
+    private WorkspaceStore workspace;
+
     private User owner;
 
     @BeforeEach
@@ -87,6 +96,9 @@ class AdminDeploymentsTest {
         assertThat(row.bytes()).isEqualTo(300);
         assertThat(row.deployCount()).isEqualTo(2);
         assertThat(row.lastDeployedAt()).isNotNull();
+        // DRAFT 站点即使有 LIVE 记录也不算漂移：非 PUBLISHED 本来就不该有"在线产物"这个承诺
+        assertThat(row.drift()).isFalse();
+        assertThat(row.driftReason()).isNull();
     }
 
     @Test
@@ -263,6 +275,40 @@ class AdminDeploymentsTest {
         assertThat(admin.deployments(PageQuery.of(0, 50)).items()).hasSize(2);
     }
 
+    @Test
+    @DisplayName("★ 发布漂移：PUBLISHED 但磁盘上没有 deploy/s/{slug}/index.html → drift=true + 原因")
+    void publishedSiteWithoutArtifactIsDrift() throws IOException {
+        Site site = aliveSite("site_drift01", "漂了的站", "drift-me");
+        live(site, 1, 2, 100);
+        publish(site);
+
+        Path artifact = workspace.deploySiteDir("drift-me");
+        FileOps.deleteTree(artifact); // 从"没有产物"这个现实出发（手工清理过 deploy/s/）
+        try {
+            AdminDtos.DeploymentView row = rowOf(site);
+            assertThat(row.siteStatus()).isEqualTo(SiteStatus.PUBLISHED.name());
+            assertThat(row.drift()).isTrue();
+            assertThat(row.driftReason()).contains("deploy/s/drift-me/");
+
+            // 启动时的核查走同一套判据（每条的 WARN 在 AdminService 里打）
+            assertThat(admin.auditPublishedDrift())
+                    .extracting(AdminService.PublishedDrift::siteId)
+                    .contains(site.getId());
+
+            // 产物回来了 → 不再漂（检测是只读的，不会自己重建任何东西）
+            Files.createDirectories(artifact);
+            Files.writeString(artifact.resolve("index.html"), "<html>回来了</html>");
+
+            AdminDtos.DeploymentView healed = rowOf(site);
+            assertThat(healed.drift()).isFalse();
+            assertThat(healed.driftReason()).isNull();
+            assertThat(admin.auditPublishedDrift()).isEmpty();
+        } finally {
+            // @Transactional 只回滚数据库，磁盘要自己清（否则会影响后面跑的用例）
+            FileOps.deleteTree(artifact);
+        }
+    }
+
     // ------------------------------------------------------------ 造数据
 
     private Site aliveSite(String id, String name, String slug) {
@@ -274,6 +320,22 @@ class AdminDeploymentsTest {
         site.setStatus(SiteStatus.DRAFT);
         siteMapper.insert(site);
         return site;
+    }
+
+    /** 把这个站点置成"已公开"：此后磁盘上就该有产物，否则就是漂移 */
+    private void publish(Site site) {
+        site.setStatus(SiteStatus.PUBLISHED);
+        site.setPublishedAt(Timestamps.now());
+        site.setUpdatedAt(Timestamps.now());
+        siteMapper.updateById(site);
+    }
+
+    /** 部署记录列表里属于这个站点的那一行 */
+    private AdminDtos.DeploymentView rowOf(Site site) {
+        return admin.deployments(PageQuery.of(0, 50)).items().stream()
+                .filter(row -> row.siteId().equals(site.getId()))
+                .findFirst()
+                .orElseThrow();
     }
 
     private void live(Site site, int version, int files, long bytes) {

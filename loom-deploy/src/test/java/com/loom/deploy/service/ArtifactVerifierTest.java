@@ -53,15 +53,27 @@ class ArtifactVerifierTest {
     }
 
     @Test
-    @DisplayName("缺少 index.html 被拒绝")
+    @DisplayName("★ 缺少 index.html 被拒绝：文案要说清可能原因（别的文件名 / 子目录）并指路")
     void rejectsWithoutIndex() throws IOException {
         write("about.html", "<html></html>");
 
         assertThatThrownBy(() -> verifier().verify(publicDir, 100, 10))
                 .isInstanceOf(BizException.class)
-                .hasMessageContaining("缺少 index.html")
+                .hasMessageContaining("站点根目录缺少 index.html，发布已取消")
+                .hasMessageContaining("home.html")
+                .hasMessageContaining("public/index.html")
                 .extracting(e -> ((BizException) e).errorCode())
                 .isEqualTo(ErrorCode.ARTIFACT_INVALID);
+    }
+
+    @Test
+    @DisplayName("★ index.html 只在子目录里也不算：入口必须是根目录那一份")
+    void rejectsIndexOnlyInSubdirectory() throws IOException {
+        write("pages/index.html", "<html></html>");
+
+        assertThatThrownBy(() -> verifier().verify(publicDir, 100, 10))
+                .isInstanceOf(BizException.class)
+                .hasMessageContaining("站点根目录缺少 index.html");
     }
 
     @Test

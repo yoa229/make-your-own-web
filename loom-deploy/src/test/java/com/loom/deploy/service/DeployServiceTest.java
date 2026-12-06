@@ -5,6 +5,7 @@ import com.loom.common.api.ErrorCode;
 import com.loom.common.config.LoomProperties;
 import com.loom.common.settings.AppSetting;
 import com.loom.common.settings.SettingsService;
+import com.loom.common.util.FileOps;
 import com.loom.common.workspace.WorkspaceStore;
 import com.loom.deploy.DeployTestApplication;
 import com.loom.deploy.model.DeployStatus;
@@ -160,6 +161,71 @@ class DeployServiceTest {
                 assertThat(files.count()).isZero();
             }
         }
+    }
+
+    @Test
+    @DisplayName("★ 根目录没有 index.html（只有 home.html）→ 发布被拒，并指出可能原因")
+    void missingIndexHtmlIsRejected() throws IOException {
+        Path publicDir = workspace.publicDir(SITE);
+        Files.createDirectories(publicDir);
+        // AI 常犯的错：把首页写成 home.html / main.html，或者塞进了子目录
+        Files.writeString(publicDir.resolve("home.html"), "<html>首页写错了名字</html>");
+
+        assertThatThrownBy(() -> deploy.deploy(SITE, SLUG, 1))
+                .isInstanceOf(BizException.class)
+                .hasMessageContaining("站点根目录缺少 index.html，发布已取消")
+                // 文案要指路：说清可能是"别的文件名"或"子目录"，以及正确写法
+                .hasMessageContaining("home.html")
+                .hasMessageContaining("子目录")
+                .hasMessageContaining("public/index.html")
+                .extracting(e -> ((BizException) e).errorCode())
+                .isEqualTo(ErrorCode.ARTIFACT_INVALID);
+
+        // 目标目录没被碰过，库里留下一条 FAILED（"发起过一次发布"必须留痕）
+        assertThat(workspace.deploySiteDir(SLUG)).doesNotExist();
+        assertThat(deploy.history(SITE))
+                .extracting(Deployment::getStatus)
+                .contains(DeployStatus.FAILED);
+    }
+
+    @Test
+    @DisplayName("★ index.html 只在子目录里也不算：nginx 的 /s/<slug>/ 只认根目录那一份")
+    void indexInSubdirectoryIsNotEnough() throws IOException {
+        Path publicDir = workspace.publicDir(SITE);
+        Files.createDirectories(publicDir.resolve("pages"));
+        Files.writeString(publicDir.resolve("pages").resolve("index.html"), "<html>藏在子目录</html>");
+
+        assertThatThrownBy(() -> deploy.deploy(SITE, SLUG, 1))
+                .isInstanceOf(BizException.class)
+                .hasMessageContaining("站点根目录缺少 index.html");
+        assertThat(workspace.deploySiteDir(SLUG)).doesNotExist();
+    }
+
+    @Test
+    @DisplayName("★ 发布漂移：手工删掉 deploy/s/<slug>/ 之后，缺失原因能被检测到（只报不修）")
+    void driftIsDetectedAfterArtifactIsGone() throws IOException {
+        writeSite("<html>v1</html>");
+        deploy.deploy(SITE, SLUG, 1);
+
+        // 一致时：返回 null（"没漂"）
+        assertThat(deploy.missingArtifactReason(SLUG)).isNull();
+
+        // 排查问题的人常干的事：把产物目录删掉
+        Path deployed = workspace.deploySiteDir(SLUG);
+        FileOps.deleteTree(deployed);
+        assertThat(deploy.missingArtifactReason(SLUG))
+                .as("目录都没了")
+                .contains("deploy/s/" + SLUG + "/");
+
+        // 目录在、但首页没了（半删 / 卷挂载出问题）
+        Files.createDirectories(deployed);
+        assertThat(deploy.missingArtifactReason(SLUG))
+                .as("目录在、index.html 不在")
+                .contains("index.html");
+
+        // 补回首页 → 又一致了（检测是只读的，不会顺手重建任何东西）
+        Files.writeString(deployed.resolve("index.html"), "<html>v1</html>");
+        assertThat(deploy.missingArtifactReason(SLUG)).isNull();
     }
 
     @Test

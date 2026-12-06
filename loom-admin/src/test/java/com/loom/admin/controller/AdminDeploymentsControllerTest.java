@@ -61,6 +61,9 @@ class AdminDeploymentsControllerTest {
                 .andExpect(jsonPath("$.data.items[0].bytes").value(4345))
                 .andExpect(jsonPath("$.data.items[0].deployCount").value(2))
                 .andExpect(jsonPath("$.data.items[0].lastDeployedAt").exists())
+                // 漂移标记：这个假数据里没有磁盘，所以两条都是"一致"（drift=false）
+                .andExpect(jsonPath("$.data.items[0].drift").value(false))
+                .andExpect(jsonPath("$.data.items[0].driftReason").doesNotExist())
                 // 旧形状的"每一次"字段不该再出现
                 .andExpect(jsonPath("$.data.items[0].id").doesNotExist())
                 .andExpect(jsonPath("$.data.items[0].url").doesNotExist())
@@ -153,6 +156,10 @@ class AdminDeploymentsControllerTest {
     /**
      * 固定两份数据（一个正常站点 + 一个只剩撤除记录的站点），
      * 并记下服务层收到的分页参数 —— 参数夹紧发生在 Controller 里，必须从这里看。
+     *
+     * <p>{@code drift / driftReason} 传 {@code false / null}：这里只钉 HTTP 形状，
+     * 真正的漂移判定（磁盘上有没有 {@code deploy/s/{slug}/index.html}）在
+     * {@code AdminDeploymentsTest} 里打真实数据库 + 真实目录。
      */
     private static final class RecordingAdmin extends AdminService {
 
@@ -168,9 +175,10 @@ class AdminDeploymentsControllerTest {
             return PageResult.of(
                     List.of(
                             new AdminDtos.DeploymentView("site_1", "senye", "森野花房", "林知夏",
-                                    "PUBLISHED", 2, "LIVE", 3, 4345, 2, "2026-12-05T04:20:00Z"),
+                                    "PUBLISHED", 2, "LIVE", 3, 4345, 2, "2026-12-05T04:20:00Z",
+                                    false, null),
                             new AdminDtos.DeploymentView("site_2", "rm-only", "撤下来的站", "林知夏",
-                                    "READY", null, null, 0, 0, 0, null)),
+                                    "READY", null, null, 0, 0, 0, null, false, null)),
                     2L, query.page(), query.size());
         }
     }

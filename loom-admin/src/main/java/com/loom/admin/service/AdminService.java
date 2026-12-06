@@ -17,6 +17,7 @@ import com.loom.deploy.model.SiteDeploymentSummary;
 import com.loom.deploy.service.DeployService;
 import com.loom.site.dto.SiteDtos;
 import com.loom.site.model.Site;
+import com.loom.site.model.SiteStatus;
 import com.loom.site.repository.SiteMapper;
 import com.loom.site.service.SiteService;
 import com.loom.user.model.Role;
@@ -29,6 +30,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.List;
@@ -671,6 +673,9 @@ public class AdminService {
      *       站点从没上线过就没上线过，不编一个 v0 出来；</li>
      *   <li>分页作用在<b>站点维度</b>：一页 {@code size} 行 = 一页 {@code size} 个站点，
      *       {@code total} 是站点数，不是记录数（见 {@link DeployService#pageSiteIdsByLastDeploy}）。</li>
+     *   <li>顺带标出<b>发布漂移</b>：{@code PUBLISHED} 但磁盘上没有 {@code deploy/s/{slug}/index.html}
+     *       的行带上 {@code drift=true} + {@code driftReason}（漂移的成因与"为什么不自动修"见
+     *       {@link #auditPublishedDrift()}）。</li>
      * </ol>
      *
      * <h3>两步走：先分页查站点，再对这批站点取聚合</h3>
@@ -703,12 +708,65 @@ public class AdminService {
                     if (site == null || summary == null) {
                         return null;
                     }
+                    // 只有 PUBLISHED 的行才可能"漂"：其它状态本来就不该有产物
                     return AdminDtos.DeploymentView.of(
-                            site, nicknameOf(site.getOwnerId()), summary);
+                            site, nicknameOf(site.getOwnerId()), summary, driftReasonOf(site));
                 })
                 .filter(Objects::nonNull)
                 .toList();
         return query.result(views, siteIds.total());
+    }
+
+    /**
+     * 启动时核查<b>发布漂移</b>：{@code status='PUBLISHED'} 且未删除的站点，
+     * 磁盘上是否真有 {@code deploy/s/{slug}/index.html}。
+     *
+     * <h3>为什么要查</h3>
+     * 产物在磁盘上、状态在 MySQL 里，两者可能分叉：手工清过 {@code deploy/s/}、
+     * 换机器只恢复了数据库、卷挂载掉了…… 站点中心里它还是"已公开"，点进去却 404。
+     * 这件事只会体现在用户投诉里，不查就永远没人知道。
+     *
+     * <p><b>只报告，不自动修复</b>：自动重新发布要重读站点工作区，可能把用户没准备好的
+     * 新内容推上线，风险远大于收益。每条漂移都打 WARN，运维看到后自己决定重发还是下线。
+     *
+     * @return 漂移列表（没有漂移时为空）；调用方用它的 size 决定汇总日志的措辞
+     */
+    public List<PublishedDrift> auditPublishedDrift() {
+        List<Site> published = siteMapper.selectList(new LambdaQueryWrapper<Site>()
+                .eq(Site::getStatus, SiteStatus.PUBLISHED)
+                .isNull(Site::getDeletedAt));
+        List<PublishedDrift> drifted = new ArrayList<>();
+        for (Site site : published) {
+            String reason = driftReasonOf(site);
+            if (reason == null) {
+                continue;
+            }
+            drifted.add(new PublishedDrift(site.getId(), site.getSlug(), reason));
+            log.warn("[admin] 发布漂移：站点 {}（{}）状态是 PUBLISHED，但{}；不会自动修复，请人工确认",
+                    site.getId(), site.getSlug(), reason);
+        }
+        return List.copyOf(drifted);
+    }
+
+    /**
+     * 一处发布漂移：库里说这个站点已公开，磁盘上没有产物。
+     *
+     * @param reason 给人看的一句话（来自 {@link DeployService#missingArtifactReason(String)}）
+     */
+    public record PublishedDrift(String siteId, String slug, String reason) {
+    }
+
+    /**
+     * 这个站点的产物有没有漂（见 {@link #auditPublishedDrift()}）。
+     *
+     * <p>非 {@code PUBLISHED} 一律视为"没漂"：撤下来的站点目录被删掉是<b>正常行为</b>
+     * （{@code undeploy} 就是这么做的），报出来只会是噪声。
+     */
+    private String driftReasonOf(Site site) {
+        if (site.getStatus() != SiteStatus.PUBLISHED) {
+            return null;
+        }
+        return deploy.missingArtifactReason(site.getSlug());
     }
 
     /**

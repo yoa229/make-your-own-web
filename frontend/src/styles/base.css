@@ -1510,4 +1510,19 @@ h1, h2, h3, h4, p { margin: 0; }
   text-decoration: underline;
 }
 
+/* ---------------------------------------------------------------------------
+ * 部署漂移角标（管理台 → 部署记录）
+ *
+ * 后端在 GET /api/admin/deployments 的每一行里带 drift / driftReason：
+ * 站点状态是 PUBLISHED，磁盘上却没有 deploy/s/<slug>/index.html
+ * （手工清过产物目录、换机器只恢复了数据库、卷挂载掉了……）。
+ * 只加一个角标，不给这一行加操作：修不修、怎么修是人的决定（后端也不会自动重发）。
+ * ------------------------------------------------------------------------- */
+.admin-site-status { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.mini-tag.drift-tag {
+  background: color-mix(in srgb, var(--coral) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--coral) 40%, transparent);
+  color: var(--coral);
+}
+
 

@@ -3,6 +3,7 @@ package com.loom.common.workspace;
 import com.loom.common.api.BizException;
 import com.loom.common.api.ErrorCode;
 import com.loom.common.config.LoomProperties;
+import com.loom.common.util.FileOps;
 import org.springframework.stereotype.Component;
 
 import java.io.IOException;
@@ -81,9 +82,17 @@ public class WorkspaceStore {
 
     // ------------------------------------------------------------ 发布产物
 
-    /** Nginx 的 {@code location /s/} 映射到这一层 */
+    /**
+     * Nginx 的 {@code location /s/} 映射到这一层。
+     *
+     * <p>两层目录都用 {@link FileOps#ensureReadableDirectory} 建：它们没有被
+     * {@code FileOps.copyTree} 覆盖（那是产物<b>内部</b>的权限），只能在这里归一化成
+     * 0755。否则 umask 是 {@code 077} 的进程会把它们建成 {@code 0700}，
+     * nginx 以另一个 uid 运行时连目录都进不去，整片站点一起 403（见线上事故）。
+     */
     public Path deployRoot() {
-        return ensureDirectory(dataRoot.resolve("deploy").resolve("s"));
+        Path deploy = FileOps.ensureReadableDirectory(dataRoot.resolve("deploy"));
+        return FileOps.ensureReadableDirectory(deploy.resolve("s"));
     }
 
     public Path deploySiteDir(String slug) {

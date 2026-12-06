@@ -42,9 +42,13 @@ final class HarnessOutputParser {
         /**
          * 认不出的原文（非 JSON 行、解析失败的 JSON）。
          *
-         * <p>和 {@link #text} 分开是为了让上层能区分"它真的回了一段话"与
-         * "它只是往 stdout 里打了点东西" —— 后者不该被当成对话轮的回复。
-         * 默认实现并入 {@code text}，老的实现与测试不用改。
+         * <p>和 {@link #text} 分开是为了让上层能区分"解析出来的 assistant 正文"与
+         * "认不出的原文"。<b>但两者都可能是真正的回答</b>：{@code claude} 吐 stream-json
+         * 走 {@link #text}，{@code dsh} 这类纯文本 harness 的整段正文都走这里。
+         * 所以上层判"它说没说话"时两条通道都要认（见 {@code CliAgentAdapter#sawReply()}），
+         * 只是 raw 这条路要额外要求输出足够长 —— 否则一行作业标记也会被当成回答。
+         *
+         * <p>默认实现并入 {@code text}，老的实现与测试不用改。
          */
         default void raw(String line) {
             text(line);

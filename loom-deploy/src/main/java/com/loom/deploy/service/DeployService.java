@@ -201,6 +201,38 @@ public class DeployService {
                 && Files.isRegularFile(workspace.deploySiteDir(slug).resolve("index.html"));
     }
 
+    /**
+     * 发布漂移：数据库说这个站点已公开，磁盘上却拿不到能访问的首页。
+     *
+     * <h3>什么情况会漂</h3>
+     * <ul>
+     *   <li>手工清过 {@code deploy/s/}（排查时删产物目录是常见动作）；</li>
+     *   <li>换机器 / 恢复数据库但没恢复产物目录（产物不进 MySQL）；</li>
+     *   <li>卷挂载掉了，或者挂错了一层 —— 目录在、文件不在。</li>
+     * </ul>
+     * 此时 {@code sites.status} 仍是 {@code PUBLISHED}：站点中心里它挂着"已公开"，
+     * 用户点进去却是 404/403，管理端也看不出来。
+     *
+     * <p><b>只对 {@code PUBLISHED} 有意义</b>，但本方法不判状态 —— 状态归站点模块，
+     * 这里只回答"磁盘上有没有东西"（依赖方向见类注释：deploy 不认识 site）。
+     *
+     * <p><b>只报告，不修复</b>：自动重新发布要再读一遍站点工作区，可能把用户没准备好的
+     * 内容推上线；发现漂移之后要不要重发，是人的决定。
+     *
+     * @param slug 站点标识
+     * @return 不一致的原因（直接给人看）；一致时返回 {@code null}
+     */
+    public String missingArtifactReason(String slug) {
+        Path dir = workspace.deploySiteDir(slug);
+        if (!Files.isDirectory(dir)) {
+            return "磁盘上没有发布产物目录：deploy/s/" + slug + "/";
+        }
+        if (!Files.isRegularFile(dir.resolve("index.html"))) {
+            return "发布产物目录里没有 index.html：deploy/s/" + slug + "/index.html";
+        }
+        return null;
+    }
+
     public String urlOf(String slug) {
         return "/s/" + slug + "/";
     }

@@ -39,15 +39,46 @@ import static org.mockito.Mockito.when;
  * <p>三条关键路径各有用例：
  * <ul>
  *   <li>写了文件 → 检测到改动并发 tool 事件；</li>
- *   <li>什么都没写 → 报「零改动」；</li>
+ *   <li>什么都没写、也没回话 → 报「零改动」；</li>
  *   <li>命令不存在 → 报「未安装」，且<b>不回退</b>到 LLM 适配器。</li>
  * </ul>
+ *
+ * <p>还有一条容易漏的：<b>零改动但回了话</b>是合法的对话轮。<b>「回了话」有两条通道</b> ——
+ * stream-json 的 assistant text（claude-code）与纯文本 raw 输出（dsh）都算正文，
+ * 后者还要求够长，见 {@link CliAgentAdapter#RAW_REPLY_MIN_CHARS}。
  */
 class CliAgentAdapterTest {
 
     /** 一张真 1×1 PNG：文件头对得上，内容随便，够断言"复制的是原图字节" */
     private static final byte[] PNG_BYTES = Base64.getDecoder().decode(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8AAAwAB/wH+RwAAAABJRU5ErkJggg==");
+
+    /**
+     * {@code dsh} 那种纯文本回答的形状：目录树 + 表格 + 汇总 + 主动追问，200 字以上。
+     *
+     * <p>纯 ASCII，理由和别的假 harness 一样：Windows 的 {@code .cmd} 按当前代码页
+     * 解释字节，中文写进去会被 echo 成乱码。这里要验的是<b>形态</b> ——
+     * "非 JSON 的、够长的多行正文"，不是那台服务器上的具体字符。
+     *
+     * <p>里面没有空行：cmd 的 {@code echo} 打空行会变成 "ECHO is on."。
+     */
+    private static final List<String> DIRECTORY_ANSWER = List.of(
+            "public/",
+            "+- index.html      2.4 KB",
+            "+- styles.css      1.1 KB",
+            "+- app.js          0.6 KB",
+            "+- assets/",
+            "   +- logo.svg     3.2 KB",
+            "   +- hero.jpg   124.0 KB",
+            "   +- fonts/",
+            "      +- inter.woff2  28.0 KB",
+            "---",
+            "Name          Type     Size",
+            "index.html    HTML     2.4 KB",
+            "styles.css    CSS      1.1 KB",
+            "app.js        JS       0.6 KB",
+            "7 files, about 160 KB in total.",
+            "Shall I add a footer credit line?");
 
     @TempDir
     Path tempDir;
@@ -167,7 +198,9 @@ class CliAgentAdapterTest {
         assertThatThrownBy(() -> adapter.run(context(script, "随便改改"), sink))
                 .isInstanceOf(IllegalStateException.class)
                 // ★ 这句是"没给出可供展示的回复"，不是"没有改动任何文件"：
-                //   stdout 上的杂项原文不算模型的回复，所以仍然要报错
+                //   一行 nothing-to-do 是作业标记，不是回答。
+                //   纯文本输出确实**也**算正文（dsh 就是这么说话的），但只有够长才算 ——
+                //   见 CliAgentAdapter.RAW_REPLY_MIN_CHARS，这条用例守的就是下限那一边。
                 .hasMessageContaining("没有给出可供展示的回复")
                 // 输出尾部要带上，否则用户没法排查
                 .hasMessageContaining("输出尾部");
@@ -177,7 +210,85 @@ class CliAgentAdapterTest {
     }
 
     @Test
-    @DisplayName("★ 对话轮：harness 回了话但没改文件（exit=0）→ 成功，不报错")
+    @DisplayName("★ 纯文本长输出 + 零改动 + exit 0 → 成功（dsh 这类 harness 的正文全在 raw 通道）")
+    void plainTextLongReplySucceedsAsConversationTurn() throws IOException {
+        // ★ 线上真实反馈：对 dsh 说「告诉我当前目录有什么文件，展示给我看」，
+        //   dsh 答得非常完整（树形目录 + 表格 + 汇总 + 追问），平台却报
+        //   「harness 正常结束，但没有改动文件、也没有给出可供展示的回复」。
+        //
+        //   根因：dsh 输出的是**纯文本**，每一行都是认不出的原文 → 走 raw() 兜底通道，
+        //   而 Capture.sawAssistantText 只在解析出 stream-json 的 assistant 正文时才置真
+        //   （HarnessOutputParser.text 那条路）。于是"回了话"永远是 false。
+        //   claude-code 吐 stream-json，所以只有 dsh 一直有这个问题。
+        //
+        //   注意：假 harness 的输出必须是 ASCII —— Windows 的 .cmd 走的是当前代码页，
+        //   中文会被 echo 成乱码，断言就不可靠了。这里模拟的是**形态**（纯文本 + 足够长），
+        //   不是那台服务器上的具体字符。
+        Path script = plainTextHarness("dsh-plaintext", DIRECTORY_ANSWER);
+
+        Sink sink = new Sink();
+        adapter.run(context(script, "告诉我当前目录有什么文件，展示给我看，目录名字也要"), sink);
+
+        // ① 不再抛异常 —— 这就是用户看到的"回答得很好，平台却说没回复"的那条路
+        // ② 回复真的被 sink.delta 推给了前端（正文能显示出来）
+        String pushed = String.join("", sink.deltas);
+        assertThat(pushed)
+                .as("raw 通道的正文必须推给前端")
+                .contains("index.html")
+                .contains("styles.css")
+                .contains("Shall I add a footer credit line?");
+        assertThat(String.join("", DIRECTORY_ANSWER)).as("用例要覆盖\"够长\"这条判据")
+                .hasSizeGreaterThanOrEqualTo(200);
+        // ③ 对话轮不推任何提示（尤其不是那条 "本轮没有改动文件"）
+        assertThat(sink.tools).noneMatch(event -> event.title().contains("本轮没有改动文件"));
+        assertThat(sink.tools).noneMatch(event -> "check".equals(event.kind()));
+        // ④ 站内确实没多出文件（对话轮就是不该改文件）
+        assertThat(publicDir.toFile().list()).isEmpty();
+    }
+
+    @Test
+    @DisplayName("★ raw 判据按「去掉首尾空白后的累加长度」：单行都短、合起来够长也算回了话")
+    void rawReplyLengthIsSummedAcrossLines() throws IOException {
+        // 纯文本 harness 常常一行只吐一小段（目录树一行一个文件）。
+        // 判据如果按单行量，这种回答一条都过不了线 —— 必须累加。
+        List<String> lines = List.of("public/", "+- index.html", "+- styles.css", "+- app.js");
+        assertThat(lines).allMatch(line -> line.length() < CliAgentAdapter.RAW_REPLY_MIN_CHARS);
+        assertThat(String.join("", lines)).as("合起来必须够长，否则这条用例证不了累加")
+                .hasSizeGreaterThanOrEqualTo(CliAgentAdapter.RAW_REPLY_MIN_CHARS);
+
+        Path script = plainTextHarness("short-lines", lines);
+
+        Sink sink = new Sink();
+        adapter.run(context(script, "目录里有什么"), sink);
+
+        assertThat(String.join("", sink.deltas)).contains("styles.css");
+        assertThat(sink.tools).noneMatch(event -> event.title().contains("本轮没有改动文件"));
+    }
+
+    @Test
+    @DisplayName("★ 阈值边界：raw 正好 " + CliAgentAdapter.RAW_REPLY_MIN_CHARS + " 字算回话，少一个字仍然报错")
+    void rawReplyThresholdIsExact() throws IOException {
+        // 阈值不是为了"宽松"，而是为了区分两种东西：
+        //   纯文本 harness 的一句人话  vs  只打一行作业标记就退出的坏 harness。
+        // 所以边界必须钉死，而不是"大概够长就行"。
+        int min = CliAgentAdapter.RAW_REPLY_MIN_CHARS;
+
+        Path enough = plainTextHarness("threshold-enough", List.of("a".repeat(min)));
+        Sink okSink = new Sink();
+        adapter.run(context(enough, "hi"), okSink);
+        assertThat(String.join("", okSink.deltas)).contains("a".repeat(min));
+        assertThat(okSink.tools).noneMatch(event -> event.title().contains("本轮没有改动文件"));
+
+        // 少一个字就退回失败：错误文案仍然是「没有给出可供展示的回复」
+        Path tooShort = plainTextHarness("threshold-too-short", List.of("a".repeat(min - 1)));
+        Sink shortSink = new Sink();
+        assertThatThrownBy(() -> adapter.run(context(tooShort, "hi"), shortSink))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("没有给出可供展示的回复");
+    }
+
+    @Test
+    @DisplayName("★ 对话轮：harness 回了话但没改文件（exit=0）→ 成功，不报错、不推任何提示")
     void conversationTurnWithoutChangesSucceeds() throws IOException {
         // 真实场景：用户只发一句「你好」。claude 会正常回一段话、一个 tool_use 都不发。
         // 以前这里被判成"改动没有生效"，等于告诉用户"你的问候失败了"。
@@ -195,9 +306,14 @@ class CliAgentAdapterTest {
 
         // 回复要以 delta 推给前端
         assertThat(sink.deltas).anyMatch(t -> t.contains("tell me what to change"));
-        // 并明确告诉用户这一轮没有改动文件
+        // ★ 对话轮不再推那张卡：用户明确要求"没有新增也不用提示"。
+        //   以前这里推一条 check「本轮没有改动文件」，纯噪声 —— 它既不是告警也不是结果。
         assertThat(sink.tools)
-                .anyMatch(event -> event.title().contains("本轮没有改动文件"));
+                .as("对话轮不该有 check 事件（尤其不是「本轮没有改动文件」）")
+                .noneMatch(event -> event.title().contains("本轮没有改动文件"))
+                .noneMatch(event -> "check".equals(event.kind()));
+        // 整轮只该留下那张"启动 harness"的步骤卡（所有运行都有，与是否改文件无关）
+        assertThat(sink.tools).extracting(ToolEvent::kind).containsOnly("run");
         // 站内确实没多出文件
         assertThat(publicDir.toFile().list()).isEmpty();
     }
@@ -833,6 +949,26 @@ class CliAgentAdapterTest {
             assertThat(script.toFile().setExecutable(true)).isTrue();
         }
         return script;
+    }
+
+    /**
+     * 一个<b>只往 stdout 打字、什么文件都不写</b>的纯文本 harness —— {@code dsh} 这类。
+     *
+     * <p>每一行一条 {@code echo}：这是纯文本 harness 的真实形状（没有 stream-json），
+     * 平台解析不出 JSON，正文全部走 {@code raw()} 兜底通道。
+     *
+     * <p>行内只能用 cmd 不需要转义的字符：{@code | > < & ^ %} 一个都不能出现，
+     * 否则 .cmd 会把它们当管道 / 重定向，输出的就不是我们想测的那段文本了。
+     */
+    private Path plainTextHarness(String name, List<String> lines) throws IOException {
+        StringBuilder windows = new StringBuilder("@echo off\r\n");
+        StringBuilder unix = new StringBuilder("#!/bin/sh\n");
+        for (String line : lines) {
+            windows.append("echo ").append(line).append("\r\n");
+            unix.append("echo '").append(line).append("'\n");
+        }
+        windows.append("exit /b 0\r\n");
+        return fakeHarness(name, windows.toString(), unix.toString());
     }
 
     /** 一个"一定解析得到"的命令，用于只关心分支选择的用例 */

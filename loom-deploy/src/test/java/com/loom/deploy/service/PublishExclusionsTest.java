@@ -58,6 +58,9 @@ class PublishExclusionsTest {
     @DisplayName("★ 正常资源一律保留：图片 / 字体 / css / js / 子页面")
     void realAssetsAreKept() {
         assertThat(PublishExclusions.isContent(Path.of("index.html"))).isTrue();
+        // 入口文件绝不能被排除：发布前后的校验都以"根目录有 index.html"为硬条件
+        // （见 ArtifactVerifier），排除掉它就等于所有站点都发布不了
+        assertThat(PublishExclusions.excluded(Path.of("index.html"))).isFalse();
         assertThat(PublishExclusions.isContent(Path.of("styles.css"))).isTrue();
         assertThat(PublishExclusions.isContent(Path.of("app.js"))).isTrue();
         assertThat(PublishExclusions.isContent(Path.of("img", "logo.png"))).isTrue();

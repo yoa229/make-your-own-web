@@ -387,6 +387,11 @@ public final class AdminDtos {
      * @param latestStatus   同一条记录的状态（DEPLOYING / LIVE / FAILED）；只有撤除标记时为 {@code null}
      * @param deployCount    真正上线过几次（非 REMOVED 记录数），撤销那次不算
      * @param lastDeployedAt 最近一次上线的时间；只有撤除标记时为 {@code null}
+     * @param drift          发布漂移：站点状态是 {@code PUBLISHED}，磁盘上却没有
+     *                       {@code deploy/s/{slug}/index.html}。<b>只报告，不自动修复</b>
+     *                       （自动重发可能把用户没准备好的内容推上线）
+     * @param driftReason    漂移的具体原因（一句话，例如"磁盘上没有发布产物目录"）；
+     *                       一致时（以及非 PUBLISHED 的行）为 {@code null}
      */
     public record DeploymentView(
             String siteId,
@@ -399,10 +404,12 @@ public final class AdminDtos {
             int files,
             long bytes,
             long deployCount,
-            String lastDeployedAt
+            String lastDeployedAt,
+            boolean drift,
+            String driftReason
     ) {
         public static DeploymentView of(
-                Site site, String ownerNickname, SiteDeploymentSummary summary
+                Site site, String ownerNickname, SiteDeploymentSummary summary, String driftReason
         ) {
             return new DeploymentView(
                     site.getId(), site.getSlug(), site.getName(), ownerNickname,
@@ -410,7 +417,8 @@ public final class AdminDtos {
                     summary.latestVersion(),
                     summary.latestStatus() == null ? null : summary.latestStatus().name(),
                     summary.files(), summary.bytes(), summary.deployCount(),
-                    summary.lastDeployedAt() == null ? null : summary.lastDeployedAt().toString());
+                    summary.lastDeployedAt() == null ? null : summary.lastDeployedAt().toString(),
+                    driftReason != null, driftReason);
         }
     }
 

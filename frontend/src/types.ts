@@ -986,6 +986,18 @@ export interface DeploymentEntry {
   deployCount: number;
   /** 最近一次上线的时间；只有撤除记录时为 `null` */
   lastDeployedAt: string | null;
+  /**
+   * 发布漂移：站点状态是 `PUBLISHED`，但磁盘上没有 `deploy/s/{slug}/index.html`。
+   *
+   * <p>成因：手工清过产物目录 / 换机器只恢复了数据库 / 卷挂载掉了……
+   * 后端**只报告、不自动修复**（自动重发可能把用户没准备好的内容推上线）。
+   */
+  drift: boolean;
+  /**
+   * 漂移的具体原因（一句话）；一致时是 `null`，后端的 `non_null` 序列化会整个省掉，
+   * 所以判空用 `== null` / 可选判断，别拿它当"一定有值"。
+   */
+  driftReason?: string | null;
 }
 
 /** 站点卡片既可能拿到自己的 Site，也可能拿到中心的 PublicSite */
