@@ -1187,30 +1187,6 @@ function time(value: string) {
           @wheel.passive="onUserScrollIntent"
           @touchmove.passive="onUserScrollIntent"
         >
-          <!--
-            运行中（两条路都显示）：一张明显的进度卡 —— 已跑多少秒、现在在做什么。
-            停止入口的"正位"是 composer 里那颗按钮（见下），这里保留一份是方便
-            用户在对话区里就能顺手停下，但它不再是唯一入口。
-          -->
-          <div v-if="running" class="run-progress">
-            <div class="run-progress-top">
-              <span class="run-progress-title">
-                <Loader2 :size="13" class="spin" />
-                <b>⏳ 正在生成 · 已 {{ elapsed }} 秒</b>
-              </span>
-              <button
-                class="btn ghost sm"
-                :disabled="stopping"
-                :title="'请求停止这一轮运行（会杀掉 harness 的整棵进程树）'"
-                @click="stopRun"
-              >
-                <Square :size="11" /> {{ stopping ? "停止中…" : "停止" }}
-              </button>
-            </div>
-            <p class="run-progress-phase">{{ runState?.phase || status || "Agent 正在工作" }}</p>
-            <div class="run-progress-track"><i /></div>
-          </div>
-
           <div v-if="!session.messages.length && !pendingUser" class="chat-empty">
             <span class="chat-empty-mark">✦</span>
             <h3>先说一句你想造什么。</h3>
@@ -1408,15 +1384,19 @@ function time(value: string) {
             </button>
           </div>
           <!--
-            运行中要说清"可以停"，而且指出停在哪里（就在右手边那颗按钮上）：
-            以前只在回来接续那条路上提示一句，本页发起的那轮用户根本找不到停止入口。
+            运行中的进度**不**在对话区里飘一张卡（那张卡会压住内容，用户明确要求去掉）。
+            现在只剩 composer 下面这一行灰字：已跑多久 + 在做什么，
+            停止按钮就在右手边那颗（运行中它就是「停止」）。
           -->
           <p v-if="running" class="muted small composer-running">
             <template v-if="stopping">已请求停止，正在清理进程…</template>
             <template v-else-if="resuming">
-              上一轮还在跑{{ runState?.phase ? `（${runState.phase}）` : "" }}，点右侧「停止」先结束它，或者等它跑完。
+              上一轮还在跑（已 {{ elapsed }} 秒{{ runState?.phase ? ` · ${runState.phase}` : "" }}），点右侧「停止」先结束它，或者等它跑完。
             </template>
-            <template v-else>Agent 正在工作，点右侧「停止」可以中断这一轮。</template>
+            <template v-else>
+              <Loader2 :size="12" class="spin" />
+              Agent 正在工作 · 已 {{ elapsed }} 秒{{ runState?.phase ? ` · ${runState.phase}` : status ? ` · ${status}` : "" }}，点右侧「停止」可以中断这一轮。
+            </template>
           </p>
           <p v-if="agentUnavailable" class="muted small">
             引擎「{{ agentName }}」的 harness 还没装在这台服务器上，这一轮发不出去。请联系管理员安装，或换一个引擎。
