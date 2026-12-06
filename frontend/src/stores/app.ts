@@ -812,9 +812,15 @@ export const app = {
     return agent.available !== false;
   },
 
-  /** 引擎类型的展示文案 */
+  /**
+   * 引擎类型的展示文案。
+   *
+   * <p>`cli` = 起外部 harness 进程 → 「Harness」；
+   * `llm` = 平台自己的工具循环（api-direct）→ 「自研 Loop」。
+   * 这里<b>只是文案</b>：协议兼容性由 protocols 的交集推导，跟它无关。
+   */
   engineKindLabel(kind?: EngineKind | null): string {
-    return kind === "cli" ? "真 Harness" : "API 直连";
+    return kind === "cli" ? "Harness" : "自研 Loop";
   },
 
   /** 协议 id → 展示名（如 OPENAI → "OpenAI 兼容"）；查不到就把 id 原样返回 */

@@ -8,7 +8,7 @@ import {
 import { app } from "@/stores/app";
 import { api, ApiError } from "@/lib/api";
 import { isSiteEmpty } from "@/types";
-import type { Site, Version } from "@/types";
+import type { Site, SiteSession, Version } from "@/types";
 
 const route = useRoute();
 const router = useRouter();
@@ -53,6 +53,39 @@ const openHref = computed(() => site.value ? (isPublic.value ? site.value.url : 
 const studioHref = computed(() => (site.value?.mainSessionId ? `/studio/${site.value.mainSessionId}` : null));
 const agentName = computed(() => app.agentName(site.value?.agentId));
 const modelName = computed(() => app.modelName(site.value?.modelId));
+
+/**
+ * 这个站点下的会话（`GET /api/sites/{id}/sessions`）。
+ *
+ * <p>一个站点可以有多个会话，它们共用同一个工作目录 —— 所以站点详情里该看得到
+ * "我一共开了几个话题、哪个在跑、每个用掉多少上下文"，点一条就进那个会话的铸造台。
+ * 拉不到时是空数组：这里只是列表，不该把整页打成错误。
+ */
+const siteSessions = ref<SiteSession[]>([]);
+
+/** 相对时间：列表里「刚刚 / 3 分钟前 / 昨天」那种写法（超过一周退回日期） */
+function relativeTime(value?: string | null): string {
+  if (!value) return "—";
+  const then = new Date(value).getTime();
+  if (!Number.isFinite(then)) return "—";
+  const diff = Date.now() - then;
+  if (diff < 60_000) return "刚刚";
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`;
+  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`;
+  if (diff < 2 * 86_400_000) return "昨天";
+  if (diff < 7 * 86_400_000) return `${Math.floor(diff / 86_400_000)} 天前`;
+  return new Date(value).toLocaleDateString("zh-CN");
+}
+
+async function loadSiteSessions(siteIdValue: string) {
+  if (!siteIdValue) return;
+  try {
+    const data = await api<SiteSession[]>(`/api/sites/${siteIdValue}/sessions`);
+    siteSessions.value = Array.isArray(data) ? data : [];
+  } catch (e) {
+    console.warn("site sessions unavailable", e);
+  }
+}
 /**
  * 还没有任何产物：建站时后端不生成初始页面，`public/` 是空的，
  * 预览地址会 404。这时候显示空状态，不要给用户看破图。
@@ -76,10 +109,12 @@ async function load() {
   loading.value = true;
   site.value = null;
   versions.value = [];
+  siteSessions.value = [];
   // 引擎 / 模型目录只为了把 agentId / modelId 翻成人读的名字：并行拉，失败只 warn
   void Promise.all([app.loadAgents(), app.loadModels()]);
   try {
     site.value = app.site(id.value) ?? await api<Site>(`/api/sites/${id.value}`);
+    void loadSiteSessions(site.value.id);
     versions.value = await api<Version[]>(`/api/sites/${id.value}/versions`);
   } catch (e) {
     if (e instanceof ApiError && e.status === 404) router.replace("/sites");
@@ -399,6 +434,38 @@ function date(value?: string | null) {
             <span class="eyebrow">AUDIENCE</span>
             <div class="audience-row"><Eye :size="15" /><b>{{ (site.visits ?? 0).toLocaleString() }}</b><span>次访问</span></div>
             <div class="audience-row"><Clock3 :size="15" /><b>{{ date(site.publishedAt) }}</b><span>首次发布</span></div>
+          </section>
+
+          <!--
+            这个站点的会话：多个会话共用同一个工作目录（public/ + .git）。
+            点一条就进那个会话的铸造台接着改；正在跑的那条会亮一个点。
+          -->
+          <section class="side-block">
+            <span class="eyebrow">SESSIONS</span>
+            <RouterLink
+              v-for="s in siteSessions"
+              :key="s.id"
+              :to="'/studio/' + s.id"
+              class="detail-session-row"
+            >
+              <span class="session-dot" :class="{ live: s.running }" />
+              <div>
+                <b>
+                  {{ s.title || "未命名会话" }}
+                  <span v-if="s.main" class="switcher-tag">主会话</span>
+                </b>
+                <small>
+                  {{ relativeTime(s.updatedAt) }}
+                  <template v-if="s.running"> · ● 运行中</template>
+                  <template v-else-if="s.contextUsed > 0"> · 上下文 {{ s.contextUsed.toLocaleString() }}</template>
+                  <template v-else> · {{ s.messageCount }} 条消息</template>
+                </small>
+              </div>
+            </RouterLink>
+            <p v-if="!siteSessions.length" class="muted small">还没有会话。</p>
+            <RouterLink v-if="studioHref" :to="studioHref" class="detail-session-more">
+              去铸造台继续改 <ArrowUpRight :size="12" />
+            </RouterLink>
           </section>
 
           <!--

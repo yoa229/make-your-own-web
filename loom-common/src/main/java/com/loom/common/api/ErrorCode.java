@@ -124,6 +124,21 @@ public enum ErrorCode {
      */
     RUN_NOT_ACTIVE(40015, HttpStatus.CONFLICT, "当前没有正在运行的任务"),
 
+    /**
+     * 这个站点正在<b>另一个会话</b>里运行（{@code POST /api/sessions/{id}/messages}）。
+     *
+     * <p>一个站点可以有很多会话，但它们<b>共用同一个工作目录</b>（{@code workspaces/{siteId}/}
+     * 下的 {@code public/} 与 {@code .git}）。两个会话同时跑，就是两个 harness 同时生成页面、
+     * 同时提交 —— 文件互相覆盖、Git 索引冲突，最后谁也说不清产物是谁写的。
+     * 所以互斥的粒度是<b>站点</b>，不是会话。
+     *
+     * <p>和 {@link #RUN_ALREADY_ACTIVE} 严格区分：那个是"<b>这个会话</b>上一轮还没跑完"，
+     * 这个是"<b>这个站点</b>被另一个会话占着" —— 用户要做的事完全不同：
+     * 前者等它（或就地停止），后者要么等、要么切到那个会话去停。消息里带被占用会话的
+     * 标题与已跑秒数，并且说的是"另一个会话"，不然用户会以为是自己刚发的那一句出问题了。
+     */
+    SITE_BUSY(40016, HttpStatus.CONFLICT, "这个站点正在另一个会话里运行"),
+
     // ---------------- 4xxxx 平台开关（管理员关掉的功能入口）
     /**
      * 自助注册被管理员关掉了（设置项 {@code registration.enabled=false}，默认就是关）。

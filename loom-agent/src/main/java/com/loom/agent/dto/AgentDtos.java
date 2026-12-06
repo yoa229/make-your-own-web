@@ -36,14 +36,18 @@ public final class AgentDtos {
      *                    <li>{@code dsh}：{@code true} —— 有自己的工作区文件沙箱，
      *                        写站外会拿到 {@code [sandbox: file access denied under workspace-write mode]}，
      *                        但<b>能执行任意命令</b>；</li>
-     *                    <li>{@code api-direct}（{@code kind='llm'}）：{@code false} + {@code sandboxNote=null}
-     *                        —— 平台自己发 HTTP 请求，没有子进程，界面不显示；</li>
+     *                    <li>{@code api-direct}（{@code kind='llm'}，<b>自研工具循环</b>）：{@code true} ——
+     *                        平台自己的循环只内置三个文件工具（{@code list_files} /
+     *                        {@code read_file} / {@code write_file}），<b>没有命令执行</b>，
+     *                        每个路径都要过站点目录校验，所以它比 {@code dsh} 更严格；</li>
      *                    <li>认不出来的 {@code cli}：{@code false} + 未限制的说明文案。</li>
      *                  </ul>
      *                  真正的越界仍由 {@code OutsideChangeGuard} 事后核查（两件事互相独立）。
      * @param sandboxNote 给用户看的一句话（{@code 受限 · …} / {@code 未限制 · …}）；
-     *                  {@code null} 表示<b>不涉及</b>（{@code kind='llm'}），界面整块不显示。
-     *                  <b>前端不要自己编这类文案</b>：说错"能访问整台机器的文件"会把用户吓跑。
+     *                  {@code null} 表示<b>真正</b>不涉及（只有拿不到引擎定义时才会出现），
+     *                  界面整块不显示。
+     *                  <b>前端不要自己编这类文案</b>：说错（例如把 {@code dsh} 说成"不受沙箱限制"）
+     *                  会把用户吓跑 —— 文案一律由后端下发，前端只负责显示。
      */
     public record AgentView(
             String id, String name, String vendor, String version, String description,
@@ -88,7 +92,7 @@ public final class AgentDtos {
          *
          * <p>判据已从"命令里有没有限制参数"改成 {@link EngineSandbox#of}：
          * {@code dsh} 没有工具白名单，但它自己的文件沙箱边界就是工作目录 ——
-         * 以前这里返回 {@code false}，界面就报了"可访问整台机器的文件"，是误报。
+         * 以前这里返回 {@code false}，界面就跟着报了"不受沙箱限制"，是误报。
          */
         static boolean sandboxedOf(AgentDef def) {
             return EngineSandbox.of(def).sandboxed();
@@ -295,7 +299,7 @@ public final class AgentDtos {
      *
      * <p>它回答的是「我离开这一页之后，Agent 到底干了什么」：已经跑了多久、现在卡在
      * 哪个阶段、已经说出了哪些话、调了哪些工具。没有它，用户切回页面只能看着一个
-     * 空对话 + 一句「上一轮还在运行」干等 —— 一次真 harness 运行要 60-120 秒。
+     * 空对话 + 一句「上一轮还在运行」干等 —— 一次真实运行要 60-120 秒。
      *
      * <p>三种状态由同一份结构表达，前端不需要区分 404 与空状态：
      * <ul>

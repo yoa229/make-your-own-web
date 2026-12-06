@@ -15,7 +15,7 @@
 | [02 可行性分析](docs/02-可行性分析.md) | 从**目标 / 范围 / 资源 / 成本**四个维度评估 |
 | [03 系统设计](docs/03-系统设计.md) | 按模块组织：公共 / 用户 / 网站 / Agent / 部署 / 前端 |
 
-> ✅ **两套文档现在描述的是同一份代码（v2.2）。**
+> ✅ **两套文档现在描述的是同一份代码（v2.3）。**
 > 历史上 `docs/` 曾描述"目标架构"而代码是另一套 v1.0 骨架（H2 + JPA + 单模块 + 模板生成器），
 > 那一版已经被整体重写：现在是 **前后端分离 + Maven 多模块 + MySQL/MyBatis-Plus + 真实模型调用**。
 > 本文侧重"现在怎么跑的"，`docs/03` 侧重"为什么这么设计"，两者不冲突。
@@ -51,11 +51,11 @@
 | 技术栈 | 后端 Java 21 + Spring Boot 3.5.6 + Spring Security + **MySQL 8 + MyBatis-Plus 3.5.9**；前端 Vue 3.5 + TS + Vite 4 + Vue Router（图标用 `lucide-vue-next`）。**没有 Pinia、没有 Tailwind、没有 Axios、没有 JPA。** |
 | 前后端关系 | **前后端分离**：前端 build 成 `frontend/dist/`，由 Nginx 托管；后端只提供 `/api`。开发入口 `http://127.0.0.1:8090`。 |
 | 持久化 | 记录类数据全在 **MySQL 库 `loom`**（11 张表，DDL 在 [schema.sql](loom-boot/src/main/resources/schema.sql)）；磁盘上只剩站点工作区、Git 仓库、发布产物、加密主密钥、锁文件。 |
-| Agent | **真的调大模型**。`LlmAgentAdapter` 把用户那句话交给模型，模型按 `<<<FILE name>>>…<<<END>>>` 约定返回整站代码，适配器解析后落盘。没有任何"假装成 AI"的兜底。 |
-| 没有 Key 怎么办 | 直接报 `60001`，**不生成任何文件**。建站也不预置页面，`public/` 是空的。 |
-| 额度 | 按「用户 + 模型」记账（`model_usage`）。平台模型对别人封顶（设置项 `free-token-quota`，默认 50 万 token），用户自建模型与自己出 Key 的平台模型不限额。 |
-| 可调参数 | 免费额度 / 超时 / 站点上限 / 输出上限都在数据库 `app_settings` 表，后台改完**下一个请求就生效**；`application.yml` 只剩密钥与机器位置。 |
-| 代码量 | 7 个后端模块（`loom-common/user/agent/site/deploy/admin/boot`）+ 前端 10 个视图 / 8 个组件。 |
+| Agent | **真的调大模型，或者真的起一个 harness 进程**。`LlmAgentAdapter` 把用户那句话交给模型，模型按 `<<<FILE name>>>…<<<END>>>` 约定返回整站代码，适配器解析后落盘；`CliAgentAdapter` 起 `claude` / `dsh`（`engines.kind='cli'`），**文件由 harness 自己写**，平台跑前跑后比对快照判断改了什么。没有任何"假装成 AI"的兜底。 |
+| 没有 Key 怎么办 | 直接报 `60001`，**不生成任何文件**。`kind='cli'` 但 harness 没装 → `40012`，**绝不回退成直接调模型**。建站也不预置页面，`public/` 是空的。 |
+| 额度 | 按「用户 + 模型」记账（`model_usage`）。平台模型对别人封顶（额度来源 = `users.quota_limit`（专属）> 设置项 `free-token-quota`（默认 50 万）），用户自建模型与自己出 Key 的平台模型不限额；管理员可给单个用户设 / 加额度。 |
+| 可调参数 | 免费额度 / 超时 / 上限 / 思考强度都在数据库 `app_settings` 表（**11 项**），后台改完**下一个请求就生效**；`application.yml` 只剩密钥与机器位置。 |
+| 代码量 | 7 个后端模块（`loom-common/user/agent/site/deploy/admin/boot`）+ 前端 10 个视图 / 10 个组件。 |
 
 > ⚠️ **最容易误解的一点**：模型名必须是上游 API 认的名字（写错会被 400 拒绝），
 > 目录（`engines` / `models` 两张表）是权威数据源，代码里的种子**只补缺、不覆盖**。
@@ -98,12 +98,15 @@
 | 栏 | 内容 |
 |---|---|
 | 左：SESSIONS | 该站点的会话列表、WORKSPACE 状态（`public/` 有没有文件，**不列假文件名**）、当前 commit、上下文占用百分比 |
-| 中：CONVERSATION | 消息流。用户消息右对齐气泡；Agent 消息包含「工具调用卡片」（读文件 / 写文件 / 安全检查，带耗时 ms）+ 打字机效果正文 + **一行可折叠的「思考过程」** |
+| 中：CONVERSATION | 消息流。用户消息右对齐气泡；Agent 消息 = **折叠的「思考过程」→ 折叠的「工具调用 · N 步」→ 正文（Markdown 渲染）** |
 | 右：实时预览 / Git | 面板切换。预览支持桌面/手机两种宽度；Git 面板是提交时间线，每条可回滚 |
 
-- SSE 流式输出：`status` → (`thinking` | `tool`) × N → `delta` × N → `done`
-- 思考过程默认折叠，标题是「思考过程 N 字」，点一下展开全文（`ThinkingRow.vue`）
-- 发送按钮旁显示引擎名 + 模型名 + `Ctrl + Enter` 提示，以及当前模型的剩余额度
+- SSE 流式输出：`status` → (`thinking` | `tool`) × N → `delta` × N → `usage` × N → `done`
+- 思考过程默认折叠，标题是「思考过程 N 字」，点一下展开全文（`ThinkingRow.vue`）；工具事件由 `ToolGroupRow` 折成一行（**失败 / 进行中的步骤不折叠**）
+- 正文走 `lib/markdown.ts`（零依赖、**先转义再替换**、链接只放行 http/https/mailto），唯一的 `v-html` 调用方是 `RunBlocks.vue`
+- **运行中 composer 的发送键在原位变成「停止」**（同位置同形态）；进页面发现已在跑则拉 `GET /api/sessions/{id}/run` 快照 + 每 1.5s 轮询，回来还能看到现场
+- 流式输出"粘底"：距底 ≤80px 才自动跟随，用户上翻后不打扰，浮出「↓ 有新内容」
+- 发送按钮旁显示引擎名 + 模型名 + `Ctrl + Enter` 提示、引擎限制程度（后端 `sandboxNote`）、当前模型的剩余额度
 - `status=PUBLISHED` 才显示「已公开」，否则显示「发布」按钮
 
 ### 1.4 站点详情（`/sites/:id`）
@@ -116,9 +119,9 @@
 | 路由 | 视图 | 说明 |
 |---|---|---|
 | `/sites` | [SitesView.vue](frontend/src/views/SitesView.vue) | 两个位置的卡片位 + 一张管理表格 |
-| `/agents` | [AgentsView.vue](frontend/src/views/AgentsView.vue) | 引擎卡片 + 模型能力表格，数据来自目录接口（`engines` / `models`） |
-| `/settings` | [SettingsView.vue](frontend/src/views/SettingsView.vue) | 账号 / 站点配额 / **token 额度（`/api/users/me/usage`）** / **我的模型**（base_url + API Key） |
-| `/admin` | [AdminView.vue](frontend/src/views/AdminView.vue) | 仅 `role=ADMIN`。概览 + 引擎/模型目录维护 + **重新上线申请** + 用户表 + 部署记录 + 审计，除目录外全部按页拉取 |
+| `/agents` | [AgentsView.vue](frontend/src/views/AgentsView.vue) | 引擎卡片（含「限制程度」文案，来自后端 `sandboxNote`）+ 模型能力表格，数据来自目录接口（`engines` / `models`） |
+| `/settings` | [SettingsView.vue](frontend/src/views/SettingsView.vue) | **个人资料（昵称可改，其余只读）** / 站点配额 / **token 额度（`/api/users/me/usage`，专属与平台额度分开展示）** / **我的模型**（base_url + API Key） |
+| `/admin` | [AdminView.vue](frontend/src/views/AdminView.vue) | 仅 `role=ADMIN`。**顶部 chip 分两个区块**（状态在 URL `?tab=users\|platform`）：<br>**用户管理**（默认）= 列表 + 新建 + 每行「管理」详情抽屉（站点上限/额度可改、他的站点含软删除、会话与对话内容）<br>**平台管理** = 概览 + 引擎/模型目录 + 重新上线申请 + 部署记录 + 审计 + 平台设置，除目录外全部按页拉取 |
 | `/login` | [LoginView.vue](frontend/src/views/LoginView.vue) | 登录 / 注册 / 魔法链接三个 Tab + 「用演示账号进入」 |
 
 ### 1.6 移动端
@@ -126,6 +129,9 @@
 ![移动端](docs/assets/mobile.png)
 
 响应式，侧边栏变抽屉。断点逻辑在 `base.css`。
+
+> **宽屏侧栏可收起**：展开 248px（≤1080px 时 220px）/ 收起 64px（只留图标），两个键在同一位置，
+> 偏好存 `localStorage['loom.sidebar.collapsed']`；**≤860px 仍是原来的抽屉**，收起态只在宽屏生效。
 
 ---
 
@@ -216,26 +222,29 @@ cd frontend; npm run dev
 ```text
 make-your-own-web/
 ├── pom.xml                          聚合 pom（7 个模块，Spring Boot 3.5.6 / Java 21）
+├── Dockerfile                       后端镜像（builder=temurin21+maven，runtime=temurin21-jre-noble + Node 22 + claude/dsh）
+├── docker-compose.yml               mysql + loom + nginx（backend/nginx 两个镜像都从这里 build）
+├── .env.example                     所有环境变量的样例（DB / 数据目录 / 两个 harness 的 Key / 镜像源与版本）
 ├── scripts/{build,run}.ps1          一键构建 / 启动（JDK、Maven、Git 自动探测）
 ├── deploy/
 │   ├── nginx/nginx.conf             开发用 Nginx 配置（/、/api/、/s/ 三段）
-│   ├── compose.yaml                 mysql + app 骨架（⚠️ 引用的 Dockerfile 已删除，尚未接通）
-│   └── README.md
+│   ├── nginx/{Dockerfile,nginx.docker.conf}   容器里那份 Nginx（含 compose 的 upstream）
+│   └── DEPLOY.md                    部署运维手册（镜像、镜像源、harness 自检、2 核 4G 的容量账）
 ├── docs/                            01 需求 / 02 可行性 / 03 系统设计 + assets 截图
 ├── frontend/                        Vue 3 前端（见 §10）
 ├── loom-common/                     统一响应/错误码/异常 · 类型处理器 · **可调设置项（settings/）** · 工作区沙箱 · 工具
 │   └── com/loom/common/{api,config,port,repository,settings,workspace,util}
-├── loom-user/                       用户 · 注册登录 · 魔法链接 · KeyCipher · 会话版本校验
+├── loom-user/                       用户 · 注册登录 · 魔法链接 · 改密码 · KeyCipher · 会话版本校验 · 额度列迁移
 │   └── com/loom/user/{controller,service,crypto,security,repository,model,dto}
-├── loom-agent/                      引擎/模型目录 · 协议配对 · 会话 · SSE 运行 · 适配器 · 模型客户端 · token 额度
+├── loom-agent/                      引擎/模型目录 · 协议配对 · 会话 · SSE 运行 · 运行快照 · 两种适配器（llm / cli）· 模型客户端 · token 额度
 │   └── com/loom/agent/{controller,service,repository,model,adapter,client,dto}
-├── loom-site/                       站点 · 分类 · 状态机 · 预览 · Git 版本 · 运行回调 · 重新上线申请 · 访问量
+├── loom-site/                       站点 · 分类 · 状态机 · 预览 · Git 版本 · 运行回调（README 判据看内容）· 重新上线申请 · 访问量
 │   └── com/loom/site/{controller,service,repository,model,dto}
-├── loom-deploy/                     产物校验 · 原子部署 · 上下线 · 部署记录
+├── loom-deploy/                     产物校验 · 原子部署 · **发布排除清单** · 上下线 · 部署记录
 │   └── com/loom/deploy/{service,repository,model}
-├── loom-admin/                      概览 · 封禁/强制下线 · 站点下线与重新上线审批 · 目录维护 · 可调设置项 · 审计
+├── loom-admin/                      概览 · 用户详情/额度 · 封禁/强制下线/重置密码 · 站点下线与重新上线审批 · 目录维护 · 可调设置项 · 审计
 │   └── com/loom/admin/{controller,service,repository,model,dto}
-├── loom-boot/                       启动类 · 安全装配 · /api/meta · /api/users/me/{quota,usage} · schema.sql
+├── loom-boot/                       启动类 · 安全装配 · /api/meta · /api/public/config · /api/users/me/{quota,usage} · schema.sql
 │   ├── src/main/java/com/loom/{config,web}
 │   └── src/main/resources/{application.yml,schema.sql}
 └── loom-data/                       运行时文件目录（gitignore）
@@ -285,6 +294,7 @@ erDiagram
 | `nickname` / `username` / `initial` | 昵称（显示名，可改）/ 账号标识（**可空、不是唯一键**，仅供展示）/ 头像首字 |
 | `role` | `USER` \| `ADMIN` |
 | `site_limit` | **默认 2**（注册时取设置项 `default-site-limit`），服务端硬约束 |
+| `quota_limit` | ★ **每个平台模型**上的 token 额度覆盖值（`BIGINT NULL`）：`NULL` = 跟随全平台默认（`free-token-quota`，默认 50 万），非空 = 管理员给他开的小灶。老库由 `UserQuotaLimitMigration` 自动补列（幂等、**不回填**） |
 | `suspended` | 封禁标志 |
 | `session_version` | **强制下线的核心**，见 §11.4 |
 | `created_at` | |
@@ -317,7 +327,14 @@ erDiagram
 
 ### `engines` — [AgentDef.java](loom-agent/src/main/java/com/loom/agent/model/AgentDef.java)
 
-`id` / `name` / `vendor` / `version` / `description` / `accent` / **`protocols`（逗号分隔）** / `capabilities` / `enabled` / `sort_order` / 时间戳。
+`id` / `name` / `vendor` / `version` / `description` / `accent` / **`protocols`（逗号分隔）** / `capabilities` /
+**`kind`**（`llm` = 平台自己拼提示词、直接调模型 API；`cli` = 起外部 harness 进程，`VARCHAR(16) NOT NULL DEFAULT 'llm'`）/
+**`command`**（`VARCHAR(500) NULL`，仅 `cli`：harness 启动命令，支持 `{prompt}` / `{settings}` 两个占位符，都不写则提示词走 stdin）/
+`enabled` / `sort_order` / 时间戳。
+
+> `kind` 不是协议的同义词：`protocols` 决定"能不能配某个模型"，`kind` 决定"怎么执行"。
+> `command` 是**管理员可改的数据**（机器上装的是哪个版本、装在哪只有他知道），种子只给一份能跑的默认值；
+> 老库的两列由 `EnginesKindCommandMigration` 补上，历史默认命令由 `HarnessSandboxCommandMigration` 极窄升级（逐字相等才动）。
 
 ### `models` — [ModelDef.java](loom-agent/src/main/java/com/loom/agent/model/ModelDef.java)
 
@@ -345,14 +362,16 @@ erDiagram
 ### `app_settings` — [Setting.java](loom-common/src/main/java/com/loom/common/settings/Setting.java)
 
 `setting_key`(PK) / `setting_value` / `value_type`(INT·LONG·BOOLEAN·STRING) / `description` / `updated_at`。
-8 项业务参数的唯一存放处，键名与默认值定义在 [AppSetting.java](loom-common/src/main/java/com/loom/common/settings/AppSetting.java)（见 §5.3）。
+**11 项**业务参数的唯一存放处，键名与默认值定义在 [AppSetting.java](loom-common/src/main/java/com/loom/common/settings/AppSetting.java)（见 §5.3）。
 
 ### `sessions` — [ChatSession.java](loom-agent/src/main/java/com/loom/agent/model/ChatSession.java)
 
 `id`(`ses_`) / `site_id` / `owner_id` / `title` / `agent_id` / `model_id` / `system_prompt`(TEXT) /
-`status`(`IDLE`\|`RUNNING`\|`DONE`\|`ERROR`) / `tokens` / `context_used`(0-96) / 时间戳。
+`status`(`IDLE`\|`RUNNING`\|`DONE`\|`ERROR`) / `tokens` / `context_used` / 时间戳。
 `status` 同时是**运行互斥凭据**：只有非 `RUNNING` 才允许开始新一轮。
-`tokens` 累加上游真实 usage（拿不到才用估算）；`context_used` 每轮 +7、上限 96，纯装饰。
+`tokens` 累加上游真实 usage（拿不到才用估算）；**`context_used` 是"最近一次模型调用的输入 + 输出 token 数"**
+（每次调用覆盖前一次，成功 / 失败 / 取消都会落库），前端拿它除以模型的 `context_window` 才是真实占用率。
+它与 `tokens` 是**两个量**，别混；旧的"每轮 +7、上限 96"假进度条已删除。
 
 ### `messages` — [ChatMessage.java](loom-agent/src/main/java/com/loom/agent/model/ChatMessage.java)
 
@@ -392,11 +411,17 @@ erDiagram
 
 | 类型 | 种子 |
 |---|---|
-| 引擎 | `dsh`：`protocols=["OPENAI"]`、vendor `DeepSeek Harness`、capabilities `long_task,tools,vision`、accent `#C9F06B`、sort 0<br>`claude-code`：`protocols=["ANTHROPIC"]`、vendor `Anthropic`、capabilities `long_task,tools`、accent `#E8B27D`、sort 1 |
+| 引擎 | `dsh`：`kind=cli`、`command=dsh --profile headless {prompt}`、`protocols=["OPENAI"]`、vendor `DeepSeek Harness`、capabilities `long_task,tools,vision`、accent `#C9F06B`、sort 0<br>`claude-code`：`kind=cli`、`command=claude -p --output-format stream-json --verbose --effort medium --tools "Read,Write,Edit,Glob,Grep" --permission-mode acceptEdits --strict-mcp-config --settings {settings}`、`protocols=["ANTHROPIC"]`、vendor `Anthropic`、capabilities `long_task,tools`、accent `#E8B27D`、sort 1<br>`api-direct`：`kind=llm`、`protocols=["OPENAI","ANTHROPIC"]`、vendor `Loom`、capabilities `long_task`、accent `#8FB8FF`、sort 2 —— **两个 CLI 引擎都不可用时的兜底**（它不需要机器上装任何东西） |
 | 平台模型 | `deepseek-flash` / `deepseek-v4-pro`：`category=system`、`owner_id` = **写入时库里最早的管理员**（没有管理员时先留空，由 `claimPlatformModels` 在管理员就绪后补齐）、provider=`DEEPSEEK`、`protocols=["OPENAI","ANTHROPIC"]`、base_url=`https://api.deepseek.com`、`max_output_tokens=65536`、sort 0 / 1 |
 
-两个引擎各认一种协议 —— 同一个 DeepSeek 模型既能被 `dsh`（OpenAI 协议）驱动，也能被 `claude-code`
+三个引擎各认不同协议 —— 同一个 DeepSeek 模型既能被 `dsh`（OpenAI 协议）驱动，也能被 `claude-code`
 （Anthropic 协议）驱动，这正是"引擎声明协议、模型声明协议、交集即兼容"的活样例。
+`kind` 决定的则是"谁来写文件"：`llm` 由平台解析文件块后落盘，`cli` 由 harness 自己写、平台事后核对。
+
+> **`--permission-mode acceptEdits` 不是 `dontAsk`**：实测（claude-code 2.1.201）`dontAsk` 会拒掉**所有**写操作
+> —— 连站点目录都写不进去，一轮下来必然"没有改动任何文件"；而 `dontAsk` + `--allowedTools` 又把站外写入一起放行。
+> 只有 `acceptEdits` 是"站点目录内放行、目录外拒绝"。历史上发布过的两版 `dontAsk` 默认值，
+> 由 `HarnessSandboxCommandMigration` 在启动时识别并升级。
 
 **平台模型的 Key 不在种子里写**：`api_key_cipher` 留空，由管理员在 `/api/admin/catalog/models` 后台填
 （填了 `hasApiKey=true`）。没填之前运行明确报 `60001`。
@@ -415,7 +440,7 @@ erDiagram
 
 ### 5.3 可调业务参数（`SettingsService.seedMissing()`）
 
-8 项，键名 / 类型 / 默认值都定义在 [AppSetting.java](loom-common/src/main/java/com/loom/common/settings/AppSetting.java)，
+**11 项**，键名 / 类型 / 默认值都定义在 [AppSetting.java](loom-common/src/main/java/com/loom/common/settings/AppSetting.java)，
 存放在 `app_settings` 表：
 
 | 键 | 默认 | 谁读它 |
@@ -423,16 +448,20 @@ erDiagram
 | `model.max-output-tokens` | 65536 | `LlmAgentAdapter`（模型自己没填 `max_output_tokens` 时） |
 | `model.timeout-seconds` | 300 | `LlmAgentAdapter` → `ChatRequest` → 客户端 |
 | `model.connect-timeout-seconds` | 15 | 同上 |
-| `free-token-quota` | 500000 | `ModelUsageService`（负数 = 不限） |
-| `run-timeout-seconds` | 900 | `RunService`（SseEmitter 超时） |
+| `model.reasoning-effort` | `low` | `LlmAgentAdapter`（词表 `minimal/low/medium/high/max`；OpenAI 发 `reasoning_effort`、Anthropic 发 `output_config.effort`） |
+| `free-token-quota` | 500000 | `ModelUsageService`（负数 = 不限；被 `users.quota_limit` 覆盖时以专属值为准） |
+| `run-timeout-seconds` | 900 | `RunService`（SseEmitter 超时）+ `CliAgentAdapter`（harness 进程硬超时） |
+| `harness.outside-check` | true | `CliAgentAdapter`（跑完要不要核查站外改动） |
 | `max-site-files` | 1000 | `DeployService` → `ArtifactVerifier` |
 | `max-site-size-mb` | 50 | 同上 |
-| `default-site-limit` | 2 | `AuthService` 注册、`DemoDataInitializer` |
+| `default-site-limit` | 2 | `AuthService` 注册、`AdminService.createUser`、`DemoDataInitializer` |
+| `registration.enabled` | false | `AuthService.register`（关闭时 `40014`） |
 
 - **只补缺不覆盖**：`SettingsInitializer` 在启动时补一次，读路径装载缓存时也会顺手补（表被清空能自愈）。
 - **改完立即生效**：`SettingsService` 是进程内缓存（`ConcurrentHashMap`），`update` 后立刻失效。单实例够用，多实例要等下次失效。
-- 读失败（值被手工写坏）退回默认值 + WARN；**写**入口严格校验（未知键 404、类型不对 400）。
-- 管理端接口：`GET /api/admin/settings`、`PATCH /api/admin/settings/{key}`（落审计 `UPDATE_SETTING`）。前端暂未做页面。
+- 读失败（值被手工写坏）退回默认值 + WARN；**写**入口严格校验（未知键 404、类型不对 / 不在词表 400）。
+- 管理端接口：`GET /api/admin/settings`、`PATCH /api/admin/settings/{key}`（落审计 `UPDATE_SETTING`）。
+  页面在「平台管理 → 平台设置」里把 11 项**全部列出**，但只有 `registration.enabled` 是可点的开关，其余只读。
 
 ### 5.4 演示管理员（`DemoDataInitializer`）
 
@@ -486,12 +515,22 @@ erDiagram
 
 ### 7.1 一句话结论
 
-**真的调大模型。** 一条链是：`SessionController` → `RunService` → `AgentAdapterRegistry` →
-`LlmAgentAdapter` → `ModelClient`（OpenAI / Anthropic 协议）→ 模型返回文件块 → 适配器写盘 →
-`SiteRunHook` 打 Git 检查点并推进状态 → `done` 事件带最新站点视图回前端。
+**真的调大模型 —— 或者真的起一个 harness 进程。** 两条链：
+
+```text
+kind='llm'：SessionController → RunService → AgentAdapterRegistry → LlmAgentAdapter → ModelClient
+            （OpenAI / Anthropic）→ 模型返回文件块 → 适配器写盘
+kind='cli'：SessionController → RunService → AgentAdapterRegistry → CliAgentAdapter
+            → HarnessCommand 起进程（cwd=public/）→ harness 自己读写文件
+            → WorkspaceDiff 比对快照判断改了什么
+
+两条链在 finishRun 之后汇合：
+  SiteRunHook 打 Git 检查点 + SiteContent 判定 DRAFT→READY +（autoPublish 时）自动发布
+  → done 事件带最新站点视图回前端
+```
 
 **没有的东西**（都删了）：`SimulationAdapter`（假装成 AI 的模板生成器）、`SiteGenerator`、
-`SiteTemplate`、CLI/Docker 适配器、写死的回复文案、写死的工具卡片。
+`SiteTemplate`、写死的回复文案、写死的工具卡片。
 
 ### 7.2 入口
 
@@ -557,10 +596,18 @@ public SseEmitter send(@PathVariable String id, @Valid @RequestBody AgentDtos.Se
 | 4 | 调 `ModelClient.chat`（内部流式）：正文增量**不往前端推**（输出里混着整站代码），但**思考增量立刻推 `thinking`** |
 | 5 | 拿到上游 usage 立刻回调 `sink.usage(...)` —— token 已经花掉，后面解析 / 落盘失败也要记账 |
 | 6 | 解析 `<<<FILE name>>> … <<<END>>>` 块，逐块写盘，每块推一个 `write` 工具卡（单次最多 20 个文件） |
-| 7 | 推一张 `check` 卡（路径与安全检查），然后把块外的**说明文字**按句切块推 `delta` |
-| 8 | 输出撞上 `max_tokens` 时：未闭合的块**绝不写盘**，并在回复里给一句可执行的提示 |
+| 7 | **一个文件块都没有时重试一次**：思考强度降到 `minimal` + 提示词前加【重试】强指令，第 2 次仍无文件块才报错 |
+| 8 | 推一张 `check` 卡（路径与安全检查），然后把块外的**说明文字**按句切块推 `delta` |
+| 9 | 输出撞上 `max_tokens` 时：未闭合的块**绝不写盘**，并在回复里给一句可执行的提示 |
 
 单次输出上限：`models.max_output_tokens` 填了用它，否则用设置项 `model.max-output-tokens`（65536）。
+
+**思考强度**：设置项 `model.reasoning-effort`（`minimal`/`low`/`medium`/`high`/`max`，默认 `low`）——
+OpenAI 侧发 `reasoning_effort`、Anthropic 侧发 `output_config.effort`，值为空就不发。
+**实测：这个参数上游全部 200 接受，但对 `deepseek-flash` 并不真的减少思考量（±15%）**，它只是建议；
+`thinking:{"type":"disabled"}` 才是真开关。真正的解药是上面第 7 步的**零文件重试**：
+实测第 1 次思考 44,221 字、零产出；第 2 次思考 0 字、写出 3 个文件。重试花掉的 token 同样计入用量，
+网络错误 / 401 / 超时**不重试**（那在 `chat()` 里就已经抛出去了）。
 
 **模型必须遵守的输出格式**（写在系统提示词里，不遵守就等于这次改动被丢弃）：
 
@@ -595,6 +642,9 @@ data:{"delta":"把首屏换成了芍药。"}
 event:thinking
 data:{"text":"先看一下现有文件的布局……"}
 
+event:usage
+data:{"tokens":28965}
+
 event:done
 data:{"site":{...SiteView...},"sessionId":"ses_xxx"}
 
@@ -603,6 +653,10 @@ data:{"code":60004,"message":"平台免费额度已用完（500000 tokens），�
 ```
 
 `kind` 枚举：`read` / `write` / `run` / `check`。
+
+**`usage` 事件的语义是「这一次调用」**（payload `{"tokens": N}`），不是累计值：agent 每循环一次就刷新一次
+上下文指示（前端据此显示「上下文 28,965 / 1,000,000」的比例条）。平台内部同时把它**累加**进额度账
+（`sessions.tokens` / `model_usage`）、**覆盖**成上下文占用（`sessions.context_used`）。
 
 **`thinking` 事件**：模型的思考内容（Anthropic 的 `content_block_delta.delta.thinking` / OpenAI 的
 `choices[0].delta.reasoning_content`），**边收边推**。它只用于展示 —— 不进正文、不写进站点文件、
@@ -616,7 +670,7 @@ data:{"code":60004,"message":"平台免费额度已用完（500000 tokens），�
 **协议约束**：必须在最后发 `done` 或 `error` 之一，否则前端无法复位；`done` 必须带最新站点视图。
 客户端断开后任务继续跑完（站点改动仍然有效），只是不再推送。
 
-前端解析器在 [api.ts](frontend/src/lib/api.ts)：按 `\n\n` 切块 → 逐行取 `event:` / `data:` → `JSON.parse` → 分发到 6 个回调（含 `onThinking`）。
+前端解析器在 [api.ts](frontend/src/lib/api.ts)：按 `\n\n` 切块 → 逐行取 `event:` / `data:` → `JSON.parse` → 分发到 7 个回调（`onStatus` / `onTool` / `onDelta` / `onThinking` / `onUsage` / `onDone` / `onError`）。
 
 ### 7.6 引擎、模型、Key 三者怎么对上
 
@@ -664,20 +718,55 @@ base_url 里已经写了 `/messages` 或写了 `/anthropic` 时不会重复拼�
 ```text
 category='user'                        → 不限额
 category='system' 且 owner_id == 调用者 → 不限额（管理员用自己出 Key 的平台模型）
-category='system' 且 owner_id 是别人    → 设置项 free-token-quota 封顶（默认 500000）
-额度配成负数                            → 运维开关：全平台不限
+category='system' 且 owner_id 是别人    → 有效额度封顶
+有效额度 = users.quota_limit（专属，非空）> 设置项 free-token-quota（默认 500000）
+额度配成负数                            → 运维开关：全平台不限（只可能来自全局默认）
 ```
 
 | 环节 | 实现 |
 |---|---|
 | 账本 | `model_usage(user_id, model_id, tokens_used, last_used_at)`，`UNIQUE(user_id, model_id)` |
-| 跑之前 | `RunService` 调 `ModelUsageService.ensureQuota`：`已用 + 预估 > 额度` → `60004`，适配器不执行 |
-| 跑之后 | `ModelUsageService.addTokens`：上游真实 usage 原子 `UPDATE ... tokens_used + ?`，行不存在才插入 |
+| 额度来源 | `ModelUsageService.quotaOf(user)`：`users.quota_limit` 非空就用它（`quotaSource=user`），否则用设置项（`quotaSource=global`）。取值链只有这一份实现 |
+| 跑之前 | `RunService` 调 `ensureQuota`：`已用 + 预估 > 额度` → `60004`，适配器不执行 |
+| 跑之后 | `addTokens`：上游真实 usage 原子 `UPDATE ... tokens_used + ?`，行不存在才插入 |
 | 失败也记 | 记账在 `finally` 里 —— "模型返回了但解析/落盘/发布失败"同样花掉了 token |
-| 展示 | `GET /api/users/me/usage` → 每个可见模型一条 `{modelId, modelName, tokensUsed, quotaTokens, remainingTokens, unlimited}` |
+| 展示 | `GET /api/users/me/usage` → 每个可见模型一条 `{modelId, modelName, category, hasApiKey, tokensUsed, quotaTokens, remainingTokens, unlimited, unlimitedReason, quotaSource}` |
+| 改额度 | `PATCH /api/admin/users/{id}` 的 `quotaLimit` 三态（不传 / `null` = 恢复全局默认 / 数字），或 `POST /api/admin/users/{id}/quota/grant` 在当前有效额度上**加** |
 
 > 预估值（字符数 × 0.7，最少 200）只用来判断"够不够跑这一次"；真实记账一律用上游 usage。
 > **所有模型都记账**（用户自建也记，那是他自己的用量视图），区别只在"校不校验"。
+> `tokens_used` 存**累计已用**是设计（只追加、原子自增、剩余可推导），所以"加额度"改的是上限列，不是这张表。
+
+### 7.9 外部 harness（`kind='cli'`）
+
+引擎表里 `kind='cli'` 的那一行不是"直接调 API"，而是**起一个真进程**。一次运行多出来的步骤：
+
+| 步 | 动作 | 类 |
+|---|---|---|
+| 1 | 「装了没有」= 命令第一个 token 能否在 PATH 上解析到真实文件；解析不到 → `40012`，**不降级成直连模型** | `HarnessCommand.available` |
+| 2 | 命令里写了 `{settings}` 就生成本轮受限权限 JSON（**系统临时目录**，传路径不传 JSON） | `HarnessSandbox` |
+| 3 | 拍快照 A：`files`（`public/` 下 `相对路径 → 大小:mtime`）+ `dirty`（`git status`）+ `head`（`HEAD` sha） | `WorkspaceDiff.capture` |
+| 4 | 起进程：按空白切 token、`cwd=public/`、stderr 并入 stdout、`CI/NO_COLOR/TERM=dumb`；`.cmd` 外壳先解析出真实目标绕过 `cmd.exe` | `HarnessCommand.processBuilder` |
+| 5 | `DSH_HOME` 未显式设置时注入 `{数据目录}/.dsh`（不是 `$HOME/.dsh`：`$HOME` 不可写时 dsh 第一轮就 EPERM） | `HarnessEnvironment` |
+| 6 | 提示词走 stdin（虚拟线程）或 `{prompt}` 单个 argv | — |
+| 7 | 看门狗 200ms 轮询：超时 / 取消 → **杀整棵进程树** | `ProcessTree` |
+| 8 | 逐行解析 stream-json → `thinking` / `delta` / `tool`；**每条 assistant 各报一次 usage** | `HarnessOutputParser` |
+| 9 | 站外改动核查（`harness.outside-check`）→ 越界即 `40013` | `OutsideChangeGuard` |
+| 10 | 快照 B − A = 本轮改动（**三路并集**） | `WorkspaceDiff.detect` |
+
+**三路并集为什么是必须的**：真 harness 会自己 `git add` + `commit`，提交之后工作区干净 —— 只信 `git status`
+会把整轮改动判成零改动。线上真实事故：一个 49KB 页面被判零改动丢弃，隔一轮只建了个 12 字节的 `.gitignore`
+反而"救活"了站点。所以 `files`（无条件）+ `dirty` + `head`（`HEAD` 变了就把新提交里的文件也补进来）取并集。
+
+**零改动不等于失败**：`exit==0` **且**解析出了正文 → 这是对话轮（寒暄 / 提问 / 澄清需求），推一张
+"本轮没有改动文件"的卡然后正常结束；只有"没说任何话"或者"退出码非零"才是失败。
+
+**受限程度是两列，不是一个 boolean**（`EngineSandbox`）：`claude-code` → `sandboxed=true` +「受限 · 只给文件工具、不能执行命令」；
+`dsh` → `sandboxed=true` +「受限 · 只能改站点目录，但可以执行命令」；`api-direct` → `false` + `null`（不涉及）；
+认不出来的 `cli` → `false` + 未限制。**别看 `sandboxed=false` 就说"能访问整台机器的文件"** —— 那正是修掉的误报。
+
+> 一句话：**`acceptEdits` 守边界、`OutsideChangeGuard` 事后兜**，而 `--settings` 里 `permissions.deny`
+> 的**路径规则在 claude-code 2.1.201 上一条都不生效**（工具名有效），所以那份 JSON 里干脆不写路径规则。
 
 ---
 
@@ -692,9 +781,10 @@ category='system' 且 owner_id 是别人    → 设置项 free-token-quota 封�
 |---|---|---|---|
 | GET | `/csrf` | 返回 Spring 注入的 `CsrfToken.getToken()`，前端塞 `X-XSRF-TOKEN` | 公开 |
 | GET | `/me` | 当前用户；未登录返回 **401 信封**（`code 10003`），前端据此判断登录态 | 公开 |
-| POST | `/register` | 邮箱小写化 → 事务内查重（库上 `uk_users_email` 兜底）→ BCrypt → `username` 取邮箱前缀、`initial` 取昵称首字 → 自动登录 → `site_limit` 取设置项 `default-site-limit` | 公开，**CSRF 豁免** |
+| POST | `/register` | **先用设置项 `registration.enabled` 把关**：关闭（默认）→ `40014 REGISTRATION_CLOSED` + **403**「自助注册已关闭（管理员可以在平台设置里打开）。需要账号请联系管理员创建。」；开放时：邮箱小写化 → 事务内查重（库上 `uk_users_email` 兜底）→ BCrypt → `username` 取邮箱前缀、`initial` 取昵称首字 → 自动登录 → `site_limit` 取设置项 `default-site-limit` | 公开，**CSRF 豁免** |
 | POST | `/login` | `AuthenticationManager.authenticate` → `SecurityContextRepository.saveContext` → 把 `sessionVersion` 写进 session → 返回 `UserView` | 公开，CSRF 豁免 |
 | POST | `/logout` | 清 context + 保存空 context + `session.invalidate()` | 登录 |
+| POST | `/password` | 改**自己**的密码 `{currentPassword, newPassword}`：先验当前密码（错 → `20006`，400）、再拒新旧相同（`10001`）、最后重哈希 + `session_version+1`，并把**新版本号写回当前 session** —— 于是"别的设备掉线、自己不掉线"。不落审计（那不是管理员动作） | 登录 |
 | POST | `/magic-link` | 校验邮箱存在 → `IdGen.randomHex(32)` 当 token → 存**内存 `ConcurrentHashMap`**，15 分钟过期 → 返回 `/magic?token=xxx`。**不发邮件** | 公开，CSRF 豁免 |
 | POST | `/magic-link/consume` | `remove(token)`（一次性）→ 校验过期 → `loginAs()` | 公开，CSRF 豁免 |
 
@@ -773,9 +863,14 @@ category='system' 且 owner_id 是别人    → 设置项 free-token-quota 封�
 |---|---|---|
 | GET | `/api/sessions` | 我的会话，`updated_at` 倒序 |
 | GET | `/{id}` | `requireOwned` → `SessionView`（**含全部消息和每条的工具事件**） |
-| PATCH | `/{id}` | 改 `agentId` / `modelId` / `systemPrompt`；`status==RUNNING` 时 **40004**；改完 `catalog.validate(agent, model, ownerId)` |
+| PATCH | `/{id}` | 改 `agentId` / `modelId` / `systemPrompt`；`status==RUNNING` 时 **40004**（消息里带"已 N 秒，当前：阶段"）；改完 `catalog.validate(agent, model, ownerId)` |
 | POST | `/{id}/messages` | **SSE**，见 §7 |
-| POST | `/{id}/cancel` | `RunRegistry.cancel` → 打取消标记 + 中断线程，返回 `{cancelled:true/false}` |
+| GET | `/{id}/run` | **运行快照**：`running` / `elapsedSeconds` / `phase` / `text` / `thinking` / `tools`（上限 50）/ `error` / `contextUsed`。没在跑也没有结束快照时是 **200 + `running=false`**（不是 404） |
+| POST | `/{id}/run/cancel` | 置取消标志 + 中断线程，返回 `{ok:true, message}`；**没有在跑 → `40015`（409）**。真正停下要几秒，前端接着轮询 `/run` |
+| POST | `/{id}/cancel` | 旧口径：`RunRegistry.cancel`，返回 `{cancelled:true/false}`（新前端走 `run/cancel`） |
+
+> 运行期间事件是先写进 `RunRegistry.ActiveRun`（`RecordingEventSink` 装饰器），再推 SSE ——
+> 用户切走页面 SSE 会断，但快照不断；回来时靠 `GET /run` 补齐现场、并能点停止。
 
 ### 8.5 公开访问
 
@@ -796,24 +891,35 @@ category='system' 且 owner_id 是别人    → 设置项 free-token-quota 封�
 ### 8.6 管理（`/api/admin/**`，需 `ROLE_ADMIN`）
 
 **列表一律分页**（`?page=0&size=20`，`size` 上限 100，响应 `{items,total,page,size,pages}`）。
-只有 `/catalog` 不分页 —— 引擎 / 模型是配置，个位数。
+三个例外**刻意不分页**：`/catalog`（引擎 / 模型是配置，个位数）、`/users/{id}/sites`（一个人最多 1000 个位置，现实里个位数）、
+`/users/{id}/sessions`（服务层硬上限 200 条）；`/sessions/{id}/messages` 是"一个会话的全部消息"，按 `seq` 升序一次给完。
 
 | 方法 | 路径 | 实现 |
 |---|---|---|
 | GET | `/overview` | **只有统计数字**：用户数、站点数、会话数、公开站点数、最近 24h 活跃**用户**数（会话活动 ∪ 站点更新）、有部署记录的站点数。**不再带 `userList`** |
-| GET | `/users` | 用户列表（分页，按注册时间正序），每行带站点数 / 会话数 |
+| GET | `/users` | 用户列表（分页，按注册时间正序），每行带站点数 / 会话数 / `quotaLimit` / `effectiveQuotaLimit` |
+| POST | `/users` | **新建用户**（自助注册关闭时唯一开户入口）：`siteLimit` 不传取 `default-site-limit`，`admin` 不传是普通用户，密码 10-100 位 → BCrypt，**响应不含密码**；审计 `CREATE_USER` |
+| PATCH | `/users/{id}` | 改 `{siteLimit?, nickname?, quotaLimit?}`，**不传就不改**（三个都不传 → 400）。上限不能低于他已用站点数；`quotaLimit` 三态（不传 / `null` = 恢复全局默认 / 数字，不能低于已用 token）；审计 `UPDATE_USER`（「站点上限 2 → 5」「额度 全局默认(500000) → 2,000,000」） |
+| POST | `/users/{id}/quota/grant` | **加**额度 `{tokens, reason?}`：在**当前有效额度**上叠加并写回 `users.quota_limit`；审计 `GRANT_QUOTA`，reason 形如 `+500,000（原 2,000,000 → 2,500,000）` |
+| GET | `/users/{id}/sites` | 该用户名下**全部站点（含软删除，`deleted=true`）**，按创建时间倒序，不分页 |
+| GET | `/users/{id}/sessions` | 该用户的会话，最近更新倒序，服务层硬上限 **200 条** |
+| GET | `/sessions/{id}/messages` | 任意会话的全部消息，按 `seq` 升序；**不校验归属**（管理员有权看清他在聊什么） |
 | POST | `/users/{id}/suspend` | 切换 `suspended` + `session_version+1` + 审计 |
 | POST | `/users/{id}/force-logout` | 只 `session_version+1` + 审计 |
+| POST | `/users/{id}/password` | 重置别人的密码：`{newPassword}` → BCrypt + `session_version+1`（他的会话全失效）；**不能重置自己**（400）；审计 `RESET_PASSWORD`（理由固定，永不含密码） |
 | POST | `/sites/{id}/offline` | 撤除产物 → `status=BLOCKED` + 写 `offline_reason` / `offline_at` + 清空上一轮申请 + 审计 |
 | GET | `/sites/pending-republish` | 待审核的重新上线申请（分页，`republish_requested_at` 升序，先申请先处理） |
 | POST | `/sites/{id}/approve-republish` | 重新发布成功后才回到 `PUBLISHED` 并清空下线/申请字段；发布失败则保持 `BLOCKED` |
 | POST | `/sites/{id}/reject-republish` | 驳回理由必填，覆盖 `offline_reason`，清空申请，站点仍 `BLOCKED` |
 | GET | `/deployments` | 部署记录（分页）：**一个站点一行**，取该站点最新一条非 REMOVED 记录，`deployCount` = 非 REMOVED 条数，排除已删站点 |
 | GET | `/audit` | 审计记录（分页，最新在前） |
-| GET | `/settings` · PATCH | `/settings/{key}` 可调设置项：全部 8 项 / 改一项（`{"value":"..."}`，未知键 404、类型不对 400，落审计 `UPDATE_SETTING`）。**前端暂无页面** |
+| GET | `/settings` · PATCH | `/settings/{key}` 可调设置项：全部 **11 项** / 改一项（`{"value":"..."}`，未知键 404、类型不对或不在词表 400，落审计 `UPDATE_SETTING`）。页面在「平台管理 → 平台设置」，只有 `registration.enabled` 可点、其余只读 |
 | GET | `/catalog` | 全部引擎与模型（**含停用**）· 不分页 |
-| POST/PATCH/DELETE | `/catalog/engines[/{id}]` | 增删改查；删除被会话引用时 **40011**，`?force=true` 强删（悬空引用由下次启动的 `SessionCatalogMigration` 改派）+ 审计 |
+| POST/PATCH/DELETE | `/catalog/engines[/{id}]` | 增删改查；`kind=cli` 必填 `command` 且不能带 shell 元字符、`{prompt}` 不能配在解释器后面；删除被会话引用时 **40011**，`?force=true` 强删 |
 | POST/PATCH/DELETE | `/catalog/models[/{id}]` | 同上；改协议/供应商只统计受影响的会话数并 WARN，**不拦保存**（拦下来只会让管理员没法修数据） |
+
+> 管理台的 UI 是**两个区块**：`?tab=users`（默认：用户列表 + 新建 + 每行「管理」详情抽屉）与
+> `?tab=platform`（总览 / 引擎 / 平台模型 / 待审核 / 部署 / 审计 / 平台设置）。区块状态在 URL 里，刷新不丢。
 
 ### 8.7 我的模型（`/api/users/me/models`）与额度
 
@@ -823,7 +929,7 @@ category='system' 且 owner_id 是别人    → 设置项 free-token-quota 封�
 | POST | `/api/users/me/models` | body `{name, protocols:[], baseUrl, apiKey, provider?, contextWindow?, maxOutputTokens?, supportsVision?, note?, id?}`；`name`/`protocols`/`baseUrl`/`apiKey` 必填，`id` 不传就按名字 slug 化 |
 | PATCH | `/api/users/me/models/{id}` | 局部更新（还能 `enabled` 停用）；`apiKey` 不传或空串 = 不改，传新值 = 替换 |
 | DELETE | `/api/users/me/models/{id}` | 被会话引用返回 40011，`?force=true` 强删，返回 `{ok:true}` |
-| GET | `/api/users/me/usage` | 我在**每个可见模型**上的用量：`{modelId, modelName, tokensUsed, quotaTokens, remainingTokens, unlimited}`；不限额时后两项为 `null` |
+| GET | `/api/users/me/usage` | 我在**每个可见模型**上的用量：`{modelId, modelName, category, hasApiKey, tokensUsed, quotaTokens, remainingTokens, unlimited, unlimitedReason, quotaSource}`；`quotaSource` = `user`（专属额度）/ `global`（平台默认）/ `null`（没有额度数字可显示，例如自建模型）；不限额时额度两项为 `null` |
 
 > 这一组端点是"用户自带 Key"的唯一入口。旧的 `/api/users/me/keys` + `api_keys` 表已删除。
 >
@@ -902,9 +1008,13 @@ sequenceDiagram
 ```text
 StudioView 挂载 → GET /api/sessions/{id} → 从 sessionStorage 取出 idea 并删除 → startRun(idea)
   → SSE: status → tool ×N → delta ×N → done{site}
-  → SiteRunHook：git commit（"Agent run · <短 id>"）+ DRAFT→READY +（autoPublish 时）自动发布
+  → SiteRunHook：git commit（"Agent run · <短 id>"）+ SiteContent 判定后 DRAFT→READY +（autoPublish 时）自动发布
   → 前端 reloadSession() + app.refresh() + previewKey=Date.now()（iframe 重载）
 ```
+
+> 建站成功后 `CreateSiteModal` 直接 `router.push('/studio/' + sessionId)` —— 用户不用自己在列表里找。
+> `DRAFT → READY` 的判据是**内容**（`public/` 下至少一个非空 `.html`），不是"这一轮有没有文件变化"；
+> 只改 `public/.gitignore` 的一轮**什么都不做**（只记 INFO），而且状态**只升不降**。
 
 > ⚠️ 如果用户直接刷新铸造台、或者 `sessionStorage` 丢了，那一轮就不会自动跑，站点停在 `DRAFT`，
 > `publish` 会返回 **30003**。手动在输入框发一句话即可解锁 —— 这不算 bug，但确实是个体验坑。
@@ -980,7 +1090,8 @@ sequenceDiagram
 
 [App.vue](frontend/src/App.vue) 按 `showShell = !!user && !authPage` 二选一：
 
-- **`app-shell`**：侧边栏（导航 + 配额卡 + 用户块）+ 顶栏 + `<RouterView>`
+- **`app-shell`**：侧边栏（导航 + 配额卡 + 用户块）+ 顶栏 + `<RouterView>`。侧栏在宽屏可收起（248px → 64px，只留图标），
+  状态由 `App.vue` 持有并写 `localStorage['loom.sidebar.collapsed']`；**≤860px 仍是抽屉**，收起只在宽屏生效
 - **`public-shell`**：`PublicNav`（顶部细导航）+ `<RouterView>`
 
 `ToastStack` 始终在。`app.notify(msg, kind)` 推一条，3.6 秒自动消失。
@@ -1024,7 +1135,7 @@ export const app = {
 ```ts
 api<T>(path, options)      // JSON 请求；非 GET 自动加 X-XSRF-TOKEN；401 清 csrf 缓存；
                            // 统一拆信封：code===0 才返回 data，否则抛 ApiError(status, message, code, traceId)
-streamChat(sessionId, content, handlers)   // POST + fetch + ReadableStream 手写 SSE 解析，6 个回调（含 onThinking）
+streamChat(sessionId, content, handlers)   // POST + fetch + ReadableStream 手写 SSE 解析，7 个回调（含 onUsage）
 ensureCsrf() / clearCsrf()                 // token 缓存在模块级变量里
 ```
 
@@ -1108,8 +1219,11 @@ if (user == null || user.isSuspended()
 | 站点 CRUD / 软删除 / 释放配额 | `SiteService` |
 | 站点下线 + 作者申请 + 管理员审批 | `SiteService.forceOffline` / `requestRepublish` / `approveRepublish` |
 | **真实调用大模型**（OpenAI / Anthropic 两种协议） | `LlmAgentAdapter` + `OpenAiChatClient` / `AnthropicMessagesClient` |
+| **真实起外部 harness 进程**（`kind='cli'`，`claude` / `dsh`） | `CliAgentAdapter` + `HarnessCommand` + `HarnessSandbox` + `HarnessEnvironment` |
+| **真实判"这一轮改了什么"**（文件快照 / git 脏状态 / 新提交三路并集） | `WorkspaceDiff`；站外改动由 `OutsideChangeGuard` 事后核查（`40013`） |
+| **真实运行快照与停止**（切页面回来还能看到进度、能点停止） | `RunRegistry` + `RecordingEventSink` + `GET /run` / `POST /run/cancel` |
 | **真实思考内容**（边收边推，不落库） | `ModelClient.StreamListener.thinking` → `EventSink.thinking` → `event:thinking` |
-| **真实写文件**到 `workspaces/{id}/public/` | `LlmAgentAdapter` + `WorkspaceStore` 沙箱 |
+| **真实写文件**到 `workspaces/{id}/public/` | `LlmAgentAdapter` + `WorkspaceStore` 沙箱（`cli` 引擎由 harness 自己写，平台核对） |
 | **真实 git 仓库**，每次运行一个提交 | `SiteRunHookImpl` → `SiteVersionService.commitAll` |
 | **真实 git 回滚**（生成新提交） | `SiteVersionService.rollback` |
 | **真实部署**：原子目录置换 + 产物校验 | `DeployService` + `ArtifactVerifier` + `FileOps.swapDirectory` |
@@ -1155,17 +1269,17 @@ if (user == null || user.isSuspended()
 | 部署形态 | 前后端分离：Nginx 托管 `dist/` + 反代 `/api` → 后端 `:8080` |
 | 已发布站点由谁下发 | **Nginx** 直接读 `<data-dir>/deploy/s/{slug}/` |
 | 持久化 | 实体 + Mapper + Service 查询；MySQL **11 张表**（DDL 在 `schema.sql`） |
-| 可调参数 | `app_settings`（8 项）+ `SettingsService`；yml 只剩密钥 / 机器位置 / 演示账号 |
-| 列表接口 | 可能无限增长的一律分页：`{items,total,page,size,pages}`，`?page=0&size=20`（上限 100） |
+| 可调参数 | `app_settings`（**11 项**）+ `SettingsService`；yml 只剩密钥 / 机器位置 / 演示账号 |
+| 列表接口 | 可能无限增长的一律分页：`{items,total,page,size,pages}`，`?page=0&size=20`（上限 100）；只有 `/api/admin/catalog` 与"某个用户的站点/会话"不分页 |
 | 工程结构 | Maven 多模块：`common/user/agent/site/deploy/admin/boot` |
-| Agent 执行 | `AgentAdapter` 接口 + `LlmAgentAdapter`（真实模型） |
-| 模型调用 | `ModelClient`（OpenAI / Anthropic）+ 模型自带 base_url + key；思考内容走 `thinking` 事件 |
-| 额度 | `model_usage`（用户 × 模型），平台模型对别人封顶 `free-token-quota` |
-| 发布语义 | 复制产物到部署目录 + 原子替换 + 写部署记录 |
+| Agent 执行 | `AgentAdapter` 接口 + 两个实现：`LlmAgentAdapter`（平台直连模型）与 `CliAgentAdapter`（起外部 harness 进程） |
+| 模型调用 | `ModelClient`（OpenAI / Anthropic）+ 模型自带 base_url + key；思考内容走 `thinking` 事件；`api-direct` 的思考强度由设置项 `model.reasoning-effort` 控制 |
+| 额度 | `model_usage`（用户 × 模型）+ `users.quota_limit` 覆盖；平台模型对别人封顶 `free-token-quota` |
+| 发布语义 | 复制产物到部署目录（**先按排除清单过滤**）+ 原子替换 + 写部署记录 |
 | 站点下线 | `BLOCKED` + 下线原因 → 作者申请 → 管理员审批 / 驳回 |
 | 版本控制 | Git，每次运行一个提交，可回滚 |
-| 取消 / 超时 | `POST /sessions/{id}/cancel`；SSE 超时 = 设置项 `run-timeout-seconds`（900s） |
-| 内容治理 | 产物校验（后缀白名单、体积/文件数上限、禁符号链接与隐藏文件）+ Nginx CSP |
+| 取消 / 超时 | `GET /sessions/{id}/run`（快照）+ `POST /sessions/{id}/run/cancel`（没有在跑 → `40015`）；SSE 超时 = 设置项 `run-timeout-seconds`（900s） |
+| 内容治理 | 产物校验（后缀白名单、体积/文件数上限、禁符号链接与隐藏文件）+ **发布排除清单**（`.git` / `node_modules` / `.npm-cache` / lock / `*.log`…）+ Nginx CSP |
 
 剩下不一致的地方都是**文档滞后**，见 §14。
 
@@ -1187,8 +1301,9 @@ if (user == null || user.isSuspended()
    `unknown directive`，改用 `nginx.conf` 末尾注释里的 `auth_request` 备选写法。
 5. **不能水平扩多实例。** 文件部分靠 `<data-dir>/.lock` 单实例锁，第二个实例直接启动失败（见 §2.4）；
    `SettingsService` 的缓存也是进程内的，另一个实例改值要等它自己失效。
-6. **`context_used` 仍然是装饰值。** 每轮 +7、上限 96，铸造台里 `>70` 只是换个文案「已自动压缩」。
-   真实 usage 已经接上了：`sessions.tokens` 与 `model_usage.tokens_used` 用的是上游返回的 usage（拿不到才退回估算）。
+6. **`context_used` 是"最近一次调用"的大小，不是累计、也不是百分比。** 它由 `RunService` 的 `usage` 回调写入
+   （每次调用覆盖前一次），终态落库；前端除以模型的 `context_window` 才是占用率，模型没填窗口就只显示绝对值、**不画进度条**。
+   `sessions.tokens` 与 `model_usage.tokens_used` 才是累计值（上游真实 usage，拿不到才退回估算）。
 7. **`DELETE /api/sites/{id}` 是软删除**，文件和 Git 仓库都留着，slug 仍被视为占用（`slugTaken` 连软删除的一起算，
    避免复用已分享的链接），但站点列表和网站中心看不到它。
 8. **`AppSidebar` / 站点卡片的状态文案必须走目录接口**（`app.statusLabel(id)`）。
@@ -1196,19 +1311,24 @@ if (user == null || user.isSuspended()
 9. **额度是"跑之前"判断的。** `ensureQuota` 用估算值，`addTokens` 用真实 usage ——
    所以一轮跑完可能略微超出额度，下一轮才会被拦住。这是"宁可少拦一次也不误杀"的取舍。
 10. **`contextWindowLabel` 不要在前端自己算。** `1048576 → "1M"`、`999999 → "1M"`、永远不会出现 `1000K`。
+11. **`kind='cli'` 的两条反直觉规则**（都来自实测，不要"修"回去）：
+    ① **零改动 + 说了话 = 正常结束**（对话轮），不是失败；
+    ② `--permission-mode` 必须是 `acceptEdits`：`dontAsk` 连站点目录都写不进去。
+12. **`dsh` 能执行任意命令**（它有自己的文件写入沙箱，但没有工具白名单）。生产环境用 `dsh` 要有这个自觉，
+    最好放进容器（见 `README.md` §五 A9）。
 
 ### 14.2 未接线 / 声明了没调用
 
 | 位置 | 情况 |
 |---|---|
-| `GET/PATCH /api/admin/settings` | 后端已就绪（含审计），**管理端页面还没做**：目前只能直接调接口改可调参数 |
+| `GET/PATCH /api/admin/settings` | 11 项都在「平台管理 → 平台设置」里显示了，但**只有 `registration.enabled` 是可点的开关**，其余只读、要改仍需直接调接口 |
 | `SessionCatalogMigration` | 只在启动时改派悬空引用，运行期删模型仍需先确认 40011 或 `?force=true` |
 
 ### 14.3 文档一致性
 
 三份文档（`01` / `02` / `03`）与本文件都已按当前代码校正，没有已知滞后项。
 
-> 唯一需要留意的是：**可调参数不再写在 yml 里**，而是 `app_settings` 表（8 项）。读文档时看到 `loom.xxx` 形式的键名，只在 `data-dir` / `secret-key` / `git-exe` / `demo-*` 这几个里成立。
+> 唯一需要留意的是：**可调参数不再写在 yml 里**，而是 `app_settings` 表（11 项）。读文档时看到 `loom.xxx` 形式的键名，只在 `data-dir` / `secret-key` / `git-exe` / `model.base-urls` / `demo-*` 这几个里成立。
 
 > 统一口径：**记录进 MySQL，文件（工作区 / 产物 / Git / 主密钥）留在 `<data-dir>`，可调参数在 `app_settings`。**
 > `README.md` 与 `docs/03` 已经是这个口径。
@@ -1219,10 +1339,11 @@ if (user == null || user.isSuspended()
 
 按"收益 / 改动面"排序。
 
-### 15.1 管理端的「可调参数」页面（最紧急）
+### 15.1 平台设置里的其余 10 项（最紧急）
 
-后端 `GET/PATCH /api/admin/settings` 已就绪（含审计 `UPDATE_SETTING`），但 `AdminView` 还没有这一块。
-要做的是：加一节设置表格（键 / 当前值 / 默认值 / 说明 / 改），改完刷新 `app` 里的缓值。
+后端 `GET/PATCH /api/admin/settings` 已就绪（含审计 `UPDATE_SETTING`），页面也把 11 项都列了出来，
+但**只有自助注册开关可点**。要做的是：把只读那几行按 `valueType` 换成数字 / 布尔 / 词表输入
+（`model.reasoning-effort` 有 `choices`，直接渲染成下拉），保存复用现成的 `PATCH`；改完刷新 `app` 里的缓值。
 
 ### 15.2 模型流式增量直接打给前端
 
@@ -1230,20 +1351,22 @@ if (user == null || user.isSuspended()
 思考内容已经实时推 `thinking`。更好的做法是让模型用"先说明、后文件块"的两段式输出，
 在第一个 `<<<FILE` 出现前把增量直接转发，落盘只发生在文件块闭合时。
 
-### 15.3 真实上下文压缩
+### 15.3 按窗口裁剪历史 / 上下文压缩
 
-`tokens` 与额度记账已经用上游真实 usage；但"带多少历史"仍是硬编码（最近 12 条），
-也没有按 `context_window` 做裁剪。下一步是按模型窗口裁剪历史，并把 `context_used` 换成真实占用率。
+`context_used` 现在是真的（最近一次调用的输入+输出），额度记账也用上游真实 usage；
+但"带多少历史"仍是硬编码（`LlmAgentAdapter` 最近 12 条、`CliAgentAdapter` 最近 6 条），
+也没有按 `context_window` 做裁剪。下一步是按模型窗口反推字符预算，超了丢最旧的 + 用模型生成摘要。
 
 ### 15.4 多实例 / 对象存储
 
 要做水平扩展，得先把"文件部分"从本地目录搬出去（对象存储或共享卷 + 分布式锁），
-否则 `<data-dir>/.lock` 会一直把部署形态锁在单机；`SettingsService` 的进程内缓存也要换成外部分发。
+否则 `<data-dir>/.lock` 会一直把部署形态锁在单机；`RunRegistry`（运行快照 / 停止）也是进程内的，
+`SettingsService` 的缓存同样要换成外部分发。
 
 ### 15.5 工具化（让 Agent 真正"动手"）
 
-现在是"模型一次性吐文件块、适配器写盘"。下一步是给模型真正的工具（读文件 / 写文件 / 构建 / 自检），
-适配器变成工具调用的执行器 —— `AgentAdapter` + `EventSink`（已含 `thinking` / `usage` 两个默认方法）
+**`kind='cli'` 这条路上已经做到了**：`dsh` / `claude-code` 自己带工具循环，平台只发提示词、解析输出、核对改动。
+还缺的是 `kind='llm'` 那条：现在仍是"模型一次性吐文件块、适配器写盘"，没有工具调用；它要的下一步是让适配器变成工具调用的执行器 —— `AgentAdapter` + `EventSink`（已含 `thinking` / `usage` 两个默认方法）
 这套接口已经为此留好了形状，上层和前端都不用改。
 
 ---

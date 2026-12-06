@@ -51,7 +51,7 @@ class CatalogServiceTest {
     private UserService userService;
 
     @Test
-    @DisplayName("首次启动写入种子：2 个真 harness + 1 个直连 API 引擎、2 个平台模型")
+    @DisplayName("首次启动写入种子：2 个 Harness 引擎 + 1 个自研 Loop 引擎、2 个平台模型")
     void seedsDefaults() {
         assertThat(catalog.agents()).extracting(AgentDef::getId)
                 .containsExactly("dsh", "claude-code", "api-direct");
@@ -60,7 +60,7 @@ class CatalogServiceTest {
     }
 
     @Test
-    @DisplayName("引擎自带执行方式：两个 harness 是 cli，直连 API 是 llm 且命令为空")
+    @DisplayName("引擎自带执行方式：两个 Harness 是 cli，自研 Loop 是 llm 且命令为空")
     void enginesDeclareKind() {
         AgentDef dsh = catalog.requireAgent("dsh");
         assertThat(dsh.getKind()).isEqualTo(AgentDef.KIND_CLI);

@@ -1,6 +1,8 @@
 package com.loom.agent.client;
 
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 /**
  * 模型客户端：把"一次对话"抽象成协议无关的调用。
@@ -12,6 +14,18 @@ import java.util.List;
  * 这样浏览器那边的打字机效果才是真的；{@code listener.thinking(...)} 回调思考内容
  * （Anthropic 的 {@code thinking} 块 / DeepSeek 的 {@code reasoning_content}），
  * 它只用于展示，<b>绝不能当正文</b>写进站点文件。
+ *
+ * <h3>工具调用（tool calls）</h3>
+ * 两个协议都支持"模型要求执行一个工具、拿到结果后再继续"。这里是协议无关的那一层：
+ * <ul>
+ *   <li>请求侧：{@link ChatRequest#tools()} 声明有哪些工具；</li>
+ *   <li>回程侧：{@link ChatReply#toolCalls()} 是模型这一轮要求执行的工具；</li>
+ *   <li>回灌侧：把 {@link Message#assistantToolCalls(List)} 和
+ *       {@link Message#toolResult(String, String)} 追加进 {@link ChatRequest#messages()}，
+ *       下一次调用模型就能看到"我调用了什么、结果是什么"。</li>
+ * </ul>
+ * 客户端只负责<b>协议编码</b>：把同一个 {@link ToolSpec} 翻译成两种协议的报文形状，
+ * 再把两种协议的回包翻译回同一个 {@link ToolCall}。真正的工具实现与循环在适配器里。
  */
 public interface ModelClient {
 
@@ -21,11 +35,11 @@ public interface ModelClient {
     /**
      * 发起一次对话。方法阻塞直到结束。
      *
-     * @param request 请求（模型、系统提示词、历史消息）
+     * @param request 请求（模型、系统提示词、历史消息、可选的工具定义）
      * @param apiKey  明文 API Key，用完即弃，<b>不得记录到日志</b>
      * @param listener 流式回调：正文走 {@link StreamListener#text}，
      *                 思考内容走 {@link StreamListener#thinking}
-     * @return 完整的回复与用量
+     * @return 完整的回复与用量（含这一轮模型要求执行的工具）
      */
     ChatReply chat(ChatRequest request, String apiKey, StreamListener listener);
 
@@ -69,8 +83,78 @@ public interface ModelClient {
         }
     }
 
-    /** 一条对话消息 */
-    record Message(String role, String content) {
+    /**
+     * 一个工具定义（协议无关）。
+     *
+     * <p>两种协议的报文形状不同（OpenAI 是
+     * {@code {type:"function", function:{name, description, parameters}}}，
+     * Anthropic 是 {@code {name, description, input_schema}}），但语义是同一件事：
+     * <b>名字 + 给模型看的说明 + 参数 JSON Schema</b>。翻译交给客户端。
+     *
+     * @param name        工具名（模型用它来调用）
+     * @param description 给模型看的说明（要写"什么时候该用"）
+     * @param parameters  参数的 JSON Schema，用 Map 表达（客户端负责序列化）
+     */
+    record ToolSpec(String name, String description, Map<String, Object> parameters) {
+
+        public ToolSpec {
+            if (name == null || name.isBlank()) {
+                throw new IllegalArgumentException("工具必须有名字");
+            }
+            description = description == null ? "" : description;
+            parameters = parameters == null ? Map.of("type", "object", "properties", Map.of()) : parameters;
+        }
+    }
+
+    /**
+     * 模型要求执行的一次工具调用。
+     *
+     * <p>{@code arguments} 是<b>原始 JSON 文本</b>（不是已解析的对象）：
+     * 两个协议给的东西形态不同 —— OpenAI 的 {@code function.arguments} 本身就是分片字符串，
+     * Anthropic 的 {@code input} 是对象 —— 客户端在拼完/序列化之后统一成字符串，
+     * 由调用方去 {@code JSON.parse}。这样上层只需要处理一种形态，
+     * 而且"参数不是合法 JSON"这件事也能被上层明确报成一次工具错误。
+     *
+     * @param id        工具调用 id（回灌时必须原样带回，两个协议各自要的那个字段）
+     * @param name      工具名
+     * @param arguments 参数 JSON 文本；没有参数时是 {@code "{}"}
+     */
+    record ToolCall(String id, String name, String arguments) {
+
+        public ToolCall {
+            name = name == null ? "" : name.trim();
+            arguments = arguments == null || arguments.isBlank() ? "{}" : arguments;
+        }
+    }
+
+    /**
+     * 一条对话消息。
+     *
+     * <p>三种形态全部由这一个记录表达（多出两个可选字段），而不是拆成三个类型：
+     * 消息列表本来就是一个有序的混合序列，拆类型只会让每个客户端都写一遍 switch。
+     * <ul>
+     *   <li>普通消息：{@code role} + {@code content}；</li>
+     *   <li>带工具调用的 assistant 消息：{@code toolCalls} 非空（{@code content} 可能是空串）；</li>
+     *   <li>工具结果：{@code role="tool"} + {@code toolCallId} + {@code content}（结果正文）。</li>
+     * </ul>
+     *
+     * @param role        system / user / assistant / tool
+     * @param content     正文；工具结果消息里就是结果文本
+     * @param toolCalls   assistant 消息里携带的工具调用；其它消息为空
+     * @param toolCallId  工具结果消息对应的调用 id；其它消息为 {@code null}
+     */
+    record Message(String role, String content, List<ToolCall> toolCalls, String toolCallId) {
+
+        public Message {
+            content = content == null ? "" : content;
+            toolCalls = toolCalls == null ? List.of() : List.copyOf(toolCalls);
+        }
+
+        /** 普通消息（旧的三参调用点走这里） */
+        public Message(String role, String content) {
+            this(role, content, List.of(), null);
+        }
+
         public static Message system(String content) {
             return new Message("system", content);
         }
@@ -81,6 +165,39 @@ public interface ModelClient {
 
         public static Message assistant(String content) {
             return new Message("assistant", content);
+        }
+
+        /**
+         * 携带工具调用的 assistant 消息。
+         *
+         * <p>回灌时必须<b>原样</b>把模型要的那些调用带回去（id 也要一致）：
+         * 两个协议都会拿 id 跟后面的结果配对，改一个字符模型就看到"结果对不上"。
+         *
+         * @param content   模型这一轮的正文（可能为空）
+         * @param toolCalls 这一轮要求执行的工具
+         */
+        public static Message assistantToolCalls(String content, List<ToolCall> toolCalls) {
+            return new Message("assistant", content, toolCalls, null);
+        }
+
+        /**
+         * 一条工具结果（回灌用）。
+         *
+         * @param toolCallId 对应 {@link ToolCall#id()}
+         * @param content    结果文本（成功是内容，失败是错误说明 —— 两者都要让模型看到）
+         */
+        public static Message toolResult(String toolCallId, String content) {
+            return new Message("tool", content, List.of(), toolCallId);
+        }
+
+        /** 这条消息是不是"模型要求执行工具" */
+        public boolean hasToolCalls() {
+            return !toolCalls.isEmpty();
+        }
+
+        /** 是不是工具结果消息 */
+        public boolean isToolResult() {
+            return "tool".equals(role) && toolCallId != null;
         }
     }
 
@@ -107,8 +224,11 @@ public interface ModelClient {
      *                              <b>可空</b>：{@code null} 表示"不发送这个参数"，
      *                              客户端绝不能给所有请求都塞一个默认值 ——
      *                              这只该由调用方按自己的场景决定
-     *                              （一次性调用、没有工具循环的场景思考没有收益，
+     *                              （没有工具循环的一次性调用，思考没有收益，
      *                              只会吃掉写文件的输出预算）。
+     * @param tools                 本次可用的工具；<b>空表示不启用工具调用</b>
+     *                              （请求体里就不该出现 {@code tools} 字段 ——
+     *                              不认这个字段的老兼容端点会直接 400）
      */
     record ChatRequest(
             String provider,
@@ -120,9 +240,15 @@ public interface ModelClient {
             int maxTokens,
             int timeoutSeconds,
             int connectTimeoutSeconds,
-            String reasoningEffort
+            String reasoningEffort,
+            List<ToolSpec> tools
     ) {
-        /** 不带思考强度的请求（{@code reasoningEffort = null}，不会往请求体里加这个参数） */
+        public ChatRequest {
+            messages = messages == null ? List.of() : List.copyOf(messages);
+            tools = tools == null ? List.of() : List.copyOf(tools);
+        }
+
+        /** 不带工具、不带思考强度的请求 */
         public ChatRequest(
                 String provider,
                 String modelId,
@@ -135,7 +261,47 @@ public interface ModelClient {
                 int connectTimeoutSeconds
         ) {
             this(provider, modelId, protocol, baseUrl, system, messages,
-                    maxTokens, timeoutSeconds, connectTimeoutSeconds, null);
+                    maxTokens, timeoutSeconds, connectTimeoutSeconds, null, List.of());
+        }
+
+        /** 带思考强度、不带工具的请求 */
+        public ChatRequest(
+                String provider,
+                String modelId,
+                Protocol protocol,
+                String baseUrl,
+                String system,
+                List<Message> messages,
+                int maxTokens,
+                int timeoutSeconds,
+                int connectTimeoutSeconds,
+                String reasoningEffort
+        ) {
+            this(provider, modelId, protocol, baseUrl, system, messages,
+                    maxTokens, timeoutSeconds, connectTimeoutSeconds, reasoningEffort, List.of());
+        }
+
+        /** 这次请求有没有启用工具调用 */
+        public boolean hasTools() {
+            return !tools.isEmpty();
+        }
+
+        /** 换一组消息（工具循环里回灌结果后重新发一次）；其余参数一字不改 */
+        public ChatRequest withMessages(List<Message> next) {
+            return new ChatRequest(provider, modelId, protocol, baseUrl, system, next,
+                    maxTokens, timeoutSeconds, connectTimeoutSeconds, reasoningEffort, tools);
+        }
+
+        /** 换思考强度（零文件块重试时降到 minimal） */
+        public ChatRequest withReasoningEffort(String effort) {
+            return new ChatRequest(provider, modelId, protocol, baseUrl, system, messages,
+                    maxTokens, timeoutSeconds, connectTimeoutSeconds, effort, tools);
+        }
+
+        /** 换系统提示词（提示词只在第一次调用时拼，循环里不重拼；测试与重试用得到） */
+        public ChatRequest withSystem(String nextSystem) {
+            return new ChatRequest(provider, modelId, protocol, baseUrl, nextSystem, messages,
+                    maxTokens, timeoutSeconds, connectTimeoutSeconds, reasoningEffort, tools);
         }
     }
 
@@ -148,17 +314,30 @@ public interface ModelClient {
      * @param finishReason  上游的停止原因（OpenAI 的 {@code finish_reason} /
      *                      Anthropic 的 {@code stop_reason}）；拿不到时为 {@code null}。
      *                      {@code length} / {@code max_tokens} 说明是撞上输出上限停的，
-     *                      "思考把预算吃光"就靠它判断
+     *                      "思考把预算吃光"就靠它判断；{@code tool_calls} / {@code tool_use}
+     *                      说明这一轮是在要工具（正文可能为空）
      * @param thinkingChars 这次收到的思考内容字数（0 = 上游没给思考）。
      *                      思考内容本身不在这里（它只用于展示，绝不当正文）
+     * @param toolCalls     这一轮模型要求执行的工具；空表示它自己写完了
      */
     record ChatReply(
             String content, int inputTokens, int outputTokens,
-            String finishReason, int thinkingChars
+            String finishReason, int thinkingChars, List<ToolCall> toolCalls
     ) {
-        /** 不带诊断信息的回复（没有思考内容的调用方用这个） */
+        public ChatReply {
+            content = content == null ? "" : content;
+            toolCalls = toolCalls == null ? List.of() : List.copyOf(toolCalls);
+        }
+
+        /** 不带工具调用、不带诊断信息的回复 */
         public ChatReply(String content, int inputTokens, int outputTokens) {
-            this(content, inputTokens, outputTokens, null, 0);
+            this(content, inputTokens, outputTokens, null, 0, List.of());
+        }
+
+        /** 不带工具调用的回复（带诊断信息） */
+        public ChatReply(String content, int inputTokens, int outputTokens,
+                         String finishReason, int thinkingChars) {
+            this(content, inputTokens, outputTokens, finishReason, thinkingChars, List.of());
         }
 
         public int totalTokens() {
@@ -173,6 +352,84 @@ public interface ModelClient {
         /** 停止原因是不是"撞上输出上限"（两个协议的叫法不同） */
         public boolean stoppedByLength() {
             return "length".equals(finishReason) || "max_tokens".equals(finishReason);
+        }
+
+        /** 这一轮模型是在要工具（正文可能为空，不能当成"空回复"） */
+        public boolean wantsTools() {
+            return !toolCalls.isEmpty();
+        }
+    }
+
+    /** 可变累积工具调用分片（两个协议的流里都是"按 index 分片到达"） */
+    final class ToolCallAccumulator {
+
+        private final List<Builder> slots = new ArrayList<>();
+
+        /** 拿到某个 index 的槽位（不够就补齐，中间没有的槽位留空） */
+        public Builder at(int index) {
+            while (slots.size() <= index) {
+                slots.add(new Builder());
+            }
+            return slots.get(index);
+        }
+
+        /** 收尾：丢掉空槽位（没拿到名字的分片是噪音），按 index 顺序返回 */
+        public List<ToolCall> finish() {
+            List<ToolCall> calls = new ArrayList<>();
+            for (int i = 0; i < slots.size(); i++) {
+                Builder slot = slots.get(i);
+                if (slot.name == null || slot.name.isBlank()) {
+                    continue;
+                }
+                calls.add(new ToolCall(
+                        slot.id == null || slot.id.isBlank()
+                                // 上游没给 id（少数兼容端点会漏）：造一个稳定的，回灌时才有的配
+                                ? "call_" + i : slot.id,
+                        slot.name,
+                        slot.arguments.toString()));
+            }
+            return calls;
+        }
+
+        /** 一个工具调用的累积器：id 只在第一片里出现，名字与参数都可能被切开 */
+        public static final class Builder {
+            private String id;
+            private String name;
+            private final StringBuilder arguments = new StringBuilder();
+
+            public void id(String value) {
+                if (value != null && !value.isBlank() && id == null) {
+                    id = value;
+                }
+            }
+
+            /**
+             * 累积工具名。
+             *
+             * <p>两个协议的正常形态都是<b>一次给全</b>（OpenAI 在第一个分片里带
+             * {@code function.name}，Anthropic 的 {@code content_block_start} 直接带
+             * {@code name}）。所以这里不做无条件字符串相加 —— 那会把"每片都重发完整名字"
+             * 的兼容端点拼成 {@code write_filewrite_file}。规则：
+             * 第一次非空即采用；之后只有"更长的、以当前值为前缀"的才算补齐。
+             */
+            public void name(String value) {
+                if (value == null || value.isBlank()) {
+                    return;
+                }
+                if (name == null) {
+                    name = value;
+                    return;
+                }
+                if (value.length() > name.length() && value.startsWith(name)) {
+                    name = value;
+                }
+            }
+
+            public void arguments(String value) {
+                if (value != null && !value.isEmpty()) {
+                    arguments.append(value);
+                }
+            }
         }
     }
 }

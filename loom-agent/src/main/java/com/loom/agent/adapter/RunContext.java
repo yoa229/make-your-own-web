@@ -21,6 +21,8 @@ import java.util.function.BooleanSupplier;
  * @param systemPrompt 系统提示词
  * @param history     历史消息（不含本轮用户输入）
  * @param userContent 本轮用户输入
+ * @param contextUsed 会话上一次模型调用花掉的 token 数（上下文占用）；{@code 0} = 还没跑过。
+ *                    自研 loop 用它和 {@code model.contextWindow()} 的比例决定提示词要不要更激进地裁剪
  * @param cancelled   取消信号；适配器应在每个耗时步骤前后检查
  */
 public record RunContext(
@@ -34,8 +36,33 @@ public record RunContext(
         String systemPrompt,
         List<ChatMessage> history,
         String userContent,
+        int contextUsed,
         BooleanSupplier cancelled
 ) {
+
+    /**
+     * 不带上下文用量的老签名（{@code contextUsed = 0}）。
+     *
+     * <p>保留它是因为"这一次运行的上下文压力"对多数调用方（测试、单模块）没有意义：
+     * 0 表示"还没有量过"，提示词就按正常档组装，不做更激进的裁剪。
+     */
+    public RunContext(
+            String userId,
+            String siteId,
+            String siteName,
+            String siteCategory,
+            Path publicDir,
+            AgentDef agent,
+            ModelDef model,
+            String systemPrompt,
+            List<ChatMessage> history,
+            String userContent,
+            BooleanSupplier cancelled
+    ) {
+        this(userId, siteId, siteName, siteCategory, publicDir, agent, model,
+                systemPrompt, history, userContent, 0, cancelled);
+    }
+
     public boolean isCancelled() {
         return cancelled != null && cancelled.getAsBoolean();
     }

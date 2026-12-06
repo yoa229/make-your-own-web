@@ -40,24 +40,26 @@ public enum AppSetting {
             "模型建连超时（秒）"),
 
     /**
-     * {@code api-direct} 单次调用用的思考强度（DeepSeek 的 {@code reasoning_effort}）。
+     * {@code api-direct}（自研 Loop）每次模型调用用的思考强度（DeepSeek 的 {@code reasoning_effort}）。
      *
-     * <p>为什么需要它：{@code api-direct} 是<b>一次性调用</b> —— 平台把提示词发给模型，
+     * <p>为什么需要它：这个引擎<b>曾经</b>是一次性调用 —— 平台把提示词发给模型，
      * 模型必须一口气把整站代码写回来，没有 tool loop 可以让它"边写边改"。
-     * 思考在这个形态下没有任何收益，只会吃掉写文件的输出预算：
+     * 那时思考在这个形态下没有任何收益，只会吃掉写文件的输出预算：
      * 实测同一个需求、同一个模型（{@code deepseek-flash}），默认强度下 74.5 秒里
      * 65536 的 {@code max_output_tokens} 全花在思考上，正文一个字没剩、站点一个文件都没有。
      *
-     * <p>默认 {@code low}：够用又不至于把预算烧光。{@code minimal} 只在重试时用
-     * （见 {@code LlmAgentAdapter}），{@code medium} 及以上留给管理员按需调 ——
-     * 需求很复杂、又想让它想清楚时可以把这一项调高。
+     * <p><b>现在它有了工具循环</b>（{@code list_files} / {@code read_file} /
+     * {@code write_file}），思考的收益变了：想清楚要改哪个文件、改哪一段，
+     * 能少走好几轮 —— 但思考仍然要占输出预算，所以默认值维持 {@code low}。
+     * {@code minimal} 只在"零文件块重试"时用（见 {@code LlmAgentAdapter}），
+     * {@code medium} 及以上留给管理员按需调。
      *
      * <p>另外两个引擎（{@code dsh} / {@code claude-code}）<b>不受这一项影响</b>：
-     * 它们自带工具循环，思考能换来更少的改动次数，是划算的。
+     * 它们自己管自己的思考强度。
      */
     MODEL_REASONING_EFFORT("model.reasoning-effort", SettingType.STRING, "low",
-            "api-direct 的单次调用用的思考强度（minimal/low/medium/high/max）；"
-                    + "api-direct 没有工具循环，思考只会吃掉写文件的预算",
+            "自研 Loop（api-direct）每次模型调用用的思考强度（minimal/low/medium/high/max）；"
+                    + "它有工具循环，想清楚再动手能少走几轮，但调得太高会明显变慢",
             List.of("minimal", "low", "medium", "high", "max")),
 
     /** 平台免费 token 额度：每个用户 × 每个平台模型 */
@@ -92,9 +94,11 @@ public enum AppSetting {
     /**
      * 自助注册开关。<b>默认关闭</b>：账号由管理员在后台创建。
      *
-     * <p>为什么默认关而不是默认开：这个平台会给登录用户起 Agent 进程，
-     * 一个不受限的 harness 能读写整台机器（见 {@code agents.command} 与
-     * {@code AgentDtos.AgentView#sandboxed}）。"谁都能自己注册"等于"谁都能拿到
+     * <p>为什么默认关而不是默认开：这个平台会给登录用户起 Agent 进程 ——
+     * 带 Bash 的 harness（{@code dsh}）<b>能在服务器上执行命令</b>，平台能保证的只是
+     * "写不出站点目录"；管理员自己加的、平台认不出来的 {@code cli} 引擎更是连这层都没有
+     * （见 {@code agents.command} 与 {@code AgentDtos.AgentView#sandboxed} /
+     * {@code AgentView#sandboxNote}）。"谁都能自己注册"等于"谁都能拿到
      * 一个能在服务器上跑东西的账号"，所以默认不开放、需要时由管理员显式打开。
      *
      * <p>关掉后 {@code POST /api/auth/register} 直接拒绝（{@code ErrorCode.REGISTRATION_CLOSED}），

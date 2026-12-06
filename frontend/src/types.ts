@@ -69,9 +69,9 @@ export interface Agent {
   capabilities: string[];
   enabled: boolean;
   /**
-   * 怎么执行：`cli` = 真 harness 进程，`llm` = 直接调模型 API。
+   * 怎么执行：`cli` = 起外部 harness 进程，`llm` = 平台自己的工具循环（自研 loop）。
    *
-   * <p>只用于展示与文案（「真 Harness」/「API 直连」），**不**决定协议兼容性。
+   * <p>只用于展示与文案（「Harness」/「自研 Loop」），**不**决定协议兼容性。
    */
   kind: EngineKind;
   /**
@@ -315,6 +315,60 @@ export interface ModelUsage {
  * @param tone 前端既有色板里的语义色：draft / ready / running / blocked，
  *             直接拼给 `.status-pill` 的 `status-<tone>` 类名
  */
+/**
+ * 站点下的一个会话（`GET /api/sites/{id}/sessions` 的一行）。
+ *
+ * <p>一个站点可以有多个会话，它们<b>共用同一个工作目录</b>（`public/` + `.git`），
+ * 所以列表里除了"聊了什么"还要一眼看出两件事：
+ * - `running`：它现在是不是正在跑。同一站点<b>同时只有一个</b>（站点级运行锁），
+ *   所以列表里最多一条是 `true`；
+ * - `main`：它是站点的<b>默认会话</b>（`sites.main_session_id`）。新建会话**不会**改变它 ——
+ *   主会话是"这个站点从哪儿开始"的记录。
+ *
+ * <p>`contextUsed` 与会话详情同一个口径（最近一次模型调用的 token 数），
+ * 不是百分比，也不是累计值（累计值在 `tokens` 里）。
+ */
+export interface SiteSession {
+  id: string;
+  /** 会话标题；历史数据可能为空 */
+  title: string | null;
+  agentId: string;
+  modelId: string;
+  /** 这个会话里有多少条消息（用户 + Agent 各算一条） */
+  messageCount: number;
+  /** 累计 token（额度口径，只增不减） */
+  tokens: number;
+  /** 上下文占用（最近一次模型调用的 token 数）；0 = 还没跑过 */
+  contextUsed: number;
+  /** 现在是不是正在跑（同一站点最多一条为 true） */
+  running: boolean;
+  /** 是不是站点的默认会话（主会话） */
+  main: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/**
+ * 这个站点现在在跑什么（`GET /api/sites/{id}/run`）。
+ *
+ * <p>回答的是<b>站点级别</b>的事实："这个目录正被哪个会话写"。
+ * 用户在会话 B 里撞上「这个站点正在另一个会话里运行」时，靠它知道该切到哪儿去停。
+ *
+ * <p>没在跑时 `running === false` 且其余字段为 `null`（**不是** 404）。
+ */
+export interface SiteRunState {
+  running: boolean;
+  /** 占着这个站点的会话 id；空闲时为 null */
+  sessionId: string | null;
+  /** 那个会话的标题；空闲时为 null */
+  sessionTitle: string | null;
+  startedAt: string | null;
+  /** 已经跑了多少秒 */
+  elapsedSeconds: number;
+  /** 当前阶段（后端 `sink.status(...)` 的原文）；还没报过时为 null */
+  phase: string | null;
+}
+
 export interface SiteStatusMeta {
   id: string;
   label: string;
@@ -369,7 +423,7 @@ export interface AgentInput {
   protocols: string[];
   capabilities: string[];
   enabled: boolean;
-  /** `cli` = 真 harness 进程；不传时后端按 `llm` 处理 */
+  /** `cli` = 起外部 harness 进程；不传时后端按 `llm`（自研 loop）处理 */
   kind?: EngineKind;
   /**
    * 仅 `kind='cli'` 有意义：harness 启动命令，**管理员配置**。

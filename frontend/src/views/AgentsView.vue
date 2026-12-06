@@ -46,17 +46,22 @@ function usable(agent: Agent): boolean {
  * 这个引擎的限制程度，由后端给的两句话说明（`sandboxed` + `sandboxNote`）。
  *
  * <p>三种情况（判据见后端 `EngineSandbox`）：
- * - `sandboxNote` 为空 → **不涉及**（`kind='llm'`：平台自己发 HTTP 请求，没有子进程）；
- * - `sandboxed=true` → 平台能保证它写不出站点目录。两种引擎的差别写在文案里：
+ * - `sandboxNote` 为空 → **真正不涉及**（只有拿不到引擎定义时才会出现）；
+ * - `sandboxed=true` → 平台能保证它写不出站点目录。三种引擎的差别写在文案里：
  *   `claude-code` 只给文件工具、不能执行命令；`dsh` 能执行命令、但只能改站点目录；
+ *   `api-direct`（自研 Loop）只有三个文件工具、不能执行命令、写入不出站点目录；
  * - `sandboxed=false` 且有文案 → 认不出来的 harness，平台没有下发任何限制参数。
  *
  * <p>为什么文案全部来自后端：这里曾经写死过「可访问整台机器的文件」，
  * 而 `dsh` 其实有自己的文件写入沙箱（写站外会拿到
  * `[sandbox: file access denied under workspace-write mode]`）—— 一句误报把用户吓跑了。
+ *
+ * <p>以前这里还有一句 `kind === "cli" ? … : ""`：那时 `llm` 引擎确实没有沙箱可言。
+ * 现在自研 loop 会动文件了，"它不能执行命令、也写不出站点目录"正是用户最该知道的一句话，
+ * 所以这层过滤去掉了 —— 后端下发什么就显示什么。
  */
 function sandboxNote(agent: Agent): string {
-  return agent.kind === "cli" ? (agent.sandboxNote ?? "") : "";
+  return agent.sandboxNote ?? "";
 }
 
 /** 角标上的短标签：受限 / 未设限；说明放在 `title` 与卡片里的那行小字 */
@@ -105,7 +110,7 @@ function stateClass(agent: Agent): string {
         </div>
         <span class="eyebrow">{{ agent.vendor }} / V{{ agent.version }}</span>
         <h2>{{ agent.name }}</h2>
-        <!-- 引擎类型：真 harness（起外部进程）还是平台直连模型 API -->
+        <!-- 引擎类型：Harness（起外部进程）还是自研 Loop（平台自己的工具循环） -->
         <span class="mini-tag" :class="{ muted: agent.kind !== 'cli' }">{{ app.engineKindLabel(agent.kind) }}</span>
         <!--
           限制程度：文案由后端下发（`sandboxNote`），前端不自己编。

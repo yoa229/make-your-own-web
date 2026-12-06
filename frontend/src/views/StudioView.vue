@@ -1,15 +1,16 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
-import { useRoute } from "vue-router";
+import { useRoute, useRouter } from "vue-router";
 import {
   ArrowLeft, ExternalLink, Globe2, Lock, GitBranch, RotateCcw, RefreshCw,
   Monitor, Smartphone, Send, Loader2, Check, ShieldCheck, FileCode2,
-  Ban, Square, Sparkles, ArrowUpRight, Copy, ArrowDown
+  Ban, Square, Sparkles, ArrowUpRight, Copy, ArrowDown,
+  ChevronDown, Plus, MessagesSquare
 } from "lucide-vue-next";
 import { app } from "@/stores/app";
 import { api, ApiError, cancelRun, fetchRunState, streamChat } from "@/lib/api";
 import { isSiteEmpty } from "@/types";
-import type { RunState, Session, Site, ToolEvent, Version } from "@/types";
+import type { RunState, Session, Site, SiteSession, ToolEvent, Version } from "@/types";
 import RunBlocks from "@/components/RunBlocks.vue";
 
 /**
@@ -25,8 +26,17 @@ const RUN_POLL_MS = 1500;
 const RUN_ALREADY_ACTIVE = 40004;
 /** 后端 `ErrorCode.RUN_NOT_ACTIVE`：想停下，但它已经结束了 */
 const RUN_NOT_ACTIVE = 40015;
+/**
+ * 后端 `ErrorCode.SITE_BUSY`：这个站点正在**另一个会话**里运行。
+ *
+ * <p>一个站点的多个会话共用一个工作目录，所以同一时刻只能有一个在跑。
+ * 拿到它除了显示后端原文，还要把会话列表刷一遍 —— 用户得在切换器上看见
+ * 到底是哪一个在跑，才谈得上"切过去停掉它"。
+ */
+const SITE_BUSY = 40016;
 
 const route = useRoute();
+const router = useRouter();
 const session = ref<Session | null>(null);
 const site = ref<Site | null>(null);
 const versions = ref<Version[]>([]);
@@ -96,8 +106,105 @@ const id = computed(() => String(route.params.id));
 const isPublic = computed(() => site.value?.status === "PUBLISHED");
 const siteId = computed(() => site.value?.id ?? "");
 const previewSrc = computed(() => site.value ? `${site.value.previewUrl}?v=${previewKey.value}` : "");
-const sessions = computed(() => app.sessions.value);
 const agentName = computed(() => app.agentName(session.value?.agentId));
+
+/* ---------------------------------------------------------------- 会话（一个站点多个）
+ *
+ * 一个站点可以有多个会话，它们**共用同一个工作目录**：`workspaces/{siteId}/public/`
+ * 与那份 `.git`。所以"换会话"换的只是话题，不是目录 —— 上一个会话写进去的页面，
+ * 在这个会话的预览里照样看得见。
+ *
+ * 列表走站点级接口 `GET /api/sites/{id}/sessions`，而不是全局的 `app.sessions`：
+ * 切换器要显示每个会话的 `running` 与 `contextUsed`，而且"同一个站点"这个范围
+ * 本身就是它要表达的。
+ */
+const siteSessions = ref<SiteSession[]>([]);
+/** 会话切换器是否展开 */
+const switcherOpen = ref(false);
+/** 正在新建会话（按钮转圈 + 防重复点） */
+const creatingSession = ref(false);
+/**
+ * 站点级别正在跑的那个会话。
+ *
+ * <p>后端按**站点**上锁（同一站点的多个会话共用目录），所以最多一个；
+ * 它不一定就是当前这个会话 —— 那正是要给提示的原因。
+ */
+const runningSiteSession = computed(() => siteSessions.value.find((s) => s.running) ?? null);
+/** 别的会话正在跑（不是当前这个）：切换器上要明说，别让人切走了不知道谁在跑 */
+const otherSessionRunning = computed(() =>
+  runningSiteSession.value && runningSiteSession.value.id !== id.value ? runningSiteSession.value : null
+);
+
+/**
+ * 相对时间：列表里"刚刚 / 5 分钟前 / 昨天"那种写法。
+ *
+ * <p>会话列表的信息密度比精确时间重要 —— "刚才改过的那个"一眼就能认出来。
+ * 超过一周才退回日期。
+ */
+function relativeTime(value?: string | null): string {
+  if (!value) return "—";
+  const then = new Date(value).getTime();
+  if (!Number.isFinite(then)) return "—";
+  const diff = Date.now() - then;
+  if (diff < 0) return "刚刚";
+  if (diff < 60_000) return "刚刚";
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`;
+  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`;
+  if (diff < 2 * 86_400_000) return "昨天";
+  if (diff < 7 * 86_400_000) return `${Math.floor(diff / 86_400_000)} 天前`;
+  return new Date(value).toLocaleDateString("zh-CN");
+}
+
+/** 拉一次这个站点的会话列表（切换器、左栏、跑完之后都用它） */
+async function loadSiteSessions(siteIdValue: string) {
+  if (!siteIdValue) return;
+  try {
+    const data = await api<SiteSession[]>(`/api/sites/${siteIdValue}/sessions`);
+    siteSessions.value = Array.isArray(data) ? data : [];
+  } catch (e) {
+    // 拉不到就保持原样：会话切换器是辅助入口，不该把整个铸造台变成错误页
+    console.warn("site sessions unavailable", e);
+  }
+}
+
+/** 展开 / 收起切换器；展开时顺手刷新一次（别处刚建的会话、刚跑完的那一轮） */
+async function toggleSwitcher() {
+  switcherOpen.value = !switcherOpen.value;
+  if (switcherOpen.value && siteId.value) await loadSiteSessions(siteId.value);
+}
+
+/**
+ * 新建会话 → 自动跳过去（`POST /api/sites/{id}/sessions`）。
+ *
+ * <p>不传标题：后端按"这个站点的第几个会话"起名（例如「第 2 次改动」）。
+ * 新会话与老的共用同一个目录，所以它一打开就能接着上一版继续改。
+ */
+async function createSession() {
+  if (creatingSession.value || !site.value) return;
+  creatingSession.value = true;
+  try {
+    const created = await api<Session>(`/api/sites/${site.value.id}/sessions`, {
+      method: "POST",
+      body: JSON.stringify({})
+    });
+    switcherOpen.value = false;
+    await loadSiteSessions(site.value.id);
+    // 配额里的"会话数"跟着变，顺手刷一下（失败只 warn，不挡跳转）
+    void app.refresh();
+    await router.push(`/studio/${created.id}`);
+    app.notify("新会话建好了。它和之前那些会话用的是同一个站点目录。", "success");
+  } catch (e) {
+    app.notify(e instanceof ApiError ? e.message : "新建会话失败", "error");
+  } finally {
+    creatingSession.value = false;
+  }
+}
+
+/** 切到某个会话：只改路由参数，`watch(id)` 会负责重新加载那一个 */
+function openSession(sessionIdValue: string) {
+  switcherOpen.value = false;
+  if (sessionIdValue !== id.value) void router.push(`/studio/${sessionIdValue}`);
+}
 /**
  * 这一轮用的引擎。
  *
@@ -109,15 +216,17 @@ const currentAgent = computed(() =>
 );
 const agentUnavailable = computed(() => !!currentAgent.value && !app.isEngineAvailable(currentAgent.value));
 /**
- * 这一轮引擎的限制程度，由后端下发（`sandboxNote`）；空 = 不涉及（`api-direct`）。
+ * 这一轮引擎的限制程度，由后端下发（`sandboxNote`）；空 = 真正不涉及。
  *
  * <p>铸造台是"用户按下发送"的地方，所以这里只显示<b>事实</b>：
- * `claude-code` 是「只给文件工具、不能执行命令」，`dsh` 是「只能改站点目录，但可以执行命令」。
+ * `claude-code` 是「只给文件工具、不能执行命令」，`dsh` 是「只能改站点目录，但可以执行命令」，
+ * `api-direct`（自研 Loop）是「只有三个文件工具、不能执行命令、写入不出站点目录」。
  * 不再写"能访问整台机器的文件"——那句话曾经把 `dsh` 误报成危险引擎。
+ *
+ * <p>以前这里过滤了 `kind === "cli"`（`llm` 引擎没有沙箱可言）。自研 loop 会动文件之后
+ * 那句话不成立了，过滤去掉：后端下发什么就显示什么。
  */
-const sandboxNote = computed(() =>
-  currentAgent.value?.kind === "cli" ? (currentAgent.value?.sandboxNote ?? "") : ""
-);
+const sandboxNote = computed(() => currentAgent.value?.sandboxNote ?? "");
 const modelName = computed(() => app.modelName(session.value?.modelId));
 /**
  * 这一轮用的模型（从目录里取，拿不到就是 null）。
@@ -282,12 +391,21 @@ async function load() {
   pendingNewContent.value = false;
   pendingNewTools.value = 0;
   programmaticUntil = 0;
-  void Promise.all([app.loadSessions(), app.loadAgents(), app.loadModels(), app.loadUsage()]);
+  // 换会话先收起切换器：它列的是这个站点上次进来时的快照
+  switcherOpen.value = false;
+  void Promise.all([app.loadAgents(), app.loadModels(), app.loadUsage()]);
   try {
     // 先问"还在跑吗"。拿不到（404 / 网络抖动）就当没在跑：正常流程自己会报错
     const state = await fetchRunState(id.value).catch(() => null);
-    session.value = app.session(id.value) ?? await api<Session>(`/api/sessions/${id.value}`);
+    /*
+     * 会话本体**一律重新取**，不拿 `app.sessions` 里的那份缓存：
+     * 那份是列表投影（`messages` 恒为空数组），拿它渲染就是"打开会话一片空白"，
+     * 而且刷新之后拿到的是列表里那一刻的 `contextUsed`，不是真实的最新值。
+     */
+    session.value = await api<Session>(`/api/sessions/${id.value}`);
     site.value = app.site(session.value.siteId) ?? await api<Site>(`/api/sites/${session.value.siteId}`);
+    // 这个站点下的全部会话（切换器 / 左栏）：并行拉，失败只 warn
+    void loadSiteSessions(session.value.siteId);
     versions.value = await api<Version[]>(`/api/sites/${session.value.siteId}/versions`);
     await nextTick();
     // 进会话总是从最底部开始看（用户刚点进来，不是"翻到一半"的状态）
@@ -663,6 +781,12 @@ async function send(text?: string) {
     status.value = "";
     // 「上一轮还在运行」不是终点：把那一轮的现场接过来（能看到在做什么、能点停止）
     resumeAfterSend = e instanceof ApiError && e.code === RUN_ALREADY_ACTIVE;
+    // 「这个站点正在另一个会话里运行」：刷新会话列表，让切换器上那个 ● 亮起来 ——
+    // 后端已经说了是哪个会话，用户接下来要做的是"切过去停掉它"，不是在这里干等
+    if (e instanceof ApiError && e.code === SITE_BUSY && siteId.value) {
+      await loadSiteSessions(siteId.value);
+      switcherOpen.value = true;
+    }
   } finally {
     sending.value = false;
     // 这一轮真的结束了：composer 从「停止」变回「发送」
@@ -689,6 +813,8 @@ async function reloadSession() {
       versions.value = await api<Version[]>(`/api/sites/${site.value.id}/versions`);
       site.value = await api<Site>(`/api/sites/${site.value.id}`);
       previewKey.value = Date.now();
+      // 一轮跑完：`running` / `contextUsed` / 排序都变了，切换器要跟着刷新
+      void loadSiteSessions(site.value.id);
     }
   } catch {}
 }
@@ -746,6 +872,64 @@ function time(value: string) {
         <div class="studio-site">
           <b>{{ site.name }}</b>
           <span class="status-pill" :class="'status-' + app.statusTone(site.status)"><i /> {{ statusLabel }}</span>
+
+          <!--
+            会话切换器：一个站点可以有多个会话，它们**共用同一个工作目录**。
+            点开就是"这个站点下的会话"清单 —— 谁在跑、谁用过多少上下文、哪个是主会话。
+          -->
+          <div class="session-switcher" :class="{ open: switcherOpen }">
+            <button
+              class="session-switcher-button"
+              :aria-expanded="switcherOpen"
+              title="这个站点下的会话（它们共用一个工作目录）"
+              @click="toggleSwitcher"
+            >
+              <MessagesSquare :size="13" />
+              <span>会话</span>
+              <span class="session-switcher-count">{{ siteSessions.length }}</span>
+              <!-- 有会话在跑时给个点：别让人切走了不知道谁在跑 -->
+              <span
+                v-if="runningSiteSession"
+                class="session-switcher-live"
+                :title="'「' + (runningSiteSession.title || '未命名会话') + '」正在运行这个站点'"
+              >●</span>
+              <ChevronDown :size="13" class="session-switcher-caret" />
+            </button>
+            <div v-if="switcherOpen" class="session-switcher-scrim" @click="switcherOpen = false" />
+            <div v-if="switcherOpen" class="session-switcher-menu">
+              <div class="switcher-head">
+                <span class="eyebrow">SESSIONS</span>
+                <span class="switcher-head-note">{{ siteSessions.length }} 个 · 共用一个工作目录</span>
+              </div>
+              <button
+                v-for="s in siteSessions"
+                :key="s.id"
+                class="switcher-item"
+                :class="{ active: s.id === session.id }"
+                @click="openSession(s.id)"
+              >
+                <span class="session-dot" :class="{ live: s.running }" />
+                <span class="switcher-main">
+                  <b>{{ s.title || "未命名会话" }}<span v-if="s.main" class="switcher-tag">主会话</span></b>
+                  <small>
+                    {{ relativeTime(s.updatedAt) }}
+                    <template v-if="s.running"> · <em class="switcher-live-text">● 运行中</em></template>
+                    <template v-else-if="s.contextUsed > 0"> · 上下文 {{ s.contextUsed.toLocaleString() }}</template>
+                    <template v-else> · 还没跑过</template>
+                  </small>
+                </span>
+              </button>
+              <button class="switcher-new" :disabled="creatingSession" @click="createSession">
+                <Loader2 v-if="creatingSession" :size="13" class="spin" /><Plus v-else :size="13" />
+                {{ creatingSession ? "正在新建…" : "新建会话" }}
+              </button>
+              <!-- 全站共用一把站点锁：别的会话在跑时，这里发消息会被 40016 拒绝 -->
+              <p v-if="otherSessionRunning" class="switcher-note">
+                「{{ otherSessionRunning.title || "未命名会话" }}」正在跑这个站点（同一个目录）。
+                现在切过去能看到进度，也能在那里把它停掉。
+              </p>
+            </div>
+          </div>
         </div>
       </div>
       <div class="studio-top-center">
@@ -769,18 +953,28 @@ function time(value: string) {
       <aside class="studio-sessions">
         <div class="studio-col-head">
           <span class="eyebrow">SESSIONS</span>
-          <button class="icon-button" title="新建会话（占位）" @click="app.notify('V1 每个站点一个主会话。')">+</button>
+          <button class="icon-button" :disabled="creatingSession" title="新建会话（同一个站点目录）" @click="createSession">
+            <Loader2 v-if="creatingSession" :size="12" class="spin" /><span v-else>+</span>
+          </button>
         </div>
+        <!--
+          左栏与顶部的切换器是同一份数据（`GET /api/sites/{id}/sessions`）：
+          最近动过的排最前；`●` 亮着的那条正在跑 —— 同一站点同时只会有一条。
+        -->
         <RouterLink
-          v-for="s in sessions.filter(x => x.siteId === siteId)"
+          v-for="s in siteSessions"
           :key="s.id"
           :to="'/studio/' + s.id"
           class="session-item"
           :class="{ active: s.id === session.id }"
         >
-          <span class="session-dot" :class="{ live: running }" />
-          <div><b>{{ s.title }}</b><small>{{ new Date(s.updatedAt).toLocaleDateString("zh-CN") }}</small></div>
+          <span class="session-dot" :class="{ live: s.running }" />
+          <div>
+            <b>{{ s.title || "未命名会话" }}</b>
+            <small>{{ relativeTime(s.updatedAt) }}<template v-if="s.main"> · 主会话</template></small>
+          </div>
         </RouterLink>
+        <p v-if="!siteSessions.length" class="muted small">还没有会话。</p>
         <div class="session-files">
           <span class="eyebrow">WORKSPACE</span>
           <!-- 不列假文件名：真实产出了哪些文件由模型决定，这里只说工作区的状态 -->

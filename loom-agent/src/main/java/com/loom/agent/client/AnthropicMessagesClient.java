@@ -106,26 +106,28 @@ public class AnthropicMessagesClient extends AbstractModelClient {
             // 空流那次上游也确实收下了 prompt，输入 token 是真的花掉了，一起记账
             inputTokens += result.inputUsage();
 
-            if (!result.text().isBlank()) {
+            // ★ 有工具调用的一轮也算"有内容"：模型要工具时正文天然可能是空的，
+            //   把它当成空流去重试只会白烧一次 token，而且重试也拿不到不同的结果。
+            if (!result.text().isBlank() || !result.toolCalls().isEmpty()) {
                 if (inputTokens <= 0) {
                     inputTokens = estimate(request.system()) + estimate(String.valueOf(request.messages()));
                 }
                 int outputTokens = result.outputUsage() > 0
-                        ? result.outputUsage() : estimate(result.text());
+                        ? result.outputUsage() : estimate(result.text()) + argumentsChars(result.toolCalls());
                 log.info("[model] Anthropic 协议调用完成 model={} 第 {}/{} 次尝试 endpoint={} in={} out={}"
-                                + " 正文={} 字 思考={} 字",
+                                + " 正文={} 字 思考={} 字 工具调用={} 个",
                         request.modelId(), attemptNo, MAX_ATTEMPTS,
                         displayUrl(result.facts().endpoint()), inputTokens, outputTokens,
-                        result.text().length(), result.thinking().length());
-                // finish_reason / 思考字数一并带出去：适配器要靠它判断"文件块一个都没有"
-                // 是不是思考把预算吃光了（两个协议给的是同一套字段）
+                        result.text().length(), result.thinking().length(), result.toolCalls().size());
+                // finish_reason / 思考字数 / 工具调用一并带出去：适配器要靠它们判断
+                // "文件块一个都没有"是不是思考把预算吃光了，以及这一轮要不要执行工具
                 return new ChatReply(result.text(), inputTokens, outputTokens,
-                        result.facts().stopReason(), result.thinking().length());
+                        result.facts().stopReason(), result.thinking().length(), result.toolCalls());
             }
 
             lastFacts = result.facts();
 
-            // 只回了思考、正文一个字都没有（含纯空白）：确定性失败 ——
+            // 只回了思考、正文一个字都没有（含纯空白）、也没有工具调用：确定性失败 ——
             // 最典型的是思考把 max_tokens 吃光。用户已经看到了思考内容，但拿不到站点代码，
             // 不重试，直接报可执行的文案。
             if (!result.thinking().isEmpty()) {
@@ -177,6 +179,9 @@ public class AnthropicMessagesClient extends AbstractModelClient {
         String[] stopReason = {null};
         int[] usage = {0, 0};
         String[] endpoint = {request.baseUrl()};
+        // 工具调用：content_block_start 给 id/name，content_block_delta 的
+        // input_json_delta.partial_json 分片给参数 —— 与 OpenAI 的 index 分槽是同一套表格
+        ToolCallAccumulator toolCalls = new ToolCallAccumulator();
 
         try {
             Resolved resolved = postFirstAvailable(request, request.baseUrl(), headers, body);
@@ -195,15 +200,28 @@ public class AnthropicMessagesClient extends AbstractModelClient {
 
                 switch (type) {
                     case "content_block_start" -> {
-                        // 块类型很关键：thinking 块的 delta 不带 text，正文永远拼不出来
-                        String blockType = node.path("content_block").path("type").asText("");
+                        // 块类型很关键：thinking 块的 delta 不带 text，正文永远拼不出来；
+                        // tool_use 块则要靠这里的 id/name 才能把后面的参数分片归位
+                        JsonNode block = node.path("content_block");
+                        String blockType = block.path("type").asText("");
                         blockTypes.merge(blockType.isEmpty() ? "（无 type）" : blockType,
                                 1, Integer::sum);
+                        if ("tool_use".equals(blockType)) {
+                            ToolCallAccumulator.Builder slot = toolCalls.at(node.path("index").asInt(0));
+                            slot.id(block.path("id").asText(""));
+                            slot.name(block.path("name").asText(""));
+                            // 少数端点会把整个 input 一次性放在 start 里
+                            JsonNode input = block.path("input");
+                            if (input.isObject() && !input.isEmpty()) {
+                                slot.arguments(input.toString());
+                            }
+                        }
                     }
                     case "content_block_delta" -> {
                         JsonNode deltaNode = node.path("delta");
                         String delta = deltaNode.path("text").asText("");
                         String thought = deltaNode.path("thinking").asText("");
+                        String partialJson = deltaNode.path("partial_json").asText("");
                         if (!delta.isEmpty()) {
                             content.append(delta);
                             listener.text(delta);
@@ -212,6 +230,9 @@ public class AnthropicMessagesClient extends AbstractModelClient {
                             // 不会进正文、更不会写进站点文件
                             thinking.append(thought);
                             listener.thinking(thought);
+                        } else if (!partialJson.isEmpty()) {
+                            // 工具参数的 JSON 分片：拼完整才能解析（中途一定是残缺的）
+                            toolCalls.at(node.path("index").asInt(0)).arguments(partialJson);
                         } else {
                             // signature_delta 之类的帧：没有正文也没有思考，只计数
                             noTextDeltas[0]++;
@@ -225,7 +246,8 @@ public class AnthropicMessagesClient extends AbstractModelClient {
                     }
                     case "message_delta" -> {
                         usage[1] = node.path("usage").path("output_tokens").asInt(usage[1]);
-                        // 停下来的原因在这里：max_tokens = 撞上长度上限，end_turn = 正常结束
+                        // 停下来的原因在这里：max_tokens = 撞上长度上限，
+                        // end_turn = 正常结束，tool_use = 这一轮在要工具
                         String reason = trimToNull(node.path("delta").path("stop_reason").asText(""));
                         if (reason != null) {
                             stopReason[0] = reason;
@@ -247,7 +269,8 @@ public class AnthropicMessagesClient extends AbstractModelClient {
                     "调用模型失败（" + displayUrl(endpoint[0]) + "）：" + describe(e), e);
         }
 
-        return new Attempt(content.toString(), thinking.toString(), usage[0], usage[1],
+        return new Attempt(content.toString(), thinking.toString(), toolCalls.finish(),
+                usage[0], usage[1],
                 new StreamFacts(endpoint[0], eventTypes, blockTypes, stopReason[0],
                         noTextDeltas[0], frames, body.path("max_tokens").asInt(0)));
     }
@@ -267,12 +290,100 @@ public class AnthropicMessagesClient extends AbstractModelClient {
         if (effort != null) {
             body.putObject("output_config").put("effort", effort);
         }
+        // 工具：Anthropic 的形状是 {name, description, input_schema}（没有 type:function 一层）。
+        // 同样只在调用方给了才发：不认 tools 的老兼容端点收到空数组会 400。
+        if (request.hasTools()) {
+            ArrayNode tools = body.putArray("tools");
+            for (ToolSpec spec : request.tools()) {
+                ObjectNode tool = tools.addObject();
+                tool.put("name", spec.name());
+                tool.put("description", spec.description());
+                tool.set("input_schema", mapper.valueToTree(spec.parameters()));
+            }
+        }
 
         ArrayNode messages = body.putArray("messages");
-        for (Message message : request.messages()) {
-            messages.addObject().put("role", message.role()).put("content", message.content());
-        }
+        writeMessages(messages, request.messages());
         return body;
+    }
+
+    /**
+     * 把协议无关的消息序列翻译成 Anthropic 的报文形状。
+     *
+     * <p>与 OpenAI 最大的差别：<b>没有 {@code tool} 这个角色</b> —— 工具结果必须是
+     * 一条 {@code user} 消息里的 {@code tool_result} 块。而且一条 user 消息可以带多个
+     * {@code tool_result}（一次要了三个工具就三个块），把连续的工具结果合并进同一条
+     * user 消息，比连发三条 user 消息更接近这里的协议意图。
+     *
+     * <p>assistant 的工具调用则放进 assistant 消息的 {@code content} 块数组：
+     * {@code [{type:"text"}, {type:"tool_use", id, name, input}, …]}。
+     */
+    private void writeMessages(ArrayNode messages, List<Message> source) {
+        // 当前正在合并的那条 user 消息的 content 数组；null = 没有正在合并的
+        ArrayNode openToolResults = null;
+        for (Message message : source) {
+            if (message.isToolResult()) {
+                if (openToolResults == null) {
+                    ObjectNode user = messages.addObject();
+                    user.put("role", "user");
+                    openToolResults = user.putArray("content");
+                }
+                ObjectNode result = openToolResults.addObject();
+                result.put("type", "tool_result");
+                result.put("tool_use_id", message.toolCallId());
+                result.put("content", message.content());
+                continue;
+            }
+            openToolResults = null;
+
+            ObjectNode node = messages.addObject();
+            node.put("role", message.role());
+            if (message.hasToolCalls()) {
+                ArrayNode blocks = node.putArray("content");
+                if (!message.content().isBlank()) {
+                    blocks.addObject().put("type", "text").put("text", message.content());
+                }
+                for (ToolCall call : message.toolCalls()) {
+                    ObjectNode use = blocks.addObject();
+                    use.put("type", "tool_use");
+                    use.put("id", call.id());
+                    use.put("name", call.name());
+                    use.set("input", parseArguments(call.arguments()));
+                }
+            } else {
+                node.put("content", message.content());
+            }
+        }
+    }
+
+    /**
+     * 把"原始 JSON 文本"的参数还原成对象。
+     *
+     * <p>Anthropic 的 {@code input} 必须是对象；解析不出来时给一个空对象，
+     * 让上游看到的是"参数为空"而不是报文非法 —— 真正的错误说明会由工具执行端
+     * 作为 {@code tool_result} 回灌给模型（那是模型能看懂并自己纠正的形式）。
+     */
+    private ObjectNode parseArguments(String arguments) {
+        if (arguments != null && !arguments.isBlank()) {
+            try {
+                JsonNode node = mapper.readTree(arguments);
+                if (node != null && node.isObject()) {
+                    return (ObjectNode) node;
+                }
+            } catch (Exception ignored) {
+                // 分片拼不完整时会是残缺 JSON：落到下面的空对象
+            }
+        }
+        return mapper.createObjectNode();
+    }
+
+    /** 工具调用的参数总字数：拿不到 usage 时用它估算输出 token */
+    private static int argumentsChars(List<ToolCall> calls) {
+        int chars = 0;
+        for (ToolCall call : calls) {
+            chars += call.arguments().length() + call.name().length();
+        }
+        return chars;
     }
 
     // ------------------------------------------------------------ 空内容诊断
@@ -426,12 +537,14 @@ public class AnthropicMessagesClient extends AbstractModelClient {
      *
      * @param text        正文，空串表示"流结束了但一个字都没有"
      * @param thinking    思考内容（只用于展示，绝不写进站点）
+     * @param toolCalls   这一轮模型要求执行的工具（非空 = 这不是空流，是"在要工具"）
      * @param inputUsage  上游在 {@code message_start} 里报的输入 token（0 = 没报）
      * @param outputUsage 上游在 {@code message_delta} 里报的输出 token（0 = 没报）
      * @param facts       诊断信息
      */
     private record Attempt(
-            String text, String thinking, int inputUsage, int outputUsage, StreamFacts facts
+            String text, String thinking, List<ToolCall> toolCalls,
+            int inputUsage, int outputUsage, StreamFacts facts
     ) {
     }
 

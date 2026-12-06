@@ -89,52 +89,99 @@ public class RunService {
 
     /**
      * 开始一轮运行，立即返回 SSE 流。
+     *
+     * <h3>两把锁，顺序固定</h3>
+     * <ol>
+     *   <li><b>站点锁</b>（{@link RunRegistry#acquireSite}）：同一站点的多个会话共用
+     *       {@code workspaces/{siteId}/} 下的 {@code public/} 与 {@code .git}，
+     *       同时跑就会互相覆盖产物、抢同一个 Git 索引 —— 冲突时 409 {@code SITE_BUSY}；</li>
+     *   <li><b>会话锁</b>（{@code sessions.status}）：同一个会话不能同时跑两轮 ——
+     *       冲突时仍然是 409 {@code RUN_ALREADY_ACTIVE}（口径不变）。</li>
+     * </ol>
+     * 站点锁先抢：抢到了才开始写库（落用户消息、置 RUNNING），
+     * 于是"被别的会话占着"这件事<b>不会</b>在数据里留下半截痕迹。
+     * 抢到之后任何一步失败（目录不合法、落库失败）都要在 {@code finally} 里还回去。
      */
     public SseEmitter run(User owner, String sessionId, String content) {
-        // 同步段：互斥检查 + 落用户消息 + 置 RUNNING（失败直接抛给控制器的统一异常处理）
-        ChatSession session;
-        try {
-            session = sessions.beginRun(owner.getId(), sessionId, content);
-        } catch (BizException e) {
-            if (e.errorCode() != ErrorCode.RUN_ALREADY_ACTIVE) {
-                throw e;
+        ChatSession owned = sessions.requireOwned(owner.getId(), sessionId);
+        String siteId = owned.getSiteId();
+
+        // 站点级互斥：先于"落用户消息"发生，失败时库里什么都没变
+        RunRegistry.SiteOccupancy busy = registry.acquireSite(siteId, sessionId);
+        if (busy != null) {
+            if (sessionId.equals(busy.sessionId())) {
+                // 占着它的就是自己 = 上一轮还在跑：保持原来的 40004 口径
+                throw new BizException(ErrorCode.RUN_ALREADY_ACTIVE, busyMessage(sessionId));
             }
-            // 「上一轮还在跑」必须能自解释：多久了 / 在做什么 / 我现在能干什么。
-            // 光说"请等它结束或先取消"等于让用户干等 —— 他连"取消"在哪儿都看不到。
-            throw new BizException(ErrorCode.RUN_ALREADY_ACTIVE, busyMessage(sessionId));
+            throw new BizException(ErrorCode.SITE_BUSY, siteBusyMessage(busy));
         }
 
-        AgentDef agent = catalog.requireAgent(session.getAgentId());
-        ModelDef model = catalog.requireModel(session.getModelId());
+        boolean handedOver = false;
+        try {
+            ChatSession session;
+            // 同步段：会话级互斥检查 + 落用户消息 + 置 RUNNING（失败直接抛给控制器的统一异常处理）
+            try {
+                session = sessions.beginRun(owner.getId(), sessionId, content);
+            } catch (BizException e) {
+                if (e.errorCode() != ErrorCode.RUN_ALREADY_ACTIVE) {
+                    throw e;
+                }
+                // 「上一轮还在跑」必须能自解释：多久了 / 在做什么 / 我现在能干什么。
+                // 光说"请等它结束或先取消"等于让用户干等 —— 他连"取消"在哪儿都看不到。
+                throw new BizException(ErrorCode.RUN_ALREADY_ACTIVE, busyMessage(sessionId));
+            }
 
-        List<ChatMessage> history = sessions.history(sessionId);
-        // 最后一条是本轮用户输入，从"历史"里剔除
-        if (!history.isEmpty()) {
-            history = history.subList(0, history.size() - 1);
+            AgentDef agent = catalog.requireAgent(session.getAgentId());
+            ModelDef model = catalog.requireModel(session.getModelId());
+
+            List<ChatMessage> history = sessions.history(sessionId);
+            // 最后一条是本轮用户输入，从"历史"里剔除
+            if (!history.isEmpty()) {
+                history = history.subList(0, history.size() - 1);
+            }
+            List<ChatMessage> finalHistory = history;
+
+            Path publicDir = workspace.publicDir(siteId);
+
+            // 单次运行超时可调（app_settings 的 run-timeout-seconds），改完下一轮生效
+            long timeoutMs = Math.max(30, settings.intValue(AppSetting.RUN_TIMEOUT_SECONDS)) * 1000L;
+            SseEmitter emitter = new SseEmitter(timeoutMs);
+            RunRegistry.ActiveRun active = registry.register(sessionId);
+            // 初始阶段：适配器第一个 status 之前（排查 / 加载目录 / 起进程）也能说出"在干什么"，
+            // 否则快照上的 phase 会空几百毫秒到几秒，界面只能显示一句干巴巴的"正在生成"
+            active.phase("正在准备这一轮");
+
+            // 超时由框架触发，这里把取消信号打给工作线程
+            emitter.onTimeout(() -> timeout(sessionId));
+
+            executor.submit(() -> execute(
+                    emitter, active, session, agent, model, finalHistory, content, siteId, publicDir));
+
+            handedOver = true;
+            return emitter;
+        } finally {
+            if (!handedOver) {
+                // 运行还没交给工作线程就失败了：这把站点锁必须当场还回去，
+                // 否则这个站点会永久停在「另一个会话正在运行」
+                registry.releaseSite(siteId, sessionId);
+            }
         }
-        List<ChatMessage> finalHistory = history;
+    }
 
-        String siteId = session.getSiteId();
-        Path publicDir = workspace.publicDir(siteId);
-
-        // 单次运行超时可调（app_settings 的 run-timeout-seconds），改完下一轮生效
-        long timeoutMs = Math.max(30, settings.intValue(AppSetting.RUN_TIMEOUT_SECONDS)) * 1000L;
-        SseEmitter emitter = new SseEmitter(timeoutMs);
-        RunRegistry.ActiveRun active = registry.register(sessionId);
-        // 初始阶段：适配器第一个 status 之前（排查 / 加载目录 / 起进程）也能说出"在干什么"，
-        // 否则快照上的 phase 会空几百毫秒到几秒，界面只能显示一句干巴巴的"正在生成"
-        active.phase("正在准备这一轮");
-
-        // 超时由框架触发，这里把取消信号打给工作线程
-        emitter.onTimeout(() -> {
-            log.warn("[agent] 会话 {} 运行超时，已请求取消", sessionId);
-            active.cancel();
-        });
-
-        executor.submit(() -> execute(
-                emitter, active, session, agent, model, finalHistory, content, siteId, publicDir));
-
-        return emitter;
+    /**
+     * 运行超时（{@code SseEmitter} 的异步请求超时）。
+     *
+     * <p>超时不是一个独立的收尾分支：它先把取消信号打给工作线程，工作线程随即抛
+     * {@code RunCancelledException} 走"运行已取消"的收尾 —— 站点锁与 {@code sessions.status}
+     * 都在那条路的 {@code finally} 里归还。所以<b>超时 = 取消 + 一个 WARN 日志</b>，
+     * 不必再写第三套收尾逻辑（写三套就一定会有一套忘了放锁）。
+     *
+     * <p>包级可见是为了让测试能直接驱动这个入口：{@code SseEmitter} 的超时回调只有
+     * 真实的 servlet 异步请求才会触发，单测里没有那条路。
+     */
+    void timeout(String sessionId) {
+        log.warn("[agent] 会话 {} 运行超时，已请求取消", sessionId);
+        registry.cancel(sessionId);
     }
 
     /** 取消正在运行的任务；没有正在运行的任务时返回 false */
@@ -216,6 +263,25 @@ public class RunService {
                 ? "正在处理" : snapshot.phase();
         return "上一轮还在运行（已 " + snapshot.elapsedSeconds() + " 秒，当前：" + phase
                 + "）。可以点「停止」先结束它，或者等它跑完。";
+    }
+
+    /**
+     * 「这个站点正在另一个会话里运行」的自解释文案（409 {@code SITE_BUSY}）。
+     *
+     * <p>三件事必须都说出来，否则用户只能干等：
+     * <b>是哪个会话</b>（站点可以有多个会话，不说就不知道该切到哪儿）、
+     * <b>跑了多久</b>（判断"再等等"还是"去把它停掉"）、
+     * <b>我现在能做什么</b>（等它结束，或者切过去停止）。
+     *
+     * <p>标题从库里取；那一行恰好没了（会话被删）就退回"另一个会话" —— 不编一个标题出来。
+     */
+    private String siteBusyMessage(RunRegistry.SiteOccupancy busy) {
+        String title = sessions.findById(busy.sessionId())
+                .map(ChatSession::getTitle)
+                .filter(value -> value != null && !value.isBlank())
+                .orElse("另一个会话");
+        return "这个站点正在另一个会话里运行（会话「" + title + "」，已 " + busy.elapsedSeconds()
+                + " 秒）。等它结束，或者切到那个会话去停止。";
     }
 
     // ------------------------------------------------------------ 异步执行
@@ -307,12 +373,15 @@ public class RunService {
 
             AgentAdapter adapter = adapters.resolve(agent, model, session.getOwnerId());
             SiteRunHook.SiteBrief brief = siteBrief(siteId);
+            // contextUsed = 会话上一次调用花掉多少 token（上下文占用）。自研 loop 拿它
+            // 和模型的 context_window 比，超过 60% 就把提示词里的历史/文件摘要进一步压缩
             RunContext context = new RunContext(
                     session.getOwnerId(), siteId,
                     brief == null ? null : brief.name(),
                     brief == null ? null : brief.category(),
                     publicDir, agent, model,
-                    session.getSystemPrompt(), history, content, active::isCancelled);
+                    session.getSystemPrompt(), history, content,
+                    session.getContextUsed(), active::isCancelled);
 
             log.info("[agent] 会话 {} 开始运行 agent={} model={} adapter={}",
                     sessionId, agent.getId(), model.getId(), adapter.id());
@@ -359,8 +428,9 @@ public class RunService {
         } catch (Exception e) {
             /*
              * 取消信号也可能走到这里，而不是 RunCancelledException：
-             * api-direct 是"一次性 HTTP 调用"，取消打的是线程中断，模型客户端把它包成了
-             * 一次普通的调用失败（"调用模型失败：InterruptedException"）。
+             * 取消打的是线程中断。自研 loop 在两轮之间检查取消（直接抛
+             * RunCancelledException），但一轮请求<b>正卡在 HTTP 上</b>时，
+             * 模型客户端会把 InterruptedException 包成一次普通的调用失败。
              * 用户点的是停止，不是"运行失败" —— 必须按取消收尾，否则：
              *   1) 会话会停在 RUNNING（下一轮直接撞 40004「上一轮还在跑」）；
              *   2) 界面会把一次用户主动的停止显示成红色报错。
@@ -388,6 +458,11 @@ public class RunService {
             // 是因为"模型返回了、但后面解析/落盘/发布失败"同样消耗了额度）
             recordUsage(session, model, tally.value());
             registry.remove(sessionId);
+            // ★ 站点锁必须在**四种终态**（成功 / 失败 / 取消 / 超时）下都归还：
+            // 漏一次，这个站点就再也跑不起来 —— 而界面上只会显示一句
+            // 「这个站点正在另一个会话里运行」，没有任何人能自己解开它。
+            // 超时也走这里：超时 = 取消信号 + 工作线程抛 RunCancelledException。
+            registry.releaseSite(siteId, sessionId);
         }
     }
 

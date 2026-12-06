@@ -420,6 +420,34 @@ public class SessionService {
                 .findFirst();
     }
 
+    /**
+     * 某站点的全部会话，<b>最近更新的在前</b>。
+     *
+     * <p>一个站点可以有多个会话（它们共用同一个工作目录），所以站点详情 / 铸造台的
+     * 会话切换器要的是"这个站点下的会话"，不再是"我所有站点下的会话"。
+     * 排序落在 SQL 里（{@code ORDER BY updated_at DESC}），不在内存里排 ——
+     * 用户每发一句话都会更新 {@code updated_at}，"刚才动过的那个"必须排在最上面。
+     */
+    public List<ChatSession> findBySiteNewestFirst(String siteId) {
+        if (siteId == null || siteId.isBlank()) {
+            return List.of();
+        }
+        return sessions.selectList(new LambdaQueryWrapper<ChatSession>()
+                .eq(ChatSession::getSiteId, siteId)
+                .orderByDesc(ChatSession::getUpdatedAt)
+                .orderByDesc(ChatSession::getId));
+    }
+
+    /** 某站点有几个会话（新会话的默认标题「第 N 次改动」靠它算） */
+    public long countBySite(String siteId) {
+        if (siteId == null || siteId.isBlank()) {
+            return 0L;
+        }
+        Long count = sessions.selectCount(
+                new LambdaQueryWrapper<ChatSession>().eq(ChatSession::getSiteId, siteId));
+        return count == null ? 0L : count;
+    }
+
     public void logRunSummary(String sessionId, int events, int tokenDelta) {
         log.info("[agent] 会话 {} 运行结束：{} 个工具事件，{} tokens", sessionId, events, tokenDelta);
     }

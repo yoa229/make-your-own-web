@@ -609,7 +609,7 @@ class CliAgentAdapterTest {
     private static AgentDef llmEngine() {
         AgentDef def = new AgentDef();
         def.setId("api-direct");
-        def.setName("API 直连");
+        def.setName("自研 Loop");
         def.setKind(AgentDef.KIND_LLM);
         def.setProtocols(new ArrayList<>(List.of("OPENAI")));
         return def;

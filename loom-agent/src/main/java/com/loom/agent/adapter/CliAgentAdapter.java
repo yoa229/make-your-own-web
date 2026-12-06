@@ -41,8 +41,9 @@ import java.util.concurrent.atomic.AtomicReference;
  *       （<b>注意</b>：cwd 只是"从哪儿开始"，<b>不是</b>沙箱 —— 沙箱靠下面两条）；</li>
  *   <li>提示词 = 用户这句话 + 站名 / 分类 / 现有文件清单，<b>通过 stdin 传入</b>（或占位符参数，见 {@link HarnessCommand}）；</li>
  *   <li>命令里写了 {@code {settings}} 时，平台每轮生成一份受限的 settings JSON
- *       （{@link HarnessSandbox}）并把<b>路径</b>交给 harness：工具白名单 + {@code dontAsk}
- *       = 不弹窗即拒绝，站外写入被 harness 自己挡掉；</li>
+ *       （{@link HarnessSandbox}）并把<b>路径</b>交给 harness：工具白名单 +
+ *       {@code --permission-mode acceptEdits}（站点目录内放行、目录外拒绝）+ settings 里的
+ *       {@code permissions.deny}，站外写入由 harness 自己挡掉；</li>
  *   <li>{@code stderr} 合并进 {@code stdout}：harness 的报错往往写在 stderr，
  *       而失败时用户最需要看到的恰恰是它；</li>
  *   <li>{@code DSH_HOME} 没被显式设置时，平台注入 {@code {数据目录}/.dsh}
@@ -61,6 +62,21 @@ import java.util.concurrent.atomic.AtomicReference;
  *       "动过"包含<b>harness 自己 {@code git commit} 的情形</b>（{@link WorkspaceDiff} 三路并集）——
  *       不受限的 harness 提交之后工作区是干净的，别把它的成果判成零改动。</li>
  * </ol>
+ *
+ * <p><b>但零改动本身不等于失败</b>：{@code exit == 0} 且解析出了 assistant 正文时，
+ * 那是<b>合法的对话轮</b>（寒暄 / 提问 / 澄清需求本来就不该改文件），这里只推一张
+ * "本轮没有改动文件"的卡然后正常返回。只有"退出码非零"或"既没改文件、也没说话"才抛错。
+ *
+ * <h3>命令不可用时报 {@code 40012}；开发机上最常见的原因</h3>
+ * {@code engines.command} 的第一个 token 靠 {@code PATH} 解析：解析不到时
+ * {@link #available(AgentDef)} 为 {@code false}（前端把这一行显示成「未安装」并置灰），
+ * 真跑起来则抛 {@link ErrorCode#HARNESS_NOT_INSTALLED}（HTTP <b>40012</b>），消息里带上命令本身。
+ * <b>绝不回退到 {@link LlmAgentAdapter}</b> —— 那会把"没装"伪装成"跑成功"，还悄悄花掉 Key 的钱。
+ * 开发机上最常见的两个原因：<b>Node 版本低于 22</b>（{@code @anthropic-ai/claude-code} 的
+ * {@code engines.node} 要求 {@code >=22}，平台侧只看到退出码非零 + 输出尾部里的 Node 版本报错）；
+ * 以及 Windows 上 {@code dsh} 首次运行要在 {@code $DSH_HOME/profiles/node_modules} 建软链，
+ * 缺开发者模式 / 管理员权限会 {@code EPERM}（后者由 {@link HarnessHints} 追加排查步骤，
+ * Linux 容器里是普通 {@code symlink()}，没有这个问题）。
  */
 @Component
 public class CliAgentAdapter implements AgentAdapter {
@@ -135,7 +151,7 @@ public class CliAgentAdapter implements AgentAdapter {
         long timeoutSeconds = Math.max(1, settings.intValue(AppSetting.RUN_TIMEOUT_SECONDS));
 
         // 命令里写了 {settings} 就说明这个 harness 认 settings 文件：平台下发受限权限配置。
-        // 内容见 HarnessSandbox（工具禁用清单 + dontAsk），传的是<b>路径</b>不是 JSON 本身。
+        // 内容见 HarnessSandbox（acceptEdits + 工具禁用清单），传的是路径，不是 JSON 本身。
         Path settingsFile = settingsFileFor(command, agent);
 
         // 启动前后各拍一次快照：差集才是"这一轮"改的文件（之前几轮可能留着未提交的改动）

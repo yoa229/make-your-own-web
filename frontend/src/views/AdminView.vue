@@ -1025,9 +1025,9 @@ async function saveEngine() {
     app.notify("至少选一个协议。", "error");
     return;
   }
-  // 真 harness 必须给启动命令；后端也会拦，但前端先说清楚，省一次无用请求
+  // Harness（kind=cli）必须给启动命令；后端也会拦，但前端先说清楚，省一次无用请求
   if (engineForm.kind === "cli" && !engineForm.command.trim()) {
-    app.notify("真 Harness 必须填写启动命令。", "error");
+    app.notify("Harness 必须填写启动命令。", "error");
     return;
   }
   const body: AgentInput = {
@@ -2028,17 +2028,17 @@ function deploySize(d: DeploymentEntry): string {
                   class="chip"
                   :class="{ active: engineForm.kind === 'llm' }"
                   @click="engineForm.kind = 'llm'"
-                >API 直连</button>
+                >自研 Loop</button>
                 <button
                   class="chip"
                   :class="{ active: engineForm.kind === 'cli' }"
                   @click="engineForm.kind = 'cli'"
-                >真 Harness</button>
+                >Harness</button>
               </div>
               <small class="muted">
                 {{ engineForm.kind === "cli"
                   ? "平台会起一个外部进程，由它自己读写站点目录（需要在这台服务器上装好）。"
-                  : "平台自己拼提示词、直接调用模型 HTTP API，不需要在服务器上装任何东西。" }}
+                  : "平台自己拼提示词、直接调用模型 HTTP API，并跑一个自研工具循环（只有文件读写，不能执行命令），不需要在服务器上装任何东西。" }}
               </small>
             </div>
             <label v-if="engineForm.kind === 'cli'" class="field">

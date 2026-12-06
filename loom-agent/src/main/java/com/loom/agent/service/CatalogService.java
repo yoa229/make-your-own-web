@@ -387,8 +387,11 @@ public class CatalogService {
      *       <ul>
      *         <li>{@code --tools} 白名单只留 {@code Read,Write,Edit,Glob,Grep}
      *             —— 没有 Bash，就没有 {@code whoami} / {@code rm}；</li>
-     *         <li>{@code --permission-mode acceptEdits} 不弹窗，凡是需要授权的动作
-     *             <b>直接拒绝</b>（工作目录之外的读写、网络、任务派发都在此列）；</li>
+     *         <li>{@code --permission-mode acceptEdits} 不弹窗、直接改：<b>站点目录（cwd）内放行，
+     *             目录之外直接拒绝</b>。它<b>不是</b>「凡是需要授权的动作一律拒绝」—— 那是
+     *             {@code dontAsk} 的行为，实测（claude-code 2.1.201）{@code dontAsk} 连站点目录里
+     *             都写不进去，引擎必然报"没有改动任何文件"。所以这个位置只能是 {@code acceptEdits}，
+     *             正反两个方向都实测过，见 {@link HarnessSandboxCommandMigration}；</li>
      *         <li>{@code --strict-mcp-config} 且不给 {@code --mcp-config}
      *             → 用户级 MCP 服务器一个都不加载（否则一个 filesystem MCP 就能绕开上面两条）；</li>
      *         <li>{@code --settings {settings}}：平台每轮生成受限权限 JSON，
@@ -396,15 +399,23 @@ public class CatalogService {
      *             {@code permissions.deny}，作为白名单之外的第二把锁（见 {@code HarnessSandbox}）。</li>
      *       </ul>
      *       提示词走 stdin（不用 {@code {prompt}}）：提示词比命令行长得多，而且能顺带避开 cmd.exe；</li>
-     *   <li>{@code api-direct} = 平台自己调模型 API，{@code kind=llm}。
+     *   <li>{@code api-direct} = <b>自研 Loop</b>，{@code kind=llm}。平台自己调模型 API，
+     *       并带着一个自研工具循环（{@code list_files} / {@code read_file} / {@code write_file}
+     *       三个文件工具，<b>没有</b>命令执行）。
      *       它<b>不需要</b>机器上装任何 harness —— 两个 CLI 引擎都不可用时，
      *       用户仍然能建站；这也是"引擎可以换"这件事的兜底路径。</li>
      * </ul>
      *
      * <p>前两个引擎的 {@code command} 都是<b>管理员可改</b>的普通列：
      * 机器上装的是哪个版本、装在哪，只有管理员知道。代码里的种子只提供一份能跑的默认值。
-     * <b>改小它很容易，改大它要想清楚</b>：把 {@code --tools} 换成 {@code default}、
-     * 或把 {@code dontAsk} 换成 {@code acceptEdits}，等于把整台机器交出去。
+     * <b>改小它很容易，改大它要想清楚</b>：把 {@code --tools} 清单扩到 {@code default}、
+     * 删掉 {@code --strict-mcp-config}、或换成 {@code --dangerously-skip-permissions}，
+     * 才是"把站外写入也放行"的那类改动。
+     *
+     * <p><b>方向别搞反</b>：{@code acceptEdits} 是<b>收紧后</b>的值（写入限制在工作目录内），
+     * 不是"更宽松的开关"；历史上的 {@code dontAsk} 也不是"更严"，它把站点目录内的写入一起拒了
+     * —— 那两版的默认值（以及最初那版没有白名单的 {@code acceptEdits}）都由
+     * {@link HarnessSandboxCommandMigration} 逐字识别并升级成这里的值。
      */
     static List<AgentDef> defaultEngines() {
         return List.of(
@@ -425,11 +436,13 @@ public class CatalogService {
                                 + "--effort medium "
                                 + "--tools \"Read,Write,Edit,Glob,Grep\" --permission-mode acceptEdits "
                                 + "--strict-mcp-config --settings {settings}"),
-                llmEngine(2, "api-direct", "API 直连", "Loom", "1.0",
-                        "平台自己拼提示词、直接调用模型 HTTP API，不需要在服务器上安装任何 harness。",
+                llmEngine(2, "api-direct", "自研 Loop", "Loom", "1.0",
+                        "平台自己拼提示词、直接调用模型 HTTP API，并跑一个自研工具循环："
+                                + "只有 list_files / read_file / write_file 三个文件工具，"
+                                + "没有命令执行，写入不出站点目录。不需要安装任何 harness。",
                         "#8FB8FF",
                         List.of("OPENAI", "ANTHROPIC"),
-                        List.of("long_task"))
+                        List.of("long_task", "tools"))
         );
     }
 
@@ -481,7 +494,7 @@ public class CatalogService {
                 protocols, capabilities, AgentDef.KIND_LLM, null);
     }
 
-    /** 真 harness：起一个外部进程，命令由管理员维护 */
+    /** Harness 引擎（{@code kind=cli}）：起一个外部进程，命令由管理员维护 */
     private static AgentDef cliEngine(
             int sortOrder, String id, String name, String vendor, String version, String description,
             String accent, List<String> protocols, List<String> capabilities, String command
@@ -490,7 +503,7 @@ public class CatalogService {
                 protocols, capabilities, AgentDef.KIND_CLI, command);
     }
 
-    /** 平台直接调模型 API */
+    /** 平台直接调模型 API（自研工具循环） */
     private static AgentDef llmEngine(
             int sortOrder, String id, String name, String vendor, String version, String description,
             String accent, List<String> protocols, List<String> capabilities

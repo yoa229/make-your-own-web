@@ -26,19 +26,32 @@ import java.util.Set;
  * <table border="1">
  *   <caption>引擎与它的限制</caption>
  *   <tr><th>引擎</th><th>sandboxed</th><th>sandboxNote</th></tr>
- *   <tr><td>{@code claude-code}</td><td>true</td>
+ *   <tr><td>{@code claude-code}（{@code kind=cli}）</td><td>true</td>
  *       <td>受限 · 只给文件工具、不能执行命令</td></tr>
- *   <tr><td>{@code dsh}</td><td>true</td>
+ *   <tr><td>{@code dsh}（{@code kind=cli}）</td><td>true</td>
  *       <td>受限 · 只能改站点目录，但可以执行命令</td></tr>
- *   <tr><td>{@code api-direct}（{@code kind='llm'}）</td><td>false</td>
- *       <td>{@code null} —— 不涉及：平台自己发 HTTP 请求，没有子进程，界面不显示</td></tr>
+ *   <tr><td>{@code api-direct}（{@code kind=llm}，自研工具循环）</td><td>true</td>
+ *       <td>受限 · 自研工具循环：只有三个文件工具、不能执行命令、写入不出站点目录</td></tr>
  *   <tr><td>其它 {@code cli}（管理员自己加的，平台不认识）</td><td>false</td>
  *       <td>未限制 · 平台没有下发限制参数：能执行任意命令，文件写入范围由引擎自己决定</td></tr>
  * </table>
  *
  * <p>{@code sandboxed=true} 的含义因此收敛成一句可验证的话：<b>平台能保证它写不出站点目录</b>。
  * （{@code claude-code} 靠工具白名单 + {@code acceptEdits} 的"站外直接拒绝"，
- * {@code dsh} 靠它自己的 {@code workspace-write} 文件沙箱。）
+ * {@code dsh} 靠它自己的 {@code workspace-write} 文件沙箱，
+ * {@code api-direct} 靠平台自己的 {@link SiteTools}：路径解析只认站点目录内的相对路径。）
+ *
+ * <h3>{@code kind='llm'} 为什么现在也要给一句话</h3>
+ * 以前 {@code kind='llm'} 是"平台自己发 HTTP 请求、没有子进程"，谈不上沙箱，所以这里
+ * 返回"不涉及"（{@code note=null}）。自从平台直连的引擎升级成<b>自研工具循环</b>之后，
+ * 它<b>真的会动文件</b>了 —— 虽然只有三个文件工具、而且只认站点目录内的相对路径，
+ * 但这正是用户最该知道的一句话："它不能执行命令，也写不出你的站点目录"。
+ * 于是这个分支从"不涉及"变成"受限"，文案也改成描述<b>自研 loop 的实际能力边界</b>。
+ *
+ * <p>判定口径：{@code kind='llm'}（含 {@code kind} 为空的老数据）由
+ * {@code LlmAgentAdapter} 执行，而那个适配器<b>只内置</b>这三个文件工具
+ * （见 {@link SiteTools}，里面没有任何命令执行路径）。所以这里不需要、也无法
+ * 按名字区分"哪个 llm 引擎带工具" —— 所有 llm 引擎走的都是同一条代码路径。
  *
  * <h3>"已知受限"的清单怎么来的</h3>
  * 引擎表里没有"沙箱级别"这一列（也不该为了一句提示语去改 schema），所以这里用
@@ -53,6 +66,17 @@ public final class EngineSandbox {
 
     /** 受限之二：能执行命令，但文件写入被沙箱限制在站点目录内 */
     public static final String NOTE_WORKSPACE_WRITE = "受限 · 只能改站点目录，但可以执行命令";
+
+    /**
+     * 受限之三：平台自己的工具循环（{@code kind='llm'}）。
+     *
+     * <p>它比 {@code dsh} <b>更严格</b>：工具清单里根本没有命令执行这一项，
+     * 而且每个文件操作都要过 {@link SiteTools} 的路径校验。这句话要把这两件事说清，
+     * 不要让用户以为"自研 loop"是个没关住的笼子。
+     */
+    public static final String NOTE_SELF_LOOP =
+            "受限 · 自研工具循环：只有 list_files / read_file / write_file 三个文件工具，"
+                    + "不能执行命令，写入不出站点目录";
 
     /** 未受限：平台没有下发任何限制参数 */
     public static final String NOTE_UNRESTRICTED =
@@ -74,11 +98,12 @@ public final class EngineSandbox {
      * 结论。
      *
      * @param sandboxed 平台能不能保证"它写不出站点目录"
-     * @param note      给用户看的一句话；{@code null} 表示"不涉及"（界面整块不显示）
+     * @param note      给用户看的一句话；{@code null} 表示<b>真正</b>不涉及
+     *                  （{@code def=null}：界面整块不显示）
      */
     public record Info(boolean sandboxed, String note) {
 
-        /** 不涉及（{@code kind='llm'}：没有子进程，谈不上沙箱） */
+        /** 不涉及（没有引擎定义可比对） */
         public static Info notApplicable() {
             return new Info(false, null);
         }
@@ -86,8 +111,12 @@ public final class EngineSandbox {
 
     /** 这个引擎的受限程度；{@code def == null} 时按"不涉及"处理 */
     public static Info of(AgentDef def) {
-        if (def == null || !AgentDef.KIND_CLI.equals(def.getKind())) {
+        if (def == null) {
             return Info.notApplicable();
+        }
+        if (!AgentDef.KIND_CLI.equals(kindOf(def))) {
+            // kind='llm'（含 kind 为空的老数据）：自研工具循环，只有文件工具
+            return new Info(true, NOTE_SELF_LOOP);
         }
         if (HarnessCommand.restricted(def.getCommand())) {
             return new Info(true, NOTE_TOOLS_ONLY);
@@ -96,6 +125,12 @@ public final class EngineSandbox {
             return new Info(true, NOTE_WORKSPACE_WRITE);
         }
         return new Info(false, NOTE_UNRESTRICTED);
+    }
+
+    /** 库里的 kind 可能为空（老数据 / 单测里手工构造的对象）→ 按"直连模型"处理 */
+    private static String kindOf(AgentDef def) {
+        String kind = def.getKind();
+        return kind == null || kind.isBlank() ? AgentDef.KIND_LLM : kind;
     }
 
     /**

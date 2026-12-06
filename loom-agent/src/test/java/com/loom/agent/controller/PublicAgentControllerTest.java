@@ -64,7 +64,7 @@ class PublicAgentControllerTest {
                 .andExpect(jsonPath("$.data[0].accent").value("#C9F06B"))
                 .andExpect(jsonPath("$.data[0].protocols[0]").value("OPENAI"))
                 .andExpect(jsonPath("$.data[0].capabilities.length()").value(3))
-                // 公开接口要能区分"真 harness"和"直连 API"，但绝不下发启动命令
+                // 公开接口要能区分"Harness"（kind=cli）和"自研 Loop"（kind=llm），但绝不下发启动命令
                 .andExpect(jsonPath("$.data[0].kind").value("cli"))
                 .andExpect(jsonPath("$.data[1].id").value("claude-code"))
                 .andExpect(jsonPath("$.data[1].kind").value("cli"))

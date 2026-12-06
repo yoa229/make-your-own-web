@@ -28,7 +28,7 @@ import java.util.List;
  *
  * <h3>为什么要回填两条内置引擎</h3>
  * 加列之后老数据里 {@code dsh} / {@code claude-code} 的 {@code kind} 是默认值 {@code 'llm'}
- * —— 那正是这次要修的东西（它们是"真 harness"，不是直接调 API）。
+ * —— 那正是这次要修的东西（它们是 Harness 引擎，{@code kind=cli}，不是直接调 API）。
  * 回填<b>只在刚添加列的那一次</b>发生：之后再有人把某个引擎改回 {@code llm}，
  * 重启不会把它改回来（{@code CatalogService.seedMissing} 也遵循同样的"只补缺、不覆盖"）。
  *
@@ -81,7 +81,7 @@ public class EnginesKindCommandMigration implements ApplicationRunner {
     }
 
     /**
-     * 把两条内置引擎从"协议标识"升级成"真 harness"。
+     * 把两条内置引擎从"协议标识"升级成 Harness 引擎（{@code kind=cli}）。
      *
      * <p>判定条件刻意写得很窄：{@code kind='llm' AND command IS NULL}
      * —— 只动"从来没被配置过命令"的行，管理员填过的值一个字节都不碰。
@@ -96,7 +96,8 @@ public class EnginesKindCommandMigration implements ApplicationRunner {
                             + "WHERE id = ? AND kind = ? AND command IS NULL",
                     AgentDef.KIND_CLI, seed.getCommand(), seed.getId(), AgentDef.KIND_LLM);
             if (updated > 0) {
-                log.info("[agent] 内置引擎 {} 升级为真 harness：{}", seed.getId(), seed.getCommand());
+                log.info("[agent] 内置引擎 {} 升级为 Harness（kind=cli）：{}",
+                        seed.getId(), seed.getCommand());
             }
         }
     }

@@ -35,6 +35,10 @@
 > **为什么 8080 / 3306 不对外**：浏览器只和 Nginx 说话（同一个源），后端 session/cookie、
 > `/api/` 与 `/s/` 都由 Nginx 转发或直接出文件。数据库没有任何理由暴露在公网。
 
+> 这张表说的是**服务器**：Node / Java / Maven 一个都不用装（镜像里全有）。但要在**开发机**上
+> 直接跑 `kind='cli'` 的引擎（不进容器）时，本机还需要 Node ≥ 22 + 两个全局 CLI + Windows 的软链权限
+> —— 见 **§10.5.9**。
+
 先确认几件事：
 
 ```bash
@@ -873,9 +877,10 @@ docker compose build nginx
 - 显示"已安装"但一运行就失败 → 不是"没装"，是**凭据或命令行参数**问题，直接看运行时报的
   输出尾部（平台会把 harness 最后 3000 字回贴给用户，也进 `docker compose logs loom`）。
   常见三种：
-  1. `Not logged in · Please run /login` → `ANTHROPIC_*` 没进容器（§10.5 第 2 步）；
-  2. `harness 运行结束但没有改动任何文件` + 输出里有 `Permission to use Write has been denied`
-     → `engines.command` 里还是 `--permission-mode dontAsk`，见 §10.5 第 4 步；
+  1. `Not logged in · Please run /login` → `ANTHROPIC_*` 没进容器（§10.5.2 第 1 步）；
+  2. 输出里有 `Permission to use Write has been denied because Claude Code is running in don't ask mode`
+     → `engines.command` 的 `--permission-mode` 是**历史值 `dontAsk`**（种子默认值和启动迁移都已经是
+     `acceptEdits`，只有被手工改回去才会这样），改回 `--permission-mode acceptEdits`，见 §10.5.4；
   3. `无可用模型 / model not found` → `ANTHROPIC_MODEL` 没填（默认会拿 `claude-opus-4-8`
      去问 DeepSeek，那个模型不存在）。
 - 绕过界面直接调接口时后端返回 **`40012 HARNESS_NOT_INSTALLED`**：含义是"可执行文件找不到"
@@ -1062,7 +1067,11 @@ docker compose ps
 ### 10.5 启用真 harness（`claude-code` / `dsh`）
 
 一句话：**镜像里已经装好了，服务器上什么都不用装**；要做的只有三件事 —— 配 Key、
-改两个引擎的命令行参数、按下面的清单验一遍。
+确认两个引擎的启动命令（`claude-code` 的种子已经是 `--permission-mode acceptEdits`，
+`dsh` 不用改）、按下面的清单验一遍。
+
+> 想在**开发机上直接跑** `kind='cli'` 的引擎（不经过容器）？前置条件比"能编译"多四条，
+> 见 §10.5.9。
 
 #### 10.5.1 镜像里已经有什么
 
@@ -1169,44 +1178,56 @@ docker compose exec loom sh -c '
 ```
 
 第 ③④ 步是**唯一能证明"引擎真的能用"的验证**：只 `--version` 通了，
-可能 Key 是错的、模型名是错的 —— 平台那边的表现会是一样的报错
-（`harness 运行结束但没有改动任何文件` + 输出尾部）。
+可能 Key 是错的、模型名是错的 —— 平台那边的表现会一样是一句"运行失败"（退出码非零 +
+输出尾部里那句 `401` / `model not found`），而不是构建期那种显式提醒。
 
-#### 10.5.4 引擎命令行：默认种子有两处**必须**改
+顺带记一句**零改动不一定失败**：`exit==0` 且解析出了 assistant 正文时，那是**合法的对话轮**
+（用户只发一句「你好」，harness 本来就一个文件都不该改），平台会推一张「本轮没有改动文件」的卡
+然后正常结束；只有"退出码非零"或"既没改文件、也没说话"才报错并回贴输出尾部。
+
+#### 10.5.4 引擎命令行：种子已经是 `acceptEdits`，别改回去
 
 `engines.command` 是数据库里的一列，管理员在**管理台 → 引擎 → 编辑**里改，
 **不用重建镜像**（改完下一次运行就生效）。种子默认值（`CatalogService.defaultEngines()`）
-是照着"能跑就行"写的，实测有**两个坑**，必须调：
-
-**坑 1：`--permission-mode dontAsk` 会让所有写文件被拒绝。**
-实测（claude 2.1.201，`--tools "Read,Write,Edit,Glob,Grep"`）：
-
-| 权限模式 | 目录**内**写 `note.txt` | 目录**外**写绝对路径 | 结论 |
-| --- | --- | --- | --- |
-| `dontAsk` | ❌ `Permission to use Write has been denied because Claude Code is running in don't ask mode` | ❌ | **不能用**：连站点目录里都写不进去，引擎必然报"没有改动任何文件" |
-| `dontAsk` + `--allowedTools "Read,Write,Edit,Glob,Grep"` | ✅ | ⚠️ **✅ 也写了**（跑出工作目录，写到 /tmp 里成功） | 不能用：把"站外写入被拒"这条防线拆了 |
-| `acceptEdits` | ✅ | ❌ `Claude requested permissions to write to …, but you haven't granted it yet` | ✅ **正确**：站内能写、站外仍然拒绝 |
-
-所以把 `dontAsk` 换成 `acceptEdits`：
+现在就是下面这条（`--effort medium` 也是实测出来的：同一个建站需求 302 秒 → 86.6 秒）：
 
 ```
 claude -p --output-format stream-json --verbose --effort medium --tools "Read,Write,Edit,Glob,Grep" --permission-mode acceptEdits --strict-mcp-config --settings {settings}
 ```
 
-> 平台每轮下发的 `{settings}` 里写的 `permissions.defaultMode` 也是 `dontAsk`
-> （`HarnessSandbox.SETTINGS_JSON`），但**命令行参数优先**：实测同一个命令里
-> flag 给 `acceptEdits`、settings 写 `dontAsk`，claude 的 init 行报告
-> `permissionMode = acceptEdits`，站内写入成功。也就是说"第二把锁"在**模式**这一项上会被
-> 命令行覆盖；而 settings 里的 `permissions.deny` **是生效的**（同一轮实测：把 `Write`、`Glob`
-> 写进 deny，`--tools` 里仍然列着它们，但 init 行的工具集只剩 `Edit, Grep, Read`）。
-> 所以要收紧就动 `deny` 列表，别指望 `defaultMode`。
+**需要确认的只有一件事：`--permission-mode` 是 `acceptEdits`，没有被改回 `dontAsk`。**
+
+为什么不能用 `dontAsk` —— 下面是当初的实测，**留作反例证据（历史值，不是当前默认值）**
+（claude 2.1.201，`--tools "Read,Write,Edit,Glob,Grep"`）：
+
+| 权限模式 | 目录**内**写 `note.txt` | 目录**外**写绝对路径 | 结论 |
+| --- | --- | --- | --- |
+| `dontAsk`（历史值） | ❌ `Permission to use Write has been denied because Claude Code is running in don't ask mode` | ❌ | **不能用**：连站点目录里都写不进去，一轮下来必然"没有改动任何文件" |
+| `dontAsk` + `--allowedTools "Read,Write,Edit,Glob,Grep"`（历史值，试过） | ✅ | ⚠️ **✅ 也写了**（跑出工作目录，写到 /tmp 里成功） | 不能用：把"站外写入被拒"这条防线拆了 |
+| **`acceptEdits`（当前默认值）** | ✅ | ❌ `Claude requested permissions to write to …, but you haven't granted it yet` | ✅ **正确**：站内能写、站外仍然拒绝 |
+
+一句话记住方向：**`dontAsk` 是"什么都不放行"（连自己的站点都写不进去），`acceptEdits` 才是
+"站点目录内放行、目录外拒绝"。** 所以把 `acceptEdits` 换成 `dontAsk` 不叫收紧，那是把引擎弄坏。
+反过来说，**旧说法里那句「把 `dontAsk` 换成 `acceptEdits` 等于把整台机器交出去」方向是反的**：
+`acceptEdits` 正是现在的默认值，站外写入依旧被拒 —— 边界是工作目录（cwd 就是站点 `public/`），
+外面还有 `--tools` 白名单和 `{settings}` 里的 `deny` 列表两道。
+
+> 平台每轮下发的 `{settings}` 里 `permissions.defaultMode` **现在也是 `acceptEdits`**
+> （`HarnessSandbox.SETTINGS_JSON`），和命令行一致。两处都改成 `acceptEdits` 之前，
+> 曾经拿它测过优先级：同一个命令里 flag 给 `acceptEdits`、settings 写 `dontAsk`，
+> claude 的 init 行报告 `permissionMode = acceptEdits`，站内写入成功 —— 也就是说
+> "第二把锁"在**模式**这一项上会被命令行覆盖。而 settings 里的 `permissions.deny`
+> **是生效的**（同一轮实测：把 `Write`、`Glob` 写进 deny，`--tools` 里仍然列着它们，
+> 但 init 行的工具集只剩 `Edit, Grep, Read`）。所以要收紧就动 `deny` 列表，别指望 `defaultMode`。
 
 > **★ 抄命令时别只抄前半截**：`HarnessSandboxCommandMigration` 每次启动都会把
-> **逐字等于历史默认值**的 command 改写成 `dontAsk` 版本，而它认的其中一个历史默认值就是
-> `claude -p --output-format stream-json --verbose --permission-mode acceptEdits`。
-> 上面那条完整命令里有 `--effort` / `--tools` / `--strict-mcp-config` / `--settings`，
-> 和那个旧串**不相等**，所以不会被改回去；但如果你手动改成那个"裸的"旧串，
-> 下次重启就会被迁移覆盖。判定逻辑见 `HarnessSandboxCommandMigration`（只动"从没被配置过"的行）。
+> **逐字等于历史默认值**的 command **升级成上面那条收紧后的 `acceptEdits` 版本**。
+> 它认的历史默认值一共四条：最初那版裸的
+> `claude -p --output-format stream-json --verbose --permission-mode acceptEdits`
+> （没有 `--tools` / `--settings`，等于没有白名单）、两版 `dontAsk`（不带 / 带 `--effort`）、
+> 以及加了 `--effort` 之前的 `acceptEdits` 版。上面那条完整命令和它们**都不相等**，
+> 所以不会被迁移改到；但如果你手抄成其中任何一个历史串，下次重启就会被迁移改写。
+> 判定逻辑见 `HarnessSandboxCommandMigration`（只动"逐字等于历史默认值"的行）。
 
 **改命令的两种方式**（二选一，效果一样；`engines` 表里 `command` 是普通列）：
 
@@ -1225,7 +1246,7 @@ SQL
 改完**不用重启、不用重建镜像**：下次运行读的就是库里的值（`CliAgentAdapter` 每次运行都重新解析命令）。
 种子语义是"只补缺不覆盖"（`CatalogService.seedMissing()`），所以重启不会把你的修改冲掉。
 
-**坑 2：不要加 `--bare`。** 帮助里写它"strictly ANTHROPIC_API_KEY"，很容易被理解成
+**另一个坑（谁都别加）：`--bare`。** 帮助里写它"strictly ANTHROPIC_API_KEY"，很容易被理解成
 "容器里必须加"。实测结论相反：
 
 - `--bare` **不影响**环境变量鉴权 —— 只给 `ANTHROPIC_AUTH_TOKEN` 也能跑通（发的是 Bearer）；
@@ -1284,18 +1305,35 @@ SQL
 > 所以上面第 2 步在服务器上不会失败。我们真正**跑到**的是第 1 步（profile 的四个
 > 脚手架文件，已核对内容）和第 3 步之前的中止；第 2、3 步是按源码和运行日志确认的。
 
-#### 10.5.6 风险：`dsh` 的 `sandboxed=false` 是什么意思
+#### 10.5.6 `dsh` 的沙箱边界是什么
 
-管理台里 `dsh` 这一行标的是 **`sandboxed=false` / 不受限**，容易误解成"它能干任何事"。
+管理台里 `dsh` 这一行标的是 **`sandboxed=true`** +「受限 · 只能改站点目录，但可以执行命令」
+（`EngineSandbox.of` 推导出来的两列，不落库）。这张表要**三态一起看**，别只看一个 `false`：
+
+| 引擎 | `sandboxed` | `sandboxNote` |
+| --- | --- | --- |
+| `claude-code` | `true` | 受限 · 只给文件工具、不能执行命令 |
+| `dsh` | `true` | 受限 · 只能改站点目录，但可以执行命令 |
+| `api-direct`（`kind='llm'`） | `false` | `null` —— 不涉及（没有子进程，界面不显示） |
+| 其它管理员自己加的 `cli` | `false` | 未限制 · 平台没有下发限制参数 |
+
+> 这个字段以前只有一个 boolean，`dsh` 因此被判成 `sandboxed=false`，界面照着它的命令配置
+> 报「不受沙箱限制，运行时可访问整台机器的文件」—— **那是修掉的线上误报，别按它理解**。
+> 真实情况是 dsh 自己在报 `[sandbox: file access denied under workspace-write mode]`。
+
 准确的说法是：
 
 - 它的**命令里没有任何限制参数**（对比 `claude-code` 有 `--tools` / `--permission-mode`
-  / `{settings}` 三道），所以平台**没有给它下发白名单**；
-- 但 dsh 自己**自带沙箱**：`dsh-base` 的 `sandbox-policy` 默认
+  / `{settings}` 三道），所以平台**没有给它下发工具白名单** —— 这一条仍然成立；
+- 但 dsh 自己**自带文件写入沙箱**：`dsh-base` 的 `sandbox-policy` 默认
   `mode: workspace-write`（可用 `DSH_PERMISSION_MODE` 覆盖）、`workspaceRoot` = 进程的
   `process.cwd()`（平台给的就是站点 `public/`），越界动作走 approval 策略 —— 一次性
   headless 模式没有界面可问，等于**拒绝**；
-- 平台侧还有两道事后核查：`WorkspaceDiff`（这一轮到底改了哪些文件）和
+- 它**能执行命令**：没有 `--tools` 那种"连 Bash 都没有"的约束。所以平台能保证的是
+  "**写不出站点目录**"，**不是**"什么都不能干" —— 风险是"能在服务器上跑命令"，
+  而不是旧说法里那句"能改整台机器的文件"（那句来自 `sandboxed=false` 时期的误报）；
+- 平台侧还有两道事后核查：`WorkspaceDiff`（这一轮到底改了哪些文件：**三路并集** =
+  文件系统快照 ∪ `git status` 脏文件 ∪ `HEAD` 变化带来的新提交）和
   `OutsideChangeGuard`（站外被改动 → 记 ERROR 并让这次运行失败）。
 
 **真正的隔离边界是容器本身**：dsh 看到的是容器内的文件系统（`/data` 站点目录、
@@ -1353,6 +1391,47 @@ landlock/权限类错误，可以先给这个服务加 `security_opt: ["seccomp=
 - **想把镜像重新瘦回去**：删掉 Dockerfile 运行阶段里从 `COPY --from=node:22-bookworm-slim`
   到 `RUN npm install -g …` 那一段即可（`HOME` 断言和 `~/.claude`、`~/.dsh` 预建
   也可以一起去掉）。
+
+#### 10.5.9 在**本地开发机**上跑 `kind='cli'` 引擎：多出来的四条前置条件
+
+上面的 §10.5.1–§10.5.8 说的是**容器里**：镜像已经把 Node 和两个 CLI 装好了，服务器上什么都不用装。
+但"能编译、能起后端、能打开页面"和"`cli` 引擎能真的跑一次"是两件事 —— 后者在**开发机**上还需要下面四条。
+（三份主文档的「快速开始 / 前置条件」停在这一层：JDK / Maven / MySQL / Git —— 那是**建站链路的最低要求**；
+`api-direct` 也确实不需要 Node。）
+
+1. **Node ≥ 22。** `@anthropic-ai/claude-code` 的 `package.json` 里 `engines.node` 要求 `>=22`
+   （`dsh` 是 `#!/usr/bin/env node` 的 JS 包，同样靠它）。版本低了 claude 要么装不上
+   （npm 报 `EBADENGINE` / `Unsupported engine`，`npm i -g` 默认只是警告），要么跑起来就挂，
+   平台侧只看得到"退出码非零 + 输出尾部里那段 Node 版本的报错"，很容易被误判成"模型不行"。
+   先验一下：
+   ```powershell
+   node --version      # 期望 v22.x 或更高
+   ```
+2. **两个 CLI 全局装，版本和镜像钉成一致**（平台是**对着这两个版本**验的命令行语义与
+   `stream-json` 事件名，别随手升到 latest）：
+   ```powershell
+   npm i -g @anthropic-ai/claude-code@2.1.201 @deepseek-ai/dsh@0.1.2-rc.1
+   claude --version    # 期望 2.1.201 (Claude Code)
+   dsh --version       # 期望 0.1.2-rc.1
+   ```
+3. **Windows 上 `dsh` 首次运行要建符号链接 → 需要开发者模式或管理员权限。**
+   它第一次跑会在 `$DSH_HOME/profiles/node_modules`（默认 `{数据目录}/.dsh/profiles/node_modules`）
+   里给全局那份依赖树建 symlink / junction，普通用户权限不够会 `EPERM` 退出
+   （报错形如 `Error: EPERM: operation not permitted, open '…\.dsh\profiles\headless\cordis.yml'`）。
+   任选一条：
+   - 设置 → 隐私和安全性 → **开发者模式** 打开（推荐，一次搞定）；
+   - 或者用**管理员**终端跑一次后端（profile 建好之后就不再需要了）；
+   - 或者干脆只用 `claude-code` / `api-direct`（见 §10.5.8）。
+   **Linux 容器里没有这个问题**：那一步就是普通 `symlink()`，任何用户都能做 ——
+   容器里"不需要开发者模式"和本机"需要"并不矛盾，§10.5.5 末尾"本机验证的边界"说的就是这件事。
+4. **`DSH_HOME` 必须落到可写目录**：**留空即可**，平台会注入 `{LOOM_DATA_DIR}/.dsh`
+   （见 §10.5.5）。显式设了就要自己确认那个目录对当前用户可写，否则同样是 `EPERM`。
+
+**缺第 1/2 条是什么表现（别误判成"没配 Key"）**：命令的第一个 token 靠 `PATH` 解析，
+解析不到时 `CliAgentAdapter.available()` 为 `false`（管理台 → 引擎里这一行显示「未安装」），
+真去跑则返回 **`40012 HARNESS_NOT_INSTALLED`**，消息里带着那条命令本身 ——
+平台**绝不回退成直接调模型**，否则"没装"会被伪装成"跑成功"，还悄悄花掉 Key 的钱。
+容器里的同类排查见 §9.11。
 
 
 ### 10.6 一处"没改源码"的覆盖（提前说清）

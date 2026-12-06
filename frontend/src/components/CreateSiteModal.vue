@@ -48,19 +48,22 @@ const selectedAgent = computed(() => engines.value.find((a) => a.id === form.age
 /**
  * 选中引擎的限制程度说明，**由后端下发**（`sandboxNote`）。
  *
- * <p>三种取值（判据见后端 `EngineSandbox`）：
- * - 空 → 不涉及（`api-direct`：平台自己发 HTTP 请求，没有子进程），不显示；
+ * <p>取值（判据见后端 `EngineSandbox`）：
+ * - 空 → 真正不涉及（只有拿不到引擎定义时才会出现），不显示；
  * - `受限 · 只给文件工具、不能执行命令` → `claude-code`（最严）；
  * - `受限 · 只能改站点目录，但可以执行命令` → `dsh`（有自己的文件写入沙箱）；
+ * - `受限 · 自研工具循环：只有三个文件工具、不能执行命令、写入不出站点目录`
+ *   → `api-direct`（平台自己的 loop）；
  * - `未限制 · …` → 认不出来的 harness，平台没下发限制参数，用警告色。
  *
  * <p>放在这一步而不是只放在 Agent 工坊：真正"按下开始造站"发生在这里，
  * 风险提示必须和这次选择出现在同一屏。文案<b>不再</b>写"可访问整台机器的文件" ——
  * 那句话对 `dsh` 是误报（它有文件写入沙箱，写站外会被拒）。
+ *
+ * <p>以前这里过滤了 `kind === "cli"`（`llm` 引擎没有沙箱可言）。自研 loop 会动文件之后
+ * 那句话不成立了，所以过滤去掉：后端下发什么就显示什么。
  */
-const selectedSandboxNote = computed(() =>
-  selectedAgent.value?.kind === "cli" ? (selectedAgent.value?.sandboxNote ?? "") : ""
-);
+const selectedSandboxNote = computed(() => selectedAgent.value?.sandboxNote ?? "");
 
 /**
  * 当前引擎能驱动的模型：引擎的 `protocols` 与模型的 `protocols` 有交集。

@@ -55,12 +55,25 @@ class EngineSandboxTest {
     }
 
     @Test
-    @DisplayName("★ api-direct（kind=llm，平台自己发 HTTP 请求）→ 不涉及：sandboxed=false 且没有文案")
-    void apiDirectIsNotApplicable() {
+    @DisplayName("★ api-direct（kind=llm，自研工具循环）→ 受限：只有文件工具、不能执行命令")
+    void apiDirectIsSelfLoopRestricted() {
         EngineSandbox.Info info = sandbox(AgentDef.KIND_LLM, "api-direct", null);
 
-        assertThat(info.sandboxed()).isFalse();
-        assertThat(info.note()).isNull(); // 界面整块不显示，也不说"它不受限"
+        // 以前这里是 false + null（"平台自己发 HTTP 请求，没有子进程"）。
+        // 升级成工具循环之后它会真的动文件，所以要说清"能碰什么、碰不到什么"。
+        assertThat(info.sandboxed())
+                .as("平台自己的路径校验能保证它写不出站点目录")
+                .isTrue();
+        assertThat(info.note()).isEqualTo(EngineSandbox.NOTE_SELF_LOOP);
+        assertThat(info.note())
+                .contains("自研工具循环")
+                .contains("list_files")
+                .contains("read_file")
+                .contains("write_file")
+                .contains("不能执行命令")
+                .contains("写入不出站点目录");
+        // 它比 dsh 更严格：文案里绝不能出现"可以执行命令"
+        assertThat(info.note()).doesNotContain("可以执行命令");
     }
 
     @Test
@@ -86,15 +99,20 @@ class EngineSandboxTest {
     }
 
     @Test
-    @DisplayName("kind 为空的老数据 → 按 llm 处理（不涉及），不硬贴沙箱标签")
-    void missingKindFallsBackToNotApplicable() {
+    @DisplayName("kind 为空的老数据 → 按 llm 处理（自研 loop 的受限文案），不硬贴「未限制」")
+    void missingKindFallsBackToSelfLoop() {
         AgentDef legacy = new AgentDef();
         legacy.setId("legacy");
         legacy.setName("老引擎");
         legacy.setProtocols(new ArrayList<>(List.of("OPENAI")));
 
-        assertThat(EngineSandbox.of(legacy).note()).isNull();
+        // 空 kind 由注册表按 kind='llm' 派发 → 跑的是 LlmAgentAdapter（自研 loop），
+        // 于是它和 api-direct 是同一套能力边界，文案也必须一致
+        assertThat(EngineSandbox.of(legacy).note()).isEqualTo(EngineSandbox.NOTE_SELF_LOOP);
+        assertThat(EngineSandbox.of(legacy).sandboxed()).isTrue();
+        // 真正"不涉及"只剩"连引擎定义都没有"这一种
         assertThat(EngineSandbox.of(null).note()).isNull();
+        assertThat(EngineSandbox.of(null).sandboxed()).isFalse();
     }
 
     // ------------------------------------------------------------ 辅助

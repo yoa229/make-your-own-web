@@ -32,10 +32,16 @@ import java.nio.file.Path;
  *       {@code --permission-mode acceptEdits}，也不会退化成"停下来等人点允许"（那会挂住无头进程）。</li>
  *   <li><b>不写</b>路径规则：{@code Write(//C:/…)}, {@code Write(**)}, {@code Write(**\/*.txt)}
  *       这些写法逐个试过，<b>一条都没生效</b>（工作目录里该写的照样写成，站外该拒的照样拒
- *       —— 那是 {@code dontAsk} 在工作，不是规则在工作）。所以这里不放路径规则，
- *       免得"看起来有防护、其实没有"。站外写入真正靠的是
- *       {@code dontAsk} 的"不弹窗即拒绝" + {@link OutsideChangeGuard} 的事后核查。</li>
+ *       —— 那是 {@code acceptEdits} 的"工作目录即边界"在工作，不是规则在工作）。所以这里不放
+ *       路径规则，免得"看起来有防护、其实没有"。站外写入真正靠的是
+ *       {@code acceptEdits} 的"目录内放行、目录外拒绝" + {@link OutsideChangeGuard} 的事后核查。</li>
  * </ul>
+ *
+ * <p><b>为什么必须是 {@code acceptEdits}，不能是 {@code dontAsk}</b>：实测（claude-code 2.1.201）
+ * {@code dontAsk} 会拒掉<b>所有</b>写操作 —— 连站点目录里都写不进去，一轮下来必然
+ * "没有改动任何文件"；而 {@code dontAsk} + {@code --allowedTools} 又会把站外写入一起放行。
+ * 只有 {@code acceptEdits} 是"站点目录内放行、目录外拒绝"。历史值见
+ * {@link com.loom.agent.service.HarnessSandboxCommandMigration}。
  *
  * <p><b>残余风险</b>：用户级 {@code ~/.claude/settings.json} 里的 {@code hooks} 仍然会被加载，
  * 而 hook 是外部命令 —— 那是管理员自己机器上的配置，平台无法在不破坏登录凭据的前提下屏蔽

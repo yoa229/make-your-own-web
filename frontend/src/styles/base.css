@@ -1242,3 +1242,156 @@ h1, h2, h3, h4, p { margin: 0; }
   color: var(--muted-2);
 }
 
+/* ---------- 铸造台顶部的「会话切换器」 ----------
+   一个站点可以有多个会话，它们共用同一个工作目录（public/ + .git）。
+   切换器只做两件事：让人看见"这个站点有几个会话、谁在跑"，以及一键开新的。
+   视觉沿用 `.mini-pill` 的胶囊语言（同样的边框/高度/圆角），
+   弹层沿用 `.user-pop` 那套（paper-2 卡片 + 阴影 + z-index），不另起一套视觉。 */
+.session-switcher { position: relative; }
+.session-switcher-button {
+  display: inline-flex; align-items: center; gap: 6px;
+  height: 26px; padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: rgba(251, 249, 243, .6);
+  color: var(--ink-2);
+  font-family: var(--sans);
+  font-size: 11px;
+  cursor: pointer;
+  transition: background .18s var(--ease), border-color .18s var(--ease);
+}
+.session-switcher-button:hover { background: var(--paper-2); }
+.session-switcher.open .session-switcher-button {
+  background: var(--paper-2);
+  border-color: rgba(30, 77, 58, .3);
+}
+.session-switcher-count {
+  font-family: var(--mono);
+  font-size: 9px;
+  color: var(--muted);
+  background: var(--paper-3);
+  border-radius: 999px;
+  padding: 1px 6px;
+  line-height: 1.5;
+}
+/* 有会话在跑：一个呼吸的珊瑚点。不写文字（顶部空间宝贵），靠 title 说清是谁 */
+.session-switcher-live {
+  color: var(--coral);
+  font-size: 10px;
+  line-height: 1;
+  animation: switcher-pulse 1.6s var(--ease) infinite;
+}
+@keyframes switcher-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+.session-switcher-caret { transition: transform .18s var(--ease); color: var(--muted); }
+.session-switcher.open .session-switcher-caret { transform: rotate(180deg); }
+
+/* 点外面关掉：透明遮罩盖住整页，弹层在它之上（z-index 61 / 62）。
+   不用 document 级 click 监听 —— 那会在会话切换时留下一个没解绑的句柄。 */
+.session-switcher-scrim { position: fixed; inset: 0; z-index: 61; }
+
+.session-switcher-menu {
+  position: absolute;
+  left: 0;
+  top: calc(100% + 8px);
+  width: 320px;
+  max-width: 78vw;
+  background: var(--paper-2);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: var(--shadow);
+  padding: 8px;
+  z-index: 62;
+  max-height: 62vh;
+  overflow: auto;
+}
+.switcher-head {
+  display: flex; align-items: baseline; justify-content: space-between;
+  gap: 10px;
+  padding: 4px 6px 8px;
+}
+.switcher-head-note { font-family: var(--mono); font-size: 8px; color: var(--muted-2); }
+/* 一项会话：整行可点，当前会话高亮（与左栏 .session-item.active 同一套观感） */
+.switcher-item {
+  display: flex; gap: 9px; align-items: flex-start;
+  width: 100%;
+  padding: 9px 8px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: none;
+  text-align: left;
+  cursor: pointer;
+  font-family: var(--sans);
+  transition: background .15s var(--ease);
+}
+.switcher-item:hover { background: rgba(21, 23, 19, .035); }
+.switcher-item.active { background: var(--paper-3); border-color: var(--line); }
+.switcher-main { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1; }
+.switcher-main b {
+  font-size: 11.5px; font-weight: 500; color: var(--ink);
+  display: flex; align-items: center; gap: 6px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.switcher-main small { font-family: var(--mono); font-size: 8px; color: var(--muted); }
+/* 「主会话」：站点默认会话的标记。新建会话不会改变它 */
+.switcher-tag {
+  font-family: var(--mono);
+  font-size: 8px;
+  color: var(--moss);
+  border: 1px solid rgba(30, 77, 58, .22);
+  border-radius: 4px;
+  padding: 0 4px;
+  flex: 0 0 auto;
+}
+.switcher-live-text { color: var(--coral); font-style: normal; }
+.switcher-new {
+  display: flex; align-items: center; gap: 6px;
+  width: 100%;
+  margin-top: 6px;
+  padding: 9px 8px;
+  border: 1px dashed var(--line);
+  border-radius: 8px;
+  background: none;
+  color: var(--moss);
+  font-family: var(--sans);
+  font-size: 11px;
+  cursor: pointer;
+  transition: background .15s var(--ease), border-color .15s var(--ease);
+}
+.switcher-new:hover:not(:disabled) { background: rgba(201, 240, 107, .16); border-color: rgba(30, 77, 58, .3); }
+.switcher-new:disabled { opacity: .6; cursor: default; }
+/* 「别的会话正在跑」的说明：不是错误，是提醒（这时候发消息会被 40016 拒绝） */
+.switcher-note {
+  margin: 8px 6px 2px;
+  font-size: 10px;
+  line-height: 1.7;
+  color: var(--muted);
+  border-top: 1px dashed var(--line);
+  padding-top: 8px;
+}
+
+/* ---------- 站点详情里的会话列表 ----------
+   与铸造台切换器同一份数据；点一条就跳到那个会话的铸造台。
+   用侧栏那一列（.side-block）承载，不新开一个大区块。 */
+.detail-session-row {
+  display: flex; gap: 9px; align-items: flex-start;
+  padding: 8px 6px;
+  border-radius: 8px;
+  transition: background .15s var(--ease);
+}
+.detail-session-row:hover { background: rgba(21, 23, 19, .035); }
+.detail-session-row div { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.detail-session-row b {
+  font-size: 11.5px; font-weight: 500;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  display: flex; align-items: center; gap: 6px;
+}
+.detail-session-row small { font-family: var(--mono); font-size: 8px; color: var(--muted); }
+.detail-session-more {
+  display: inline-flex; align-items: center; gap: 4px;
+  margin-top: 8px;
+  font-family: var(--mono);
+  font-size: 9px;
+  color: var(--moss);
+}
+
+

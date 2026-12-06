@@ -57,6 +57,18 @@ public final class SiteDtos {
     ) {
     }
 
+    /**
+     * 给已有站点新建一个会话（{@code POST /api/sites/{id}/sessions}）。
+     *
+     * <p>{@code title} 可以不传：后端按"这个站点的第几个会话"起一个（例如「第 2 次改动」）。
+     * 引擎 / 模型 / 系统提示词一律<b>继承主会话</b> —— 同一个站点、同一个工作目录，
+     * 换一套引擎没有意义，用户在这里要的只是"再开一个话题"。
+     */
+    public record CreateSessionRequest(
+            @Size(max = 60, message = "会话标题最长 60 字") String title
+    ) {
+    }
+
     // ------------------------------------------------------------ 响应
 
     public record SiteView(
@@ -193,6 +205,94 @@ public final class SiteDtos {
             int insertions,
             int deletions
     ) {
+    }
+
+    /**
+     * 站点下的一个会话（{@code GET /api/sites/{id}/sessions} 的一行）。
+     *
+     * <p>一个站点可以有多个会话，它们<b>共用同一个工作目录</b>（{@code public/} + {@code .git}），
+     * 所以列表里除了"这个会话聊了什么"，还要一眼看出两件事：
+     * <ul>
+     *   <li>{@code running} —— 它现在是不是正在跑。同一站点<b>同时只能有一个</b>
+     *       （站点锁，见 {@code RunRegistry#acquireSite}），所以列表里最多一条是 {@code true}；</li>
+     *   <li>{@code main} —— 它就是站点的<b>默认会话</b>（{@code sites.main_session_id}）。
+     *       新建会话<b>不会</b>改变这个字段：主会话是"这个站点从哪儿开始"的记录。</li>
+     * </ul>
+     *
+     * <p>{@code contextUsed} 也在这里返回（和会话详情同一个口径：最近一次模型调用的
+     * token 数），否则切换器上只能显示"累计花了多少"，看不到"上下文占了多少"。
+     *
+     * @param messageCount 这个会话里有多少条消息（用户 + Agent 各算一条）
+     * @param tokens       累计 token（额度口径，只增不减）
+     * @param contextUsed  上下文占用（最近一次模型调用的 token 数）；{@code 0} = 还没跑过
+     */
+    public record SiteSessionView(
+            String id,
+            String title,
+            String agentId,
+            String modelId,
+            int messageCount,
+            int tokens,
+            int contextUsed,
+            boolean running,
+            boolean main,
+            String createdAt,
+            String updatedAt
+    ) {
+        public static SiteSessionView of(
+                com.loom.agent.model.ChatSession session,
+                long messageCount,
+                boolean running,
+                boolean main
+        ) {
+            return new SiteSessionView(
+                    session.getId(),
+                    session.getTitle(),
+                    session.getAgentId(),
+                    session.getModelId(),
+                    (int) Math.min(Integer.MAX_VALUE, messageCount),
+                    session.getTokens(),
+                    session.getContextUsed(),
+                    running,
+                    main,
+                    iso(session.getCreatedAt()),
+                    iso(session.getUpdatedAt()));
+        }
+
+        private static String iso(java.time.Instant instant) {
+            return instant == null ? null : instant.toString();
+        }
+    }
+
+    /**
+     * 这个站点现在在跑什么（{@code GET /api/sites/{id}/run}）。
+     *
+     * <p>为什么单开一个接口：一个站点可以有多个会话，用户手上的页面只盯着<b>自己那一个</b>，
+     * 而"这个目录正被谁写"是<b>站点</b>级别的事实。没有它，用户在会话 B 里只会撞上
+     * 一句「这个站点正在另一个会话里运行」，却不知道那个会话叫什么、跑了多久、
+     * 该去哪个页面把它停掉。
+     *
+     * <p>空闲时返回 {@code running=false} 且其余字段为空（**不是** 404）：
+     * 前端拿它当"正常状态"，少一种分支要处理。
+     *
+     * @param sessionId      占着这个站点的会话 id；空闲时为 null
+     * @param sessionTitle   那个会话的标题（用户据此知道该切到哪儿）；空闲时为 null
+     * @param startedAt      开始时间（ISO-8601）；空闲时为 null
+     * @param elapsedSeconds 已经跑了多少秒
+     * @param phase          当前阶段（{@code sink.status(...)} 的原文）；还没报过时为 null
+     */
+    public record SiteRunState(
+            boolean running,
+            String sessionId,
+            String sessionTitle,
+            String startedAt,
+            long elapsedSeconds,
+            String phase
+    ) {
+        /** 这个站点没在跑：字段全空 */
+        public static SiteRunState idle() {
+            return new SiteRunState(false, null, null, null, 0L, null);
+        }
     }
 
     /** 创建站点的返回：站点 + 会话 id（前端拿它跳铸造台） */

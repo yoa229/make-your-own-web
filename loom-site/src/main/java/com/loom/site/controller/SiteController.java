@@ -1,9 +1,11 @@
 package com.loom.site.controller;
 
+import com.loom.agent.dto.AgentDtos;
 import com.loom.common.api.ApiResponse;
 import com.loom.site.dto.SiteDtos;
 import com.loom.site.service.SitePreviewService;
 import com.loom.site.service.SiteService;
+import com.loom.site.service.SiteSessionService;
 import com.loom.user.model.User;
 import com.loom.user.service.AuthService;
 import jakarta.servlet.http.HttpServletRequest;
@@ -34,11 +36,18 @@ public class SiteController {
 
     private final AuthService authService;
     private final SiteService sites;
+    private final SiteSessionService siteSessions;
     private final SitePreviewService previews;
 
-    public SiteController(AuthService authService, SiteService sites, SitePreviewService previews) {
+    public SiteController(
+            AuthService authService,
+            SiteService sites,
+            SiteSessionService siteSessions,
+            SitePreviewService previews
+    ) {
         this.authService = authService;
         this.sites = sites;
+        this.siteSessions = siteSessions;
         this.previews = previews;
     }
 
@@ -138,6 +147,54 @@ public class SiteController {
     ) {
         User user = authService.requireCurrent();
         return ApiResponse.ok(sites.rollback(user.getId(), id, body.sha()));
+    }
+
+    // ------------------------------------------------------------ 会话（一个站点多个会话）
+
+    /**
+     * 站点下的会话列表，<b>最近更新的在前</b>。
+     *
+     * <p>一个站点可以有多个会话，它们共用同一个工作目录；{@code running} 说明哪一条正在跑
+     * （同一站点最多一条），{@code main} 说明哪一条是站点的默认会话。前端拿它渲染铸造台顶部
+     * 的会话切换器与站点详情里的会话列表，不需要再逐条查会话详情。
+     */
+    @GetMapping("/{id}/sessions")
+    public ApiResponse<List<SiteDtos.SiteSessionView>> sessions(@PathVariable String id) {
+        User user = authService.requireCurrent();
+        return ApiResponse.ok(siteSessions.list(user.getId(), id));
+    }
+
+    /**
+     * 给这个站点新建一个会话。
+     *
+     * <p>body 可以整个不带（{@code title} 是可选的）：不传就按"这个站点的第几个会话"起名，
+     * 例如「第 2 次改动」。引擎 / 模型 / 系统提示词继承主会话，
+     * <b>不改 {@code sites.main_session_id}</b>，也不重新初始化工作区 ——
+     * 新会话面对的就是原来的目录与 Git 历史。
+     *
+     * <p>403 = 站点是别人的；404 = 站点不存在或已删除。
+     */
+    @PostMapping("/{id}/sessions")
+    public ApiResponse<AgentDtos.SessionView> createSession(
+            @PathVariable String id,
+            @Valid @RequestBody(required = false) SiteDtos.CreateSessionRequest body
+    ) {
+        User user = authService.requireCurrent();
+        return ApiResponse.ok(siteSessions.create(
+                user.getId(), id, body == null ? null : body.title()));
+    }
+
+    /**
+     * 这个站点现在是否在跑、在哪个会话里、跑了多久、卡在什么阶段。
+     *
+     * <p>{@code running=false} 时其余字段为空（<b>不是</b> 404）：前端拿它当"正常状态"。
+     * 有这个接口，用户才不会在会话 B 里对着一句「这个站点正在另一个会话里运行」干瞪眼 ——
+     * 他能看到是哪个会话、切过去就能停。
+     */
+    @GetMapping("/{id}/run")
+    public ApiResponse<SiteDtos.SiteRunState> run(@PathVariable String id) {
+        User user = authService.requireCurrent();
+        return ApiResponse.ok(siteSessions.runState(user.getId(), id));
     }
 
     // ------------------------------------------------------------ 私有预览

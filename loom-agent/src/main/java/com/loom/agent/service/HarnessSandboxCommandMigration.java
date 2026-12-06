@@ -19,8 +19,11 @@ import java.util.Map;
  * <h3>为什么不能只改 {@code CatalogService.defaultEngines()}</h3>
  * 目录的种子语义是"只补缺、不覆盖"：库里已经有 {@code claude-code} 这一行，
  * 重启也不会把 {@code command} 换成新默认值。于是<b>已经部署过的环境</b>会一直留着
- * {@code --permission-mode acceptEdits}（不弹窗、直接改文件）和 {@code dsh …}（提示词没地方放），
- * 而这正是本次要修的东西。
+ * 历史上那几版：最初那版 {@code --permission-mode acceptEdits}（有模式，但<b>没有</b>
+ * {@code --tools} 白名单、也没有 {@code {settings}}）、两版 {@code dontAsk}（写不出文件）、
+ * 以及还没有 {@code --effort} 的收紧版；{@code dsh} 那一行则是少了 {@code {prompt}}
+ * （任务没地方放）。升级目标统一是 {@link CatalogService#defaultEngines()}
+ * 里那条完整的 {@code acceptEdits} 命令（{@code dsh} 则是带上 {@code {prompt}} 的那条）。
  *
  * <h3>为什么敢改库里的值</h3>
  * 判定条件写得极窄：<b>当前的 command 逐字等于当年的旧默认值</b>才升级。

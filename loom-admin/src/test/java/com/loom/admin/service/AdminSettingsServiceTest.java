@@ -86,7 +86,7 @@ class AdminSettingsServiceTest {
                 "model.max-output-tokens",
                 "model.timeout-seconds",
                 "model.connect-timeout-seconds",
-                // api-direct 的思考强度（默认 low：它没有工具循环，思考只会吃掉写文件的预算）
+                // 自研 Loop（api-direct）的思考强度（默认 low：它有工具循环，想清楚能少走几轮）
                 "model.reasoning-effort",
                 "free-token-quota",
                 "run-timeout-seconds",
@@ -109,8 +109,9 @@ class AdminSettingsServiceTest {
                 "65536", "300", "15", "low", "500000", "900", "true", "1000", "50", "2", "false");
         assertThat(views.get(4).valueType()).isEqualTo("LONG");
 
-        // 思考强度这一项：STRING、默认 low，说明里要写清"api-direct 没有工具循环、思考只吃预算"，
-        // 否则管理员只会看到一个叫 model.reasoning-effort 的输入框，不知道该往哪调
+        // 思考强度这一项：STRING、默认 low，说明里要写清"自研 Loop（api-direct）有工具循环、
+        // 思考能换来更少的轮数"，否则管理员只会看到一个叫 model.reasoning-effort 的输入框，
+        // 不知道该往哪调
         AdminDtos.SettingView effort = views.get(3);
         assertThat(effort.valueType()).isEqualTo("STRING");
         assertThat(effort.defaultValue()).isEqualTo("low");

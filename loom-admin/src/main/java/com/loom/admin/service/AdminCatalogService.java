@@ -555,7 +555,7 @@ public class AdminCatalogService {
      * 引擎类型：只认 {@code llm} / {@code cli}，不传按 {@code llm}。
      *
      * <p>大小写与空白都容忍（管理员手填），但<b>不许</b>出现第三种值 ——
-     * 否则注册表按 kind 派发时会静默落到"直连模型"，一条真 harness 就变成了
+     * 否则注册表按 kind 派发时会静默落到"自研 loop"，一个 Harness 引擎就变成了
      * "悄悄花掉 Key 的钱"的路径。
      */
     private static String normalizeKind(String raw) {
@@ -587,7 +587,7 @@ public class AdminCatalogService {
         }
         if (isBlank(raw)) {
             throw new BizException(ErrorCode.PARAM_INVALID,
-                    "引擎类型是「真 harness」（kind=cli）时必须填写启动命令，例如 "
+                    "引擎类型是「Harness」（kind=cli）时必须填写启动命令，例如 "
                             + "「dsh --profile headless {prompt}」或 "
                             + "「claude -p --output-format stream-json --verbose --effort medium "
                             + "--tools \"Read,Write,Edit,Glob,Grep\" --permission-mode acceptEdits "

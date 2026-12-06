@@ -43,7 +43,7 @@ class AgentAdapterRegistryTest {
     private static AgentDef llmEngine() {
         AgentDef agent = new AgentDef();
         agent.setId("api-direct");
-        agent.setName("API 直连");
+        agent.setName("自研 Loop");
         agent.setProtocols(new ArrayList<>(List.of("OPENAI")));
         agent.setKind(AgentDef.KIND_LLM);
         return agent;

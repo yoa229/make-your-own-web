@@ -96,7 +96,7 @@ public final class HarnessHints {
                 + "  1. 确认数据目录可写：" + data + "\n"
                 + "  2. 确认 harness 的主目录可写：" + home + "\n"
                 + "  3. Windows 上创建符号链接需要「开发者模式」或管理员权限；Linux 容器里通常没这个问题\n"
-                + "  4. 也可以换 api-direct 引擎，它不需要安装任何东西）";
+                + "  4. 也可以换「自研 Loop」引擎（api-direct），它不需要安装任何东西）";
     }
 
     private static boolean containsAny(String lower, List<String> markers) {

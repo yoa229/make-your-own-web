@@ -20,7 +20,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * 被中断时抛 {@code RunCancelledException} 快速退出，因此能在秒级内停下来。
  *
  * <h3>为什么它还要记状态</h3>
- * 一次真 harness 运行要 60-120 秒，而 SSE 流是<b>视图组件</b>的财产：用户切到别的页面，
+ * 一次真实运行要 60-120 秒（Harness 起进程、自研 loop 跑工具循环都是这个量级），
+ * 而 SSE 流是<b>视图组件</b>的财产：用户切到别的页面，
  * 组件卸载、流就断了，服务端的运行却还在继续。没有这份快照，他回来只能看到一个空对话 +
  * 一句「上一轮还在运行」—— 既不知道跑了多久、也不知道在做什么、更没法停。
  *
@@ -33,6 +34,18 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * 前端轮询正好卡在运行结束的间隙时，仍能拿到 {@code running=false} + 最终正文 /
  * 失败原因，而不是被误判成"这个会话从没跑过"。快照按 LRU 只保留最近
  * {@value #MAX_FINISHED} 个会话 —— 它只是缓存，不是账本（真账在 {@code messages} 表）。
+ *
+ * <h3>站点级占用（第二个用途）</h3>
+ * 一个站点可以有多个会话，但它们<b>共用同一个工作目录</b>：
+ * {@code workspaces/{siteId}/public/} 与那份 {@code .git}。两个会话同时跑，
+ * 就是两个 harness 同时生成页面、同时 {@code git commit} —— 文件互相覆盖、
+ * 索引互相打架。所以除了"一个会话一轮"，还要"一个站点一轮"：
+ * {@link #acquireSite} / {@link #releaseSite} 就是那把<b>站点锁</b>。
+ *
+ * <p>它与会话级的 {@code active} 并存、互不替代：会话锁负责"同一轮别跑两遍"，
+ * 站点锁负责"同一个目录别被两个会话同时写"。两把锁的持有者是同一次运行，
+ * 所以<b>释放也必须成对</b>（见 {@code RunService} 的 {@code finally}）——
+ * 站点锁漏放会让这个站点再也跑不起来。
  */
 @Component
 public class RunRegistry {
@@ -51,6 +64,15 @@ public class RunRegistry {
                     return size() > MAX_FINISHED;
                 }
             });
+
+    /**
+     * 站点级占用：{@code siteId → 持有它的那一次运行}。
+     *
+     * <p>与上面的 {@code active} 是两把不同的锁（见类注释），
+     * 所以这里只存"谁占着 + 什么时候占的"，具体跑到哪个阶段仍然去 {@code active} 里取 ——
+     * 阶段信息不该存两份，否则两边迟早对不上。
+     */
+    private final Map<String, SiteLease> siteLeases = new ConcurrentHashMap<>();
 
     public ActiveRun register(String sessionId) {
         // 新一轮开始：上一轮的结束快照没有意义了（它的正文已经落进 messages 表）
@@ -103,6 +125,87 @@ public class RunRegistry {
         }
         ActiveRun done = finished.get(sessionId);
         return done == null ? null : done.snapshot();
+    }
+
+    // ------------------------------------------------------------ 站点级占用
+
+    /**
+     * 抢占站点：一个站点同一时刻只允许一次运行。
+     *
+     * <p><b>严格独占，同一个会话也算占用</b>：正因为如此，调用方（{@code RunService}）
+     * 才能用同一个返回值区分两种冲突 —— 占用者就是我自己 = 「上一轮还在跑」（40004），
+     * 占用者是别的会话 = 「这个站点正在另一个会话里运行」（40016）。
+     *
+     * <p>刻意<b>不</b>在这里抛 {@code BizException}：错误消息里要写占用方的会话标题，
+     * 那是数据库里的事实，注册表只知道 id。所以这里只回答"谁占着"，由调用方组织文案。
+     *
+     * @param siteId    站点 id（空白 = 不跟踪，直接放行，不会永久卡住任何东西）
+     * @param sessionId 发起这一轮的会话
+     * @return {@code null} = 抢到了；否则是<b>当前占用方</b>的快照
+     */
+    public SiteOccupancy acquireSite(String siteId, String sessionId) {
+        if (siteId == null || siteId.isBlank()) {
+            return null;
+        }
+        SiteLease mine = new SiteLease(siteId, sessionId);
+        SiteLease existing = siteLeases.putIfAbsent(siteId, mine);
+        return existing == null ? null : occupancyOf(existing);
+    }
+
+    /**
+     * 释放站点锁。<b>只有持有者能放</b>：{@code sessionId} 对不上就什么都不做。
+     *
+     * <p>这一道校验是必须的：运行结束的收尾（{@code finally}）与"另一个会话抢锁失败"
+     * 可能几乎同时发生，如果无脑按 {@code siteId} 删除，失败的那个就会把别人的锁放掉，
+     * 于是两个会话真的并发写了同一个目录 —— 比永久卡住更难查。
+     */
+    public void releaseSite(String siteId, String sessionId) {
+        if (siteId == null || siteId.isBlank() || sessionId == null) {
+            return;
+        }
+        siteLeases.computeIfPresent(siteId,
+                (key, lease) -> lease.sessionId().equals(sessionId) ? null : lease);
+    }
+
+    /** 这个站点现在被谁占着；空闲时返回 {@code null}（{@code GET /api/sites/{id}/run} 用它） */
+    public SiteOccupancy siteOccupancy(String siteId) {
+        if (siteId == null || siteId.isBlank()) {
+            return null;
+        }
+        SiteLease lease = siteLeases.get(siteId);
+        return lease == null ? null : occupancyOf(lease);
+    }
+
+    /** 把"谁占着"与"跑到哪儿了"拼成一份快照：阶段 / 耗时一律取运行自己的那一份 */
+    private SiteOccupancy occupancyOf(SiteLease lease) {
+        ActiveRun run = active.get(lease.sessionId());
+        Snapshot snapshot = run == null ? null : run.snapshot();
+        long elapsed = snapshot != null
+                ? snapshot.elapsedSeconds()
+                : Math.max(0, Duration.between(lease.startedAt(), Instant.now()).getSeconds());
+        return new SiteOccupancy(lease.siteId(), lease.sessionId(), lease.startedAt(),
+                elapsed, snapshot == null ? null : snapshot.phase());
+    }
+
+    /**
+     * 一次站点级占用的不可变快照。
+     *
+     * @param siteId         站点 id
+     * @param sessionId      占着这个站点的会话 id
+     * @param startedAt      开始时间
+     * @param elapsedSeconds 已经跑了多少秒
+     * @param phase          当前阶段（{@code sink.status(...)} 的原文）；刚抢到锁、还没报过时为 null
+     */
+    public record SiteOccupancy(
+            String siteId, String sessionId, Instant startedAt, long elapsedSeconds, String phase
+    ) {
+    }
+
+    /** 站点锁的持有记录：只记"谁、什么时候"，阶段与耗时仍然看 {@link ActiveRun} */
+    private record SiteLease(String siteId, String sessionId, Instant startedAt) {
+        SiteLease(String siteId, String sessionId) {
+            this(siteId, sessionId, Instant.now());
+        }
     }
 
     /**

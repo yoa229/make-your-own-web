@@ -69,7 +69,7 @@ public class AgentAdapterRegistry {
                                 + firstToken(agent.getCommand()) + "」找不到。"
                                 + "请先安装它，或让管理员改这个引擎的命令");
             }
-            log.info("[agent] 引擎 {} 是真 harness（kind=cli），使用 CliAgentAdapter", agentId);
+            log.info("[agent] 引擎 {} 是 Harness（kind=cli），使用 CliAgentAdapter", agentId);
             return cli;
         }
 
